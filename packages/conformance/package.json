@@ -13,9 +13,9 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@mcp-events/adapter-agy": "0.0.0",
+    "@mcp-events/adapter-agy": "0.1.0",
     "@mcp-events/adapter-claude": "0.0.0",
-    "@mcp-events/adapter-opencode": "0.0.0",
+    "@mcp-events/adapter-opencode": "0.1.0",
     "@mcp-events/adapter-pi": "0.0.0",
     "@mcp-events/core": "0.0.0"
   },
