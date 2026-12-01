@@ -3,7 +3,7 @@ import { mkdirSync, renameSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { z } from "zod"
 import type { DeliveryMode, PayloadMode, WatchConfig } from "./config.js"
-import type { Observation } from "./core/client.js"
+import type { Observation } from "@mcp-events/core"
 import { writeLoadMarker, type LoadMarker } from "./load-marker.js"
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }

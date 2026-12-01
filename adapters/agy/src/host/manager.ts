@@ -6,13 +6,13 @@ import {closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, r
 import {homedir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {
-  createReceiver,
   createTransport,
   EventsClient,
   EventsClientError,
   EventsClientErrorCode,
   EventsWire,
   readConfig,
+  WebhookReceiver,
   type DeliveryMode,
   type EventDescriptor,
   type EventsConfig,
@@ -20,7 +20,7 @@ import {
   type PayloadMode,
   type Watch,
   type WatchConfig,
-} from '../core/index.js';
+} from '@mcp-events/core';
 import {
   canonical,
   eventTime,
@@ -200,7 +200,7 @@ export class ConversationWatchManager {
   private readonly config: EventsConfig;
   private readonly clients = new Map<string, Connection>();
   readonly watches = new Map<string, SessionWatch>();
-  private receiver?: ReturnType<typeof createReceiver>;
+  private receiver?: WebhookReceiver;
   private receiverPromise?: Promise<void>;
   private hub?: WebhookHub;
   private stopping?: Promise<void>;
@@ -352,12 +352,13 @@ export class ConversationWatchManager {
     if (this.receiver) return this.receiver;
     const settings = this.config.webhook;
     if (!settings) return undefined;
-    const receiver = createReceiver(this.config, this.options.configPath, {
+    const {keyFile, certFile, ...webhookOpts} = settings as any;
+    const receiver = new WebhookReceiver({
+      ...webhookOpts,
       host: '127.0.0.1',
       port: 0,
-      tls: false,
+      tls: undefined,
     });
-    if (!receiver) return undefined;
     const base = dirname(this.options.configPath);
     const tls = settings.keyFile && settings.certFile
       ? {

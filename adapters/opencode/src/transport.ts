@@ -4,8 +4,7 @@ import type { Transport } from "@modelcontextprotocol/client"
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/client/stdio"
 import type { ServerConfig, WebhookConfig } from "./config.js"
 import { OptionsError } from "./config.js"
-import { createHttpTransport } from "./core/wire.js"
-import { WebhookReceiver } from "./core/webhook.js"
+import { createHttpTransport, WebhookReceiver } from "@mcp-events/core"
 
 type EnvironmentInput = Record<string, string | { env: string; prefix?: string | undefined }> | undefined
 

@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { canonical } from "./core/protocol.js"
+import { canonical } from "@mcp-events/core"
 
 const jsonObject = z.record(z.string(), z.json())
 const environmentValue = z.union([

@@ -1,9 +1,9 @@
 import {closeSync, existsSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {z} from 'zod';
-import type {Observation} from '../core/client.js';
-import {EventsClientError, EventsClientErrorCode as ErrorCode, limitExceeded} from '../core/errors.js';
-import {deliveryStatusSchema, EventProtocolError, occurrence, remoteError} from '../core/protocol.js';
+import type {Observation} from '@mcp-events/core';
+import {EventsClientError, EventsClientErrorCode as ErrorCode, limitExceeded} from '@mcp-events/core';
+import {deliveryStatusSchema, EventProtocolError, occurrence, remoteError} from '@mcp-events/core';
 import {decodeState, encodeState, readState, writeState} from './state-file.js';
 
 export type InboxItem = {server: string; watch: string; observation: Observation};

@@ -1,7 +1,7 @@
 import {z} from 'zod';
-import {payloadModeSchema} from '../core/config.js';
-import {EventsClientError, EventsClientErrorCode, limitExceeded} from '../core/errors.js';
-import {deliveryMode} from '../core/protocol.js';
+import {payloadModeSchema} from '@mcp-events/core';
+import {EventsClientError, EventsClientErrorCode, limitExceeded} from '@mcp-events/core';
+import {deliveryMode} from '@mcp-events/core';
 import {encodeState, readState, writeState} from './state-file.js';
 
 export const watchDefinition = z.strictObject({

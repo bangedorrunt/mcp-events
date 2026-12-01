@@ -5,7 +5,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root" || exit 1
 
 MGR_SRC=src/manager.ts
-WIRE_SRC=src/core/wire.ts
+WIRE_SRC=../../packages/core/src/wire.ts
 TEST=test/reload-survival.test.ts
 mgr_backup=$(mktemp)
 wire_backup=$(mktemp)

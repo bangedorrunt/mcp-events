@@ -1,4 +1,4 @@
-import {canonical, normalizeTimestampOffset} from '../core/protocol.js';
+import {canonical, normalizeTimestampOffset} from '@mcp-events/core';
 
 export {canonical};
 

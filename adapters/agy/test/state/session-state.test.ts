@@ -2,7 +2,7 @@ import {chmodSync, existsSync, mkdtempSync, rmSync, statSync, writeFileSync} fro
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {EventProtocolError, EventsClientErrorCode} from '../../src/core/index.js';
+import {EventProtocolError, EventsClientErrorCode} from '@mcp-events/core';
 import {
   canonical,
   DEFAULT_INBOX_LIMITS,

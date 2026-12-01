@@ -4,7 +4,7 @@ import {
   EventsClientErrorCode,
   EventProtocolError,
   EventProtocolErrorCode,
-} from '../../src/core/index.js';
+} from '@mcp-events/core';
 import {failureDiagnostic, webhookDiagnostic} from '../../src/host/diagnostics.js';
 
 describe('diagnostics', () => {

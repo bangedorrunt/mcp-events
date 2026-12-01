@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { deliverBatch, SessionDeliveryError, type SessionGateway, type SessionInfo } from "../src/session.js"
 import { WatchStore, watchStateKey, type MemoryStorage, type StorageJsonValue } from "../src/state.js"
-import type { Observation } from "../src/core/client.js"
+import type { Observation } from "@mcp-events/core"
 
 function observation(eventId: string): Observation {
   return {

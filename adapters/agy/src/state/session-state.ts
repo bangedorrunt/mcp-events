@@ -1,5 +1,5 @@
-import {EventsClientError, EventsClientErrorCode as ErrorCode} from '../core/errors.js';
-import type {WebhookIdentity} from '../core/webhook-identities.js';
+import {EventsClientError, EventsClientErrorCode as ErrorCode} from '@mcp-events/core';
+import type {WebhookIdentity} from '@mcp-events/core';
 import {Checkpoints, Inbox, type CheckpointOptions, type InboxItem, type InboxOptions} from './inbox.js';
 import {WatchDefinitions, type WatchDefinition} from './watch-definitions.js';
 import {WebhookIdentities} from './webhook-identities.js';

@@ -153,7 +153,8 @@ const definition = defineRpc({
 
 export const McpEvents = definition
 
-export type DiscoverResult = { server: string; events?: import("./core/protocol.js").EventDescriptor[]; unavailable?: string[]; error?: string }
+import type { EventDescriptor } from "@mcp-events/core"
+export type DiscoverResult = { server: string; events?: EventDescriptor[]; unavailable?: string[]; error?: string }
 
 export interface McpEventsClient {
   status(input: Record<string, never>): Promise<{ watches: WatchSummary[]; warnings: string[] }>

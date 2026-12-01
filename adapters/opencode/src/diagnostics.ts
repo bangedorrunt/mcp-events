@@ -1,5 +1,4 @@
-import { EventsClientError, EventsClientErrorCode } from "./core/errors.js"
-import { EventProtocolError, EventProtocolErrorCode, type WebhookDeliveryStatus } from "./core/protocol.js"
+import { EventsClientError, EventsClientErrorCode, EventProtocolError, EventProtocolErrorCode, type WebhookDeliveryStatus } from "@mcp-events/core"
 import { OptionsError } from "./config.js"
 import { SessionDeliveryError } from "./session.js"
 import { StateError } from "./state.js"

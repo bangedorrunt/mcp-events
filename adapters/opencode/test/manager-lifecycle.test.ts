@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import { parseOptions } from "../src/config.js"
-import { EventsClient } from "../src/core/client.js"
+import { EventsClient } from "@mcp-events/core"
 import { WatchManager } from "../src/manager.js"
 import type { SessionGateway } from "../src/session.js"
 import { WatchStore, type MemoryStorage, type StorageJsonValue } from "../src/state.js"

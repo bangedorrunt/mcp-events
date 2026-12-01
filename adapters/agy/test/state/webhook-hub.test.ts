@@ -7,7 +7,7 @@ import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {WebhookReceiver, type WebhookRegistration} from '../../src/core/index.js';
+import {WebhookReceiver, type WebhookRegistration} from '@mcp-events/core';
 import {WebhookHub} from '../../src/state/index.js';
 
 const cleanups: Array<() => Promise<void>> = [];

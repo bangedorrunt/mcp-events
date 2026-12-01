@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import { setLoadMarker, watchStateKey, WatchStore, type MemoryStorage, type StorageJsonValue } from "../src/state.js"
-import type { Observation } from "../src/core/client.js"
+import type { Observation } from "@mcp-events/core"
 
 function definition() {
   return {

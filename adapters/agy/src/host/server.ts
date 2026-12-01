@@ -5,7 +5,7 @@ import {
   type CallToolResult,
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
-import type {DeliveryMode, PayloadMode} from '../core/index.js';
+import type {DeliveryMode, PayloadMode} from '@mcp-events/core';
 import {failureDiagnostic} from './diagnostics.js';
 import {BridgeManager, WatchRequestError, type WatchInput} from './manager.js';
 

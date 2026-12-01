@@ -3,11 +3,18 @@ import { createHash, randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import type { DeliveryMode, Options } from "./config.js"
-import { EventsClient, type Observation, type Watch } from "./core/client.js"
-import { EventsWire } from "./core/wire.js"
-import { canonical, type EventDescriptor } from "./core/protocol.js"
-import { createWebhookIdentity, webhookIdentitySchema, type WebhookIdentity } from "./core/webhook-identities.js"
-import type { WebhookReceiverPort } from "./core/webhook.js"
+import {
+  EventsClient,
+  EventsWire,
+  canonical,
+  createWebhookIdentity,
+  webhookIdentitySchema,
+  type EventDescriptor,
+  type Observation,
+  type Watch,
+  type WebhookIdentity,
+  type WebhookReceiverPort,
+} from "@mcp-events/core"
 import { failureDiagnostic, webhookDiagnostic } from "./diagnostics.js"
 import { deliverBatch, NoSessionError, type SessionGateway } from "./session.js"
 import { recordDelivery } from "./delivery-log.js"

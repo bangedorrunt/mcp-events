@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { parseOptions } from "../src/config.js"
-import { EventsClient } from "../src/core/client.js"
-import { WebhookReceiver } from "../src/core/webhook.js"
+import { EventsClient } from "@mcp-events/core"
+import { WebhookReceiver } from "@mcp-events/core"
 import type { SessionGateway } from "../src/session.js"
 import type { MemoryStorage } from "../src/state.js"
 

@@ -7,7 +7,7 @@ import {
   EventProtocolError,
   EventProtocolErrorCode as ProtocolCode,
   type WebhookDeliveryStatus,
-} from '../core/index.js';
+} from '@mcp-events/core';
 
 const callbackFailures = {
   connection_refused: 'The webhook endpoint refused the connection. Check that the receiver is running and reachable.',

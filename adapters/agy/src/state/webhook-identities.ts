@@ -1,6 +1,6 @@
 import {resolve} from 'node:path';
 import {z} from 'zod';
-import {EventsClientError, EventsClientErrorCode as ErrorCode, limitExceeded} from '../core/errors.js';
+import {EventsClientError, EventsClientErrorCode as ErrorCode, limitExceeded} from '@mcp-events/core';
 import {
   createWebhookIdentity,
   createWebhookSecret,
@@ -8,7 +8,7 @@ import {
   webhookIdentitySchema,
   webhookSecretSchema,
   type WebhookIdentity,
-} from '../core/webhook-identities.js';
+} from '@mcp-events/core';
 import type {CheckpointOptions} from './inbox.js';
 import {encodeState, readState, writeState} from './state-file.js';
 
