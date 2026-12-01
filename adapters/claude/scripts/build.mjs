@@ -12,6 +12,9 @@ await build({
   target: 'node24',
   legalComments: 'eof',
   banner: {js: "import {createRequire as __createRequire} from 'node:module'; const require = __createRequire(import.meta.url);"},
-  define: {__CLAUDE_MCP_EVENTS_VERSION__: JSON.stringify(pkg.version)},
+  define: {
+    __MCP_EVENTS_VERSION__: JSON.stringify(pkg.version),
+    __CLAUDE_MCP_EVENTS_VERSION__: JSON.stringify(pkg.version),
+  },
   logLevel: 'info',
 });
