@@ -1,0 +1,80 @@
+import {beforeEach, describe, expect, it, vi} from 'vitest';
+
+const mocks = vi.hoisted(() => {
+  const initialize = vi.fn(async () => {});
+  const writeLoadMarker = vi.fn();
+  const saveWatch = vi.fn();
+  const removeWatch = vi.fn();
+  const getCursor = vi.fn(() => null as string | null);
+  const setCursor = vi.fn();
+  const hasDelivered = vi.fn(() => false);
+  const markDelivered = vi.fn();
+  const storeBeforeAck = vi.fn(async () => ({accepted: true, duplicate: false, itemId: 'event:e1'}));
+  const close = vi.fn(async () => {});
+  const openStateStore = vi.fn(() => ({
+    stateDir: '/tmp/state',
+    adapter: 'claude',
+    initialize,
+    readLayout: vi.fn(),
+    readLoadMarker: vi.fn(),
+    readWatches: vi.fn(),
+    readCursors: vi.fn(),
+    readSeen: vi.fn(),
+    readPending: vi.fn(),
+    readWebhooks: vi.fn(),
+    writeLoadMarker,
+    saveWatch,
+    removeWatch,
+    getCursor,
+    setCursor,
+    retainCursors: vi.fn(),
+    hasDelivered,
+    markDelivered,
+    storeBeforeAck,
+    acknowledgePending: vi.fn(),
+    reloadCheckpoints: vi.fn(),
+    lockCheckpoints: vi.fn(() => () => {}),
+    flushCheckpoints: vi.fn(),
+    close,
+  }));
+  return {initialize, writeLoadMarker, saveWatch, removeWatch, getCursor, setCursor, hasDelivered, markDelivered, storeBeforeAck, close, openStateStore};
+});
+
+vi.mock('@mcp-events/core', () => ({ openStateStore: mocks.openStateStore }));
+
+import {openClaudeStateStore} from '../src/state-store.js';
+
+describe('claude state-store (mocked @mcp-events/core)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('opens a v1 store for the claude adapter', async () => {
+    const state = openClaudeStateStore({stateDir: '/tmp/state'});
+    await state.initialize();
+    expect(mocks.openStateStore).toHaveBeenCalledWith({stateDir: '/tmp/state', adapter: 'claude'});
+    expect(mocks.initialize).toHaveBeenCalledTimes(1);
+  });
+
+  it('delegates watch/cursor/seen operations to core store', async () => {
+    const state = openClaudeStateStore({stateDir: '/tmp/state'});
+    state.saveWatch({id: 'w1', server: 's', name: 'n', arguments: {}, mode: 'poll', phase: 'active', status: 'active'} as any);
+    state.setCursor('wk', 'cur-1');
+    state.markDelivered('evt-1');
+    expect(mocks.saveWatch).toHaveBeenCalledTimes(1);
+    expect(mocks.setCursor).toHaveBeenCalledWith('wk', 'cur-1');
+    expect(mocks.markDelivered).toHaveBeenCalledWith('evt-1');
+  });
+
+  it('uses storeBeforeAck for store-before-ack delivery', async () => {
+    const state = openClaudeStateStore({stateDir: '/tmp/state'});
+    const result = await state.storeBeforeAck({
+      watchKey: 'wk',
+      observation: {type: 'event', event: {eventId: 'e1', name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}} as any,
+      cursor: 'c1',
+      seenEventId: 'e1',
+    });
+    expect(mocks.storeBeforeAck).toHaveBeenCalledTimes(1);
+    expect(result.accepted).toBe(true);
+  });
+});
