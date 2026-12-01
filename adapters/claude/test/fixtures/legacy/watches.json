@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "watches": [
+    {
+      "id": "claude-watch-1",
+      "server": "example",
+      "name": "example.changed",
+      "arguments": {},
+      "mode": "push",
+      "phase": "active"
+    }
+  ],
+  "overrides": {}
+}

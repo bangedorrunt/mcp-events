@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "watches": [
+    {
+      "id": "w-watch1",
+      "server": "example",
+      "name": "example.changed",
+      "arguments": {"channel": "a"},
+      "mode": "push",
+      "phase": "active"
+    }
+  ],
+  "overrides": {}
+}
