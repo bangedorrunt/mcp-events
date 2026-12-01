@@ -1,6 +1,7 @@
-import {mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync} from 'node:fs';
+import {mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, cpSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join, dirname} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {afterEach, describe, expect, it} from 'vitest';
 import {migrateLegacyState, readPiLegacy, readClaudeLegacy, readAgyLegacy, readOpencodeLegacy, openStateStore, statePaths} from '../../src/index.js';
 
@@ -85,5 +86,33 @@ describe('migrateLegacyState', () => {
     await store.initialize();
     expect(store.hasDelivered('e1')).toBe(true);
     expect(store.getCursor('wk1')).toBe('c100');
+  });
+
+  it('migrates opencode watch.json fixtures', async () => {
+    const dir = tempDir();
+    const fx = join(dirname(fileURLToPath(import.meta.url)), '../fixtures/legacy/opencode');
+    cpSync(fx, dir, {recursive: true});
+    const r = await migrateLegacyState({stateDir: dir, adapter: 'opencode'});
+    expect(r.migrated).toBe(true);
+    expect(r.snapshot?.seenIncomplete).toBe(false);
+    const store = openStateStore({stateDir: dir, adapter: 'opencode'});
+    await store.initialize();
+    expect(store.hasDelivered('e-op-1')).toBe(true);
+    expect(store.getCursor('abc123')).toBe('cur-9');
+    expect(store.readPending().items[0]?.id).toBe('event:e-op-1');
+  });
+
+  it('migrates agy legacy fixtures (cursors+watches+webhooks)', async () => {
+    const dir = tempDir();
+    const fx = join(dirname(fileURLToPath(import.meta.url)), '../fixtures/legacy/agy');
+    cpSync(fx, dir, {recursive: true});
+    const r = await migrateLegacyState({stateDir: dir, adapter: 'agy'});
+    expect(r.migrated).toBe(true);
+    const store = openStateStore({stateDir: dir, adapter: 'agy'});
+    await store.initialize();
+    expect(store.hasDelivered('e-agy-1')).toBe(true);
+    expect(store.hasDelivered('e-agy-2')).toBe(true);
+    expect(store.getCursor('wk_agy_1')).toBe('cur-a');
+    expect(store.readWebhooks()?.identities[0]?.key).toBe('wk_agy_1');
   });
 });

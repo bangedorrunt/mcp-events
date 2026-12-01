@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "watches": [
+    {
+      "id": "aw1",
+      "server": "s1",
+      "name": "example.changed",
+      "arguments": {},
+      "mode": "push",
+      "phase": "active"
+    }
+  ],
+  "overrides": {}
+}

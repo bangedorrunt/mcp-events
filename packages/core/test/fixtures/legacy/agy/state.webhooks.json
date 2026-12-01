@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "identities": [
+    {"key":"wk_agy_1","secret":"secret-1"}
+  ]
+}
