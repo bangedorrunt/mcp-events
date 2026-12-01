@@ -1,0 +1,47 @@
+{
+  "name": "mcp-events",
+  "displayName": "MCP Events",
+  "version": "0.1.0",
+  "description": "MCP Events (SEP-3415) for Claude Code: watch events on MCP servers by stream, poll or signed webhook, batched into the session when it is idle.",
+  "author": {
+    "name": "bangedorrunt"
+  },
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "events",
+    "sep-3415",
+    "subscriptions",
+    "webhooks"
+  ],
+  "userConfig": {
+    "delivery": {
+      "type": "string",
+      "title": "Event delivery",
+      "description": "auto: the plugin starts a turn with each batch when the session is idle. channel: push batches as a Claude Code channel (start Claude with --channels).",
+      "default": "auto",
+      "options": [
+        "auto",
+        "channel"
+      ]
+    }
+  },
+  "mcpServers": {
+    "events": {
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/dist/bridge.mjs"
+      ],
+      "env": {
+        "MCP_EVENTS_DELIVERY": "${user_config.delivery}",
+        "MCP_EVENTS_STATE_DIR": "${CLAUDE_PLUGIN_DATA}/state"
+      }
+    }
+  },
+  "channels": [
+    {
+      "server": "events",
+      "displayName": "MCP Events"
+    }
+  ]
+}
