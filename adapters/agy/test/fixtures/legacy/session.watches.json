@@ -1,4 +1,0 @@
-{
-  "version": 1,
-  "watches": [{"id":"w1","server":"filesystem","name":"resources/updated","arguments":{},"mode":"poll","sessionDelivery":"queue","status":"active","stopped":false}]
-}

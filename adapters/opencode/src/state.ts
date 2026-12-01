@@ -5,7 +5,6 @@ import { z } from "zod"
 import type { DeliveryMode, PayloadMode, WatchConfig } from "./config.js"
 import type { Observation } from "./core/client.js"
 import { writeLoadMarker, type LoadMarker } from "./load-marker.js"
-import { V1StateDir, watchKey as v1WatchKey } from "./v1-state.js"
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 export type StorageJsonValue = null | boolean | number | string | readonly StorageJsonValue[] | { readonly [key: string]: StorageJsonValue }
@@ -122,7 +121,6 @@ export class WatchStore {
   private current: StoredState
   private tail: Promise<void> = Promise.resolve()
   private readonly bounds: ReturnType<typeof limits>
-  private readonly v1: V1StateDir | undefined
 
   private constructor(
     private readonly storage: MemoryStorage,
@@ -134,12 +132,6 @@ export class WatchStore {
     this.bounds = limits(storeLimits)
     this.check(state)
     this.current = state
-    try {
-      this.v1 = new V1StateDir(stateDirectory, "opencode")
-      this.v1.ensureLayout()
-    } catch {
-      this.v1 = undefined
-    }
   }
 
   static async create(
@@ -375,6 +367,8 @@ export class WatchStore {
     this.check(next)
     const json = JSON.parse(JSON.stringify(next)) as StorageJsonValue
     await this.storage.set(this.key, json)
+    // The seat's stateDir is the record flywheel reads (as for the claude and
+    // agy plugins). Keep the kv row too; this file is the shared shape.
     try {
       mkdirSync(this.stateDirectory, { recursive: true })
       const path = join(this.stateDirectory, `${this.key}.watch.json`)
@@ -384,48 +378,6 @@ export class WatchStore {
       if (loadMarker) writeLoadMarker(this.stateDirectory, loadMarker)
     } catch {
       // In-memory hosts use synthetic directories; kv storage stays the record.
-    }
-    // Write v1 layout files (best-effort, do not fail KV write)
-    if (this.v1) {
-      try {
-        await this.v1.mutate(() => {
-          const wk = v1WatchKey(next.definition.server, next.definition.name, next.definition.arguments)
-          const watches = this.v1!.readWatches()
-          const rec: any = {
-            id: next.definition.id,
-            server: next.definition.server,
-            name: next.definition.name,
-            arguments: next.definition.arguments as Record<string, unknown>,
-            mode: next.definition.mode,
-            sessionDelivery: next.definition.sessionDelivery ?? "queue",
-            status: next.status,
-            stopped: next.stopped,
-            lastError: next.lastError ?? null,
-          }
-          if (next.definition.autoMode !== undefined) rec.autoMode = next.definition.autoMode
-          if (next.definition.configured !== undefined) rec.configured = next.definition.configured
-          if (next.definition.modeConfigured !== undefined) rec.modeConfigured = next.definition.modeConfigured
-          if (next.sessionID !== undefined) rec.sessionID = next.sessionID
-          if (next.definition.payload !== undefined) rec.payload = next.definition.payload
-          if (next.definition.ttlMs !== undefined) rec.ttlMs = next.definition.ttlMs
-          if (next.definition.maxAgeMs !== undefined) rec.maxAgeMs = next.definition.maxAgeMs
-          if (next.definition.maxEvents !== undefined) rec.maxEvents = next.definition.maxEvents
-          watches.watches[wk] = rec
-          this.v1!.writeWatches(watches)
-          const cursors = this.v1!.readCursors()
-          cursors.cursors[wk] = next.cursor
-          this.v1!.writeCursors(cursors)
-          const seen = this.v1!.readSeen()
-          const merged = [...new Set([...seen.ids, ...next.seen])].slice(-seen.max)
-          this.v1!.writeSeen({ v: 1, max: seen.max, ids: merged })
-          const pendingFile = this.v1!.readPending()
-          const otherItems = pendingFile.items.filter((it) => it.watchKey !== wk)
-          const newItems = next.pending.map((p) => ({ id: p.id, watchKey: wk, observation: p.observation as unknown, accepted_at: new Date().toISOString() }))
-          this.v1!.writePending({ v: 1, items: [...otherItems, ...newItems], inflight: null })
-        })
-      } catch {
-        // v1 write best-effort; KV remains source of truth for now
-      }
     }
     this.current = next
   }

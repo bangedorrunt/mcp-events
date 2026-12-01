@@ -1,6 +1,5 @@
 import {EventsClientError, EventsClientErrorCode as ErrorCode} from '../core/errors.js';
 import type {WebhookIdentity} from '../core/webhook-identities.js';
-import {V1StateDir, watchKey as v1WatchKey} from '../v1-state.js';
 import {Checkpoints, Inbox, type CheckpointOptions, type InboxItem, type InboxOptions} from './inbox.js';
 import {WatchDefinitions, type WatchDefinition} from './watch-definitions.js';
 import {WebhookIdentities} from './webhook-identities.js';
@@ -27,7 +26,6 @@ export class SessionState {
   private persistence: 'memory' | 'persistent' | 'degraded';
   private persistenceWarning?: PersistenceWarning;
   private readonly onWarning?: SessionStateOptions['onWarning'];
-  private readonly v1?: V1StateDir;
 
   constructor(path?: string, options: SessionStateOptions = {}) {
     this.inbox = new Inbox(undefined, options.inbox);
@@ -55,15 +53,6 @@ export class SessionState {
     if (readError) {
       this.degrade(readError, 'read');
       this.notify();
-    }
-    try {
-      // v1 layout in the state directory (dirname of the base path)
-      const dir = path.replace(/[\\/][^\\/]+$/, "");
-      this.v1 = new V1StateDir(dir, "agy");
-      this.v1.ensureLayout();
-      void this.syncV1();
-    } catch {
-      // best-effort v1 sync
     }
   }
 
@@ -121,50 +110,6 @@ export class SessionState {
       } else {
         this.notify();
       }
-    }
-    void this.syncV1();
-  }
-
-  private async syncV1(): Promise<void> {
-    if (!this.v1) return;
-    try {
-      await this.v1.mutate(() => {
-        const watches: Record<string, any> = {};
-        for (const w of this.definitions.list()) {
-          const wk = v1WatchKey(w.server, w.name, w.arguments);
-          const wa = w as any;
-          watches[wk] = {
-            ...w,
-            id: w.id ?? wk,
-            server: w.server,
-            name: w.name,
-            arguments: w.arguments ?? {},
-            mode: w.mode ?? "poll",
-            sessionDelivery: wa.sessionDelivery ?? "queue",
-            status: wa.status ?? (w.phase === "stopped" || w.phase === "expired" ? "stopped" : "active"),
-            stopped: wa.stopped ?? (w.phase === "stopped" || w.phase === "expired"),
-          };
-        }
-        this.v1!.writeWatches({v: 1, watches});
-        const cursors: Record<string, string | null> = {};
-        for (const [k, v] of this.checkpoints.entries()) cursors[k] = v;
-        for (const wk of Object.keys(watches)) if (!(wk in cursors)) cursors[wk] = null;
-        this.v1!.writeCursors({v: 1, cursors});
-        const delivered = this.checkpoints.delivered();
-        const prev = this.v1!.readSeen();
-        const max = prev.max || 8192;
-        const ids = [...new Set([...prev.ids, ...delivered])].slice(-max);
-        this.v1!.writeSeen({v: 1, max, ids});
-        const items = this.inbox.snapshot().map((it: any, i: number) => ({
-          id: String(it?.id ?? it?.eventId ?? `item-${i}`),
-          watchKey: String(it?.watchKey ?? it?.subscription ?? "unknown"),
-          observation: it?.observation ?? it,
-          accepted_at: new Date().toISOString(),
-        }));
-        this.v1!.writePending({v: 1, items, inflight: null});
-      });
-    } catch {
-      // best-effort v1 sync
     }
   }
 
