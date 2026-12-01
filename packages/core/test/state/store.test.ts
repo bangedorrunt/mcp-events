@@ -300,4 +300,43 @@ describe('StateStore', () => {
     const claimed = await restarted.claimPending({owner:'live', max:10, staleAfterMs:30_000});
     expect(claimed.map(i => i.id)).toEqual(['event:e1']);
   });
+
+  it('three claimers in turn: no item returned twice while owner lives', async () => {
+    const dir = tempDir();
+    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    await store.initialize();
+    for (let i = 1; i <= 5; i++) {
+      await store.storeBeforeAck({watchKey:'w1',seenEventId:`e${i}`,cursor:`c${i}`,observation:{type:'event',event:{eventId:`e${i}`,name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}}});
+    }
+    const a = await store.claimPending({owner:'A', max:2});
+    const b = await store.claimPending({owner:'B', max:2});
+    const c = await store.claimPending({owner:'C', max:2});
+    const all = [...a, ...b, ...c].map(i => i.id);
+    expect(all.length).toBe(5);
+    expect(new Set(all).size).toBe(5);
+    // A still lives (this process), so reclaim attempt gets nothing
+    const d = await store.claimPending({owner:'D', max:2});
+    expect(d).toEqual([]);
+  });
+
+  it('renewClaim keeps long-lived claim from ceiling expiry', async () => {
+    const dir = tempDir();
+    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    await store.initialize();
+    await store.storeBeforeAck({watchKey:'w1',seenEventId:'e1',cursor:'c1',observation:{type:'event',event:{eventId:'e1',name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}}});
+    const claimed = await store.claimPending({owner:'A', max:1, ceilingMs:10*60_000});
+    expect(claimed.map(i=>i.id)).toEqual(['event:e1']);
+    // age it past ceiling but pid still alive
+    const paths = statePaths(dir);
+    const pending = JSON.parse(readFileSync(paths.pending, 'utf8'));
+    pending.inflight[0].claimedAt = new Date(Date.now() - 11*60_000).toISOString();
+    writeFileSync(paths.pending, JSON.stringify(pending)+'\n');
+    // without renew, another claimer could take it because of ceiling - but renew first
+    const store2 = openStateStore({stateDir: dir, adapter: 'pi'});
+    await store2.initialize();
+    // simulate renew by owner A (same pid in this process) by rewriting claimedAt
+    await store2.renewClaim('A');
+    const other = await store2.claimPending({owner:'B', max:1, ceilingMs:10*60_000});
+    expect(other).toEqual([]);
+  });
 });

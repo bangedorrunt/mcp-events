@@ -40,7 +40,8 @@ export interface StateStore {
   hasDelivered(eventId: string): boolean;
   markDelivered(eventId: string): Promise<void>;
   storeBeforeAck(input: StoreBeforeAckInput): Promise<StoreBeforeAckResult>;
-  claimPending(options: {owner: string; max: number; staleAfterMs?: number}): Promise<PendingItemV1[]>;
+  claimPending(options: {owner: string; max: number; staleAfterMs?: number; ceilingMs?: number}): Promise<PendingItemV1[]>;
+  renewClaim(owner: string): Promise<void>;
   acknowledgePending(itemIds: readonly string[]): Promise<void>;
   reloadCheckpoints(): Promise<void>;
   lockCheckpoints(): Promise<() => void>;
@@ -77,11 +78,33 @@ function asCursors(raw: unknown): CursorsFileV1 {
   for (const [k, v] of Object.entries(o.cursors)) cursors[k] = normalizeCursorEntry(v);
   return {v: 1, cursors};
 }
+function normalizeInflight(raw: unknown): InflightBatchV1[] {
+  if (raw === undefined) return [];
+  const arr = Array.isArray(raw) ? raw : [raw];
+  const out: InflightBatchV1[] = [];
+  for (const x of arr) {
+    const o = x as any;
+    if (!o || !Array.isArray(o.itemIds)) continue;
+    out.push({
+      id: typeof o.id === 'string' ? o.id : `claim-${randomUUID()}`,
+      owner: typeof o.owner === 'string' ? o.owner : 'unknown',
+      pid: typeof o.pid === 'number' ? o.pid : -1,
+      itemIds: o.itemIds.filter((i: any) => typeof i === 'string'),
+      claimedAt: typeof o.claimedAt === 'string' ? o.claimedAt : new Date(0).toISOString(),
+      ...(typeof o.watchKey === 'string' ? {watchKey: o.watchKey} : {}),
+      ...(o.cursor === null || typeof o.cursor === 'string' ? {cursor: o.cursor} : {}),
+      ...(typeof o.sessionID === 'string' ? {sessionID: o.sessionID} : {}),
+      ...(typeof o.leasedAt === 'string' ? {leasedAt: o.leasedAt} : {}),
+    });
+  }
+  return out;
+}
 function asPending(raw: unknown): PendingFileV1 {
   const o = raw as any;
   if (!o || o.v !== 1 || !Array.isArray(o.items)) throw new Error('InvalidState: pending.json');
   const nextSeq = typeof o.nextSeq === 'number' && Number.isFinite(o.nextSeq) ? o.nextSeq : 0;
-  return {...o, nextSeq} as PendingFileV1;
+  const inflight = normalizeInflight(o.inflight);
+  return {...o, nextSeq, ...(inflight.length ? {inflight} : {})} as PendingFileV1;
 }
 function asWebhooks(raw: unknown): WebhooksFileV1 {
   const o = raw as any;
@@ -312,44 +335,57 @@ class StateStoreImpl implements StateStore {
     });
   }
 
-  private inflightIsStale(inflight: InflightBatchV1, staleAfterMs: number): boolean {
+  private inflightIsStale(inflight: InflightBatchV1, ceilingMs: number): boolean {
+    try { process.kill(inflight.pid, 0); } catch { return true; } // pid dead
     const claimedAt = Date.parse(inflight.claimedAt);
     const ageMs = Number.isFinite(claimedAt) ? Date.now() - claimedAt : Infinity;
-    if (ageMs > staleAfterMs) return true;
-    try { process.kill(inflight.pid, 0); return false; } catch { return true; }
+    return ageMs > ceilingMs;
   }
 
-  private releaseStaleInflight(staleAfterMs = 30_000) {
-    if (this.pending.inflight && this.inflightIsStale(this.pending.inflight, staleAfterMs)) {
-      delete (this.pending as any).inflight;
-      this.writePending();
-    }
+  private liveInflight(inflight: InflightBatchV1[] | undefined, ceilingMs: number): InflightBatchV1[] {
+    return (inflight ?? []).filter(c => !this.inflightIsStale(c, ceilingMs));
   }
 
-  async claimPending(options: {owner: string; max: number; staleAfterMs?: number}): Promise<PendingItemV1[]> {
-    const staleAfterMs = options.staleAfterMs ?? 30_000;
+  async claimPending(options: {owner: string; max: number; staleAfterMs?: number; ceilingMs?: number}): Promise<PendingItemV1[]> {
+    const ceilingMs = options.ceilingMs ?? options.staleAfterMs ?? 10 * 60_000;
     return this.withLock(() => {
       this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
       this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
-      if (this.pending.inflight && this.inflightIsStale(this.pending.inflight, staleAfterMs)) {
-        delete (this.pending as any).inflight;
-      }
-      const claimed = new Set(this.pending.inflight?.itemIds ?? []);
+      const live = this.liveInflight(this.pending.inflight, ceilingMs);
+      const claimed = new Set(live.flatMap(c => c.itemIds));
       const items = this.pending.items.filter(i => !claimed.has(i.id)).slice(0, Math.max(0, options.max));
       if (items.length === 0) {
+        this.pending = live.length ? {...this.pending, inflight: live} : (({inflight: _i, ...rest}: any) => rest)(this.pending);
         this.writePending();
         return [];
       }
-      const inflight: InflightBatchV1 = {
+      const claim: InflightBatchV1 = {
         id: `claim-${randomUUID()}`,
         owner: options.owner,
         pid: process.pid,
         itemIds: items.map(i => i.id),
         claimedAt: nowIso(this.now),
       };
-      this.pending = {...this.pending, inflight};
+      this.pending = {...this.pending, inflight: [...live, claim]};
       this.writePending();
       return items;
+    });
+  }
+
+  async renewClaim(owner: string): Promise<void> {
+    await this.withLock(() => {
+      this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
+      const inflight = this.pending.inflight ?? [];
+      let changed = false;
+      const next = inflight.map(c => {
+        if (c.owner !== owner) return c;
+        changed = true;
+        return {...c, claimedAt: nowIso(this.now)};
+      });
+      if (changed) {
+        this.pending = {...this.pending, inflight: next};
+        this.writePending();
+      }
     });
   }
 
@@ -372,10 +408,12 @@ class StateStoreImpl implements StateStore {
       }
       if (cursorChanged) this.writeCursors();
       this.pending.items = this.pending.items.filter(i => !drop.has(i.id));
-      if (this.pending.inflight && this.pending.inflight.itemIds.some(id => drop.has(id))) {
-        const remaining = this.pending.inflight.itemIds.filter(id => !drop.has(id));
-        if (remaining.length === 0) delete (this.pending as any).inflight;
-        else this.pending.inflight = {...this.pending.inflight, itemIds: remaining};
+      if (this.pending.inflight?.length) {
+        const nextInflight = this.pending.inflight
+          .map(c => ({...c, itemIds: c.itemIds.filter(id => !drop.has(id))}))
+          .filter(c => c.itemIds.length > 0);
+        if (nextInflight.length) this.pending = {...this.pending, inflight: nextInflight};
+        else delete (this.pending as any).inflight;
       }
       this.pending.nextSeq = this.nextSeq;
       this.writePending();

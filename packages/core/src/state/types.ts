@@ -129,7 +129,7 @@ export interface PendingFileV1 {
   v: 1;
   items: PendingItemV1[];
   nextSeq?: number;
-  inflight?: InflightBatchV1;
+  inflight?: InflightBatchV1[];
 }
 
 export interface WebhookIdentityV1 {
