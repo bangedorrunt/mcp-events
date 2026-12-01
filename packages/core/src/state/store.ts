@@ -31,18 +31,18 @@ export interface StateStore {
   readPending(): PendingFileV1;
   readWebhooks(): WebhooksFileV1 | undefined;
   writeLoadMarker(marker: Omit<LoadMarkerV1, 'v' | 'adapter' | 'stateDir'>): void;
-  saveWatch(watch: WatchRecordV1): void;
-  removeWatch(watchKey: string): void;
+  saveWatch(watch: WatchRecordV1): Promise<void>;
+  removeWatch(watchKey: string): Promise<void>;
   getCursor(watchKey: string): string | null;
-  setCursor(watchKey: string, cursor: string | null): void;
-  retainCursors(watchKeys: Iterable<string>): void;
+  setCursor(watchKey: string, cursor: string | null): Promise<void>;
+  retainCursors(watchKeys: Iterable<string>): Promise<void>;
   hasDelivered(eventId: string): boolean;
-  markDelivered(eventId: string): void;
+  markDelivered(eventId: string): Promise<void>;
   storeBeforeAck(input: StoreBeforeAckInput): Promise<StoreBeforeAckResult>;
-  acknowledgePending(itemIds: readonly string[]): void;
-  reloadCheckpoints(): void;
-  lockCheckpoints(): () => void;
-  flushCheckpoints(): void;
+  acknowledgePending(itemIds: readonly string[]): Promise<void>;
+  reloadCheckpoints(): Promise<void>;
+  lockCheckpoints(): Promise<() => void>;
+  flushCheckpoints(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -107,9 +107,9 @@ class StateStoreImpl implements StateStore {
     this.now = opts.now ?? (() => new Date());
   }
 
-  private withLock<T>(fn: () => T): T {
-    const lock = acquireStateLock(this.paths.lock, this.lockOpts);
-    try { return fn(); } finally { lock.release(); }
+  private async withLock<T>(fn: () => T | Promise<T>): Promise<T> {
+    const lock = await acquireStateLock(this.paths.lock, this.lockOpts);
+    try { return await fn(); } finally { lock.release(); }
   }
 
   private loadAll() {
@@ -134,8 +134,7 @@ class StateStoreImpl implements StateStore {
   private writeWatches() { writeJsonFileAtomic(this.paths.watches, this.watches); }
 
   async initialize(): Promise<void> {
-    await Promise.resolve();
-    this.withLock(() => {
+    await this.withLock(() => {
       ensureStateDir(this.stateDir);
       const existing = readJsonFile(this.paths.layout, {parse: asLayout});
       if (!existing) {
@@ -160,22 +159,22 @@ class StateStoreImpl implements StateStore {
   readPending() { return this.pending; }
   readWebhooks() { return this.webhooks; }
 
-  writeLoadMarker(marker: Omit<LoadMarkerV1, 'v' | 'adapter' | 'stateDir'>): void {
+  async writeLoadMarker(marker: Omit<LoadMarkerV1, 'v' | 'adapter' | 'stateDir'>): Promise<void> {
     const full: LoadMarkerV1 = {v: 1, adapter: this.adapter, stateDir: this.stateDir, ...marker};
     writeJsonFileAtomic(this.paths.loadMarker, full);
     this.loadMarker = full;
   }
 
-  saveWatch(watch: WatchRecordV1): void {
-    this.withLock(() => {
+  async saveWatch(watch: WatchRecordV1): Promise<void> {
+    await this.withLock(() => {
       this.watches = readJsonFile(this.paths.watches, {parse: asWatches}) ?? {v: 1, watches: []};
       const idx = this.watches.watches.findIndex(w => w.id === watch.id);
       if (idx >= 0) this.watches.watches[idx] = watch; else this.watches.watches.push(watch);
       this.writeWatches();
     });
   }
-  removeWatch(watchKey: string): void {
-    this.withLock(() => {
+  async removeWatch(watchKey: string): Promise<void> {
+    await this.withLock(() => {
       this.watches = readJsonFile(this.paths.watches, {parse: asWatches}) ?? {v: 1, watches: []};
       this.watches.watches = this.watches.watches.filter(w => w.id !== watchKey);
       this.writeWatches();
@@ -183,16 +182,16 @@ class StateStoreImpl implements StateStore {
   }
 
   getCursor(watchKey: string): string | null { return this.cursors.cursors[watchKey] ?? null; }
-  setCursor(watchKey: string, cursor: string | null): void {
-    this.withLock(() => {
+  async setCursor(watchKey: string, cursor: string | null): Promise<void> {
+    await this.withLock(() => {
       this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
       this.cursors.cursors[watchKey] = cursor;
       this.writeCursors();
     });
   }
-  retainCursors(watchKeys: Iterable<string>): void {
+  async retainCursors(watchKeys: Iterable<string>): Promise<void> {
     const keep = new Set(watchKeys);
-    this.withLock(() => {
+    await this.withLock(() => {
       this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
       for (const k of Object.keys(this.cursors.cursors)) if (!keep.has(k)) delete this.cursors.cursors[k];
       this.writeCursors();
@@ -200,8 +199,8 @@ class StateStoreImpl implements StateStore {
   }
 
   hasDelivered(eventId: string): boolean { return this.seen.has(eventId); }
-  markDelivered(eventId: string): void {
-    this.withLock(() => {
+  async markDelivered(eventId: string): Promise<void> {
+    await this.withLock(() => {
       this.reloadCheckpointsLocked();
       this.seen.mark(eventId);
       this.writeSeen();
@@ -220,7 +219,6 @@ class StateStoreImpl implements StateStore {
   }
 
   async storeBeforeAck(input: StoreBeforeAckInput): Promise<StoreBeforeAckResult> {
-    await Promise.resolve();
     return this.withLock(() => {
       this.reloadCheckpointsLocked();
       this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: []};
@@ -257,9 +255,9 @@ class StateStoreImpl implements StateStore {
     });
   }
 
-  acknowledgePending(itemIds: readonly string[]): void {
+  async acknowledgePending(itemIds: readonly string[]): Promise<void> {
     const drop = new Set(itemIds);
-    this.withLock(() => {
+    await this.withLock(() => {
       this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: []};
       this.pending.items = this.pending.items.filter(i => !drop.has(i.id));
       if (this.pending.inflight && this.pending.inflight.itemIds.some(id => drop.has(id))) {
@@ -271,9 +269,9 @@ class StateStoreImpl implements StateStore {
     });
   }
 
-  reloadCheckpoints(): void { this.withLock(() => { this.reloadCheckpointsLocked(); }); }
-  lockCheckpoints(): () => void { const h = acquireStateLock(this.paths.lock, this.lockOpts); return () => h.release(); }
-  flushCheckpoints(): void { this.withLock(() => { this.writeSeen(); this.writeCursors(); }); }
+  async reloadCheckpoints(): Promise<void> { await this.withLock(() => { this.reloadCheckpointsLocked(); }); }
+  async lockCheckpoints(): Promise<() => void> { const h = await acquireStateLock(this.paths.lock, this.lockOpts); return () => h.release(); }
+  async flushCheckpoints(): Promise<void> { await this.withLock(() => { this.writeSeen(); this.writeCursors(); }); }
   async close(): Promise<void> { await Promise.resolve(); }
 }
 

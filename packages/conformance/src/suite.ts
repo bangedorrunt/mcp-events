@@ -69,7 +69,7 @@ export function defineConformance(shim: ConformanceShim) {
         const store = openStateStore({stateDir: dir, adapter: shim.adapter});
         await store.initialize();
         await store.storeBeforeAck({watchKey, seenEventId: 'e1', observation: event('e1', 'c1'), cursor: 'c1'});
-        store.acknowledgePending(['event:e1']);
+        await store.acknowledgePending(['event:e1']);
 
         const restarted = openStateStore({stateDir: dir, adapter: shim.adapter});
         await restarted.initialize();
@@ -94,7 +94,7 @@ export function defineConformance(shim: ConformanceShim) {
         expect(restarted.getCursor(watchKey)).toBe('c1');
         expect(restarted.readPending().items.map(i => i.id)).toEqual(['event:e1']);
 
-        restarted.acknowledgePending(['event:e1']);
+        await restarted.acknowledgePending(['event:e1']);
         expect(restarted.readPending().items).toEqual([]);
       });
     });

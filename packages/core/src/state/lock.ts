@@ -1,10 +1,11 @@
 import {closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync} from 'node:fs';
-import {dirname, join} from 'node:path';
+import {dirname} from 'node:path';
 import {randomUUID} from 'node:crypto';
 
 export interface LockHandle {
   path: string;
   pid: number;
+  token: string;
   acquiredAt: number;
   release(): void;
 }
@@ -15,9 +16,8 @@ export interface LockOptions {
   pollMs?: number;       // default 25
 }
 
-function sleepSync(ms: number) {
-  if (ms <= 0) return;
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function sleep(ms: number) {
+  return new Promise<void>(resolve => setTimeout(resolve, Math.max(0, ms)));
 }
 
 function pidAlive(pid: number): boolean {
@@ -26,10 +26,10 @@ function pidAlive(pid: number): boolean {
   catch (error: any) { return error?.code === 'EPERM'; }
 }
 
-function readLock(path: string): {pid?: number; ts?: number} | undefined {
+function readLock(path: string): {pid?: number; ts?: number; token?: string} | undefined {
   try {
     const raw = JSON.parse(readFileSync(path, 'utf8'));
-    if (raw && typeof raw === 'object') return {pid: raw.pid, ts: raw.ts};
+    if (raw && typeof raw === 'object') return {pid: raw.pid, ts: raw.ts, token: raw.token};
   } catch {}
   return undefined;
 }
@@ -39,22 +39,27 @@ function isStale(path: string, staleAfterMs: number): boolean {
   if (info?.pid !== undefined && !pidAlive(info.pid)) return true;
   const ageRef = typeof info?.ts === 'number' ? info.ts : undefined;
   if (ageRef !== undefined) return Date.now() - ageRef > staleAfterMs;
-  try {
-    const st = statSync(path);
-    return Date.now() - st.mtimeMs > staleAfterMs;
-  } catch { return true; }
+  try { return Date.now() - statSync(path).mtimeMs > staleAfterMs; }
+  catch { return true; }
 }
 
 function tryTakeover(path: string, staleAfterMs: number): boolean {
   if (!isStale(path, staleAfterMs)) return false;
+  const current = readLock(path);
   const takeover = `${path}.${randomUUID()}.takeover`;
   try { renameSync(path, takeover); } catch { return false; }
+  try {
+    // Re-check after rename: only remove if it's the same stale lock we observed.
+    const moved = readLock(takeover);
+    if (current?.token && moved?.token !== current.token) return false;
+    if (current?.pid && moved?.pid !== current.pid) return false;
+  } catch { /* best effort */ }
   try { unlinkSync(takeover); } catch {}
   return true;
 }
 
-/** Acquire O_EXCL state lock with stale takeover by dead pid or age. */
-export function acquireStateLock(lockPath: string, options: LockOptions = {}): LockHandle {
+/** Acquire O_EXCL state lock with stale takeover by dead pid or age. Async to avoid blocking event loop. */
+export async function acquireStateLock(lockPath: string, options: LockOptions = {}): Promise<LockHandle> {
   const timeoutMs = options.timeoutMs ?? 5000;
   const staleAfterMs = options.staleAfterMs ?? 30000;
   const pollMs = options.pollMs ?? 25;
@@ -64,17 +69,18 @@ export function acquireStateLock(lockPath: string, options: LockOptions = {}): L
     try {
       const fd = openSync(lockPath, 'wx', 0o644);
       const acquiredAt = Date.now();
-      const payload = JSON.stringify({pid: process.pid, ts: acquiredAt, purpose: 'state-mutation'}) + '\n';
+      const token = randomUUID();
+      const payload = JSON.stringify({pid: process.pid, ts: acquiredAt, token, purpose: 'state-mutation'}) + '\n';
       try { writeSync(fd, payload, null, 'utf8'); fsyncSync(fd); } finally { closeSync(fd); }
       let released = false;
       return {
-        path: lockPath, pid: process.pid, acquiredAt,
+        path: lockPath, pid: process.pid, token, acquiredAt,
         release() {
           if (released) return;
           released = true;
           try {
             const cur = readLock(lockPath);
-            if (cur?.pid === process.pid) unlinkSync(lockPath);
+            if (cur?.token === token && cur?.pid === process.pid) unlinkSync(lockPath);
           } catch {}
         },
       };
@@ -84,14 +90,14 @@ export function acquireStateLock(lockPath: string, options: LockOptions = {}): L
       if (Date.now() >= deadline) {
         throw new Error(`StateLockTimeout: could not acquire ${lockPath} within ${timeoutMs}ms`);
       }
-      sleepSync(pollMs);
+      await sleep(pollMs);
     }
   }
 }
 
 /** Run operation while holding state lock. */
 export async function withStateLock<T>(lockPath: string, operation: () => Promise<T> | T, options: LockOptions = {}): Promise<T> {
-  const lock = acquireStateLock(lockPath, options);
+  const lock = await acquireStateLock(lockPath, options);
   try { return await operation(); }
   finally { lock.release(); }
 }

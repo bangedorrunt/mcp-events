@@ -1,6 +1,9 @@
 import {mkdtempSync, rmSync, readFileSync, mkdirSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {fork} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {dirname} from 'node:path';
 import {describe, expect, it, afterEach} from 'vitest';
 import {openStateStore, createSeenSet, acquireStateLock, statePaths} from '../../src/index.js';
 
@@ -27,23 +30,37 @@ describe('seen set', () => {
 });
 
 describe('state lock', () => {
-  it('acquires and releases', () => {
+  it('acquires and releases', async () => {
     const dir = tempDir();
     const lockPath = join(dir, 'locks', 'state.lock');
-    const h = acquireStateLock(lockPath, {timeoutMs: 200, pollMs: 10});
-    expect(() => acquireStateLock(lockPath, {timeoutMs: 50, pollMs: 10})).toThrow(/StateLockTimeout/);
+    const h = await acquireStateLock(lockPath, {timeoutMs: 200, pollMs: 10});
+    await expect(acquireStateLock(lockPath, {timeoutMs: 50, pollMs: 10})).rejects.toThrow(/StateLockTimeout/);
     h.release();
-    const h2 = acquireStateLock(lockPath, {timeoutMs: 200, pollMs: 10});
+    const h2 = await acquireStateLock(lockPath, {timeoutMs: 200, pollMs: 10});
     h2.release();
   });
 
-  it('takes over stale lock from dead pid', () => {
+  it('takes over stale lock from dead pid', async () => {
     const dir = tempDir();
     const lockPath = join(dir, 'locks', 'state.lock');
     mkdirSync(join(dir, 'locks'), {recursive: true});
     writeFileSync(lockPath, JSON.stringify({pid: 99999999, ts: Date.now() - 60_000}) + '\n');
-    const h = acquireStateLock(lockPath, {timeoutMs: 200, pollMs: 10, staleAfterMs: 30_000});
+    const h = await acquireStateLock(lockPath, {timeoutMs: 200, pollMs: 10, staleAfterMs: 30_000});
     h.release();
+  });
+
+  it('two contenders in one process: second waits then acquires without timeout', async () => {
+    const dir = tempDir();
+    const lockPath = join(dir, 'locks', 'state.lock');
+    const h1 = await acquireStateLock(lockPath, {timeoutMs: 200, pollMs: 10});
+    let acquired2 = false;
+    const p2 = acquireStateLock(lockPath, {timeoutMs: 1000, pollMs: 10}).then(h2 => { acquired2 = true; return h2; });
+    await new Promise(r => setTimeout(r, 60));
+    expect(acquired2).toBe(false);
+    h1.release();
+    const h2 = await p2;
+    expect(acquired2).toBe(true);
+    h2.release();
   });
 });
 
@@ -110,5 +127,31 @@ describe('StateStore', () => {
       observation: {type: 'event', event: {eventId: 'e1', name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}},
     });
     expect(r.duplicate).toBe(true);
+  });
+
+  it('two processes on one seat dir: exactly one non-duplicate storeBeforeAck', async () => {
+    const dir = tempDir();
+    const store = openStateStore({stateDir: dir, adapter: 'agy'});
+    await store.initialize();
+    const worker = join(dirname(fileURLToPath(import.meta.url)), 'two-process-worker.mjs');
+    const run = (id: string) => new Promise<any>((resolve, reject) => {
+      const child = fork(worker, [dir, id], {stdio: ['ignore', 'pipe', 'pipe', 'ipc']});
+      let out = ''; let err = '';
+      child.stdout?.on('data', d => out += d);
+      child.stderr?.on('data', d => err += d);
+      child.on('error', reject);
+      child.on('exit', code => {
+        if (code !== 0) return reject(new Error(`worker ${id} exit ${code}: ${err}\n${out}`));
+        try { resolve(JSON.parse(out.trim())); } catch (e) { reject(new Error(`bad worker output: ${out}\n${err}`)); }
+      });
+    });
+    const [a, b] = await Promise.all([run('A'), run('B')]);
+    const results = [a, b];
+    expect(results.filter(r => r.accepted && !r.duplicate)).toHaveLength(1);
+    expect(results.filter(r => r.duplicate)).toHaveLength(1);
+    const final = openStateStore({stateDir: dir, adapter: 'agy'});
+    await final.initialize();
+    expect(final.hasDelivered('e1')).toBe(true);
+    expect(final.readPending().items.filter(i => i.id === 'event:e1')).toHaveLength(1);
   });
 });
