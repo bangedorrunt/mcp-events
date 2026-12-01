@@ -1,0 +1,27 @@
+{
+  "name": "@mcp-events/conformance",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@mcp-events/adapter-agy": "0.0.0",
+    "@mcp-events/adapter-claude": "0.0.0",
+    "@mcp-events/adapter-opencode": "0.0.0",
+    "@mcp-events/adapter-pi": "0.0.0",
+    "@mcp-events/core": "0.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "typescript": "6.0.3",
+    "vitest": "5.1.2"
+  }
+}
