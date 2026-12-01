@@ -1,4 +1,4 @@
-import {closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync} from 'node:fs';
+import {closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync} from 'node:fs';
 import {dirname} from 'node:path';
 import {randomUUID} from 'node:crypto';
 
@@ -14,6 +14,8 @@ export interface LockOptions {
   timeoutMs?: number;    // default 5000
   staleAfterMs?: number; // default 30000
   pollMs?: number;       // default 25
+  /** @internal test hook: called before takeover rename */
+  _beforeTakeoverRename?: () => void;
 }
 
 function sleep(ms: number) {
@@ -43,17 +45,20 @@ function isStale(path: string, staleAfterMs: number): boolean {
   catch { return true; }
 }
 
-function tryTakeover(path: string, staleAfterMs: number): boolean {
+function tryTakeover(path: string, staleAfterMs: number, beforeRename?: () => void): boolean {
   if (!isStale(path, staleAfterMs)) return false;
   const current = readLock(path);
   const takeover = `${path}.${randomUUID()}.takeover`;
+  beforeRename?.();
   try { renameSync(path, takeover); } catch { return false; }
-  try {
-    // Re-check after rename: only remove if it's the same stale lock we observed.
-    const moved = readLock(takeover);
-    if (current?.token && moved?.token !== current.token) return false;
-    if (current?.pid && moved?.pid !== current.pid) return false;
-  } catch { /* best effort */ }
+  const moved = readLock(takeover);
+  const mismatch = (current?.token && moved?.token !== current.token) || (current?.pid && moved?.pid !== current.pid);
+  if (mismatch) {
+    // Put back without clobbering a newer lock.
+    try { linkSync(takeover, path); } catch { /* EEXIST or missing: path already claimed */ }
+    try { unlinkSync(takeover); } catch {}
+    return false;
+  }
   try { unlinkSync(takeover); } catch {}
   return true;
 }
@@ -86,7 +91,7 @@ export async function acquireStateLock(lockPath: string, options: LockOptions = 
       };
     } catch (error: any) {
       if (error?.code !== 'EEXIST') throw error;
-      if (tryTakeover(lockPath, staleAfterMs)) continue;
+      if (tryTakeover(lockPath, staleAfterMs, options._beforeTakeoverRename)) continue;
       if (Date.now() >= deadline) {
         throw new Error(`StateLockTimeout: could not acquire ${lockPath} within ${timeoutMs}ms`);
       }

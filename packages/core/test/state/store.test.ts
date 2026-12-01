@@ -62,6 +62,22 @@ describe('state lock', () => {
     expect(acquired2).toBe(true);
     h2.release();
   });
+
+  it('takeover mismatch puts live holder lock back at path', async () => {
+    const dir = tempDir();
+    const lockPath = join(dir, 'locks', 'state.lock');
+    mkdirSync(join(dir, 'locks'), {recursive: true});
+    // stale lock that will look stale
+    writeFileSync(lockPath, JSON.stringify({pid: 99999999, ts: Date.now() - 60_000, token: 'stale'}) + '\n');
+    const live = {pid: process.pid, ts: Date.now(), token: 'live-holder', purpose: 'state-mutation'};
+    await expect(acquireStateLock(lockPath, {
+      timeoutMs: 120, pollMs: 10, staleAfterMs: 30_000,
+      _beforeTakeoverRename: () => { writeFileSync(lockPath, JSON.stringify(live) + '\n'); },
+    })).rejects.toThrow(/StateLockTimeout/);
+    const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
+    expect(cur.token).toBe('live-holder');
+    expect(cur.pid).toBe(process.pid);
+  });
 });
 
 describe('StateStore', () => {
