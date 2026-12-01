@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: MIT
  */
 import {z} from 'zod';
-import {createRequire} from 'node:module';
 import {ProtocolErrorCode} from '@modelcontextprotocol/client';
 
 // Events Beta specification: https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx
@@ -41,7 +40,16 @@ export const EventProtocolErrorCode = {
   Unsupported: -32026,
   CallbackEndpointError: -32027,
 } as const;
-export const clientInfo = {name: 'pi-mcp-events', version: createRequire(import.meta.url)('../package.json').version as string};
+
+declare const __MCP_EVENTS_VERSION__: string | undefined;
+declare const __CLAUDE_MCP_EVENTS_VERSION__: string | undefined;
+const mcpEventsVersion =
+  typeof __MCP_EVENTS_VERSION__ !== 'undefined' && __MCP_EVENTS_VERSION__
+    ? __MCP_EVENTS_VERSION__
+    : typeof __CLAUDE_MCP_EVENTS_VERSION__ !== 'undefined' && __CLAUDE_MCP_EVENTS_VERSION__
+      ? __CLAUDE_MCP_EVENTS_VERSION__
+      : '0.0.0-dev';
+export const clientInfo = {name: 'pi-mcp-events', version: mcpEventsVersion};
 export const clientCapabilities = {extensions: {[EVENTS_EXTENSION]: {}}};
 export const record = z.record(z.string(), z.unknown());
 export const cursor = z.string().nullable().optional().transform(value => value ?? null);
