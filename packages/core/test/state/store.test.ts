@@ -1,0 +1,114 @@
+import {mkdtempSync, rmSync, readFileSync, mkdirSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {describe, expect, it, afterEach} from 'vitest';
+import {openStateStore, createSeenSet, acquireStateLock, statePaths} from '../../src/index.js';
+
+const dirs: string[] = [];
+function tempDir() {
+  const d = mkdtempSync(join(tmpdir(), 'mcp-events-state-'));
+  dirs.push(d);
+  return d;
+}
+afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, {recursive: true, force: true}); });
+
+describe('seen set', () => {
+  it('is bounded FIFO and dedupes', () => {
+    const seen = createSeenSet(3, ['a', 'b']);
+    expect(seen.has('a')).toBe(true);
+    expect(seen.mark('a')).toBe(false);
+    expect(seen.mark('c')).toBe(true);
+    expect(seen.mark('d')).toBe(true); // evicts a
+    expect(seen.has('a')).toBe(false);
+    expect(seen.has('b')).toBe(true);
+    expect(seen.ids()).toEqual(['b', 'c', 'd']);
+    expect(seen.toJSON()).toEqual({v: 1, max: 3, ids: ['b', 'c', 'd']});
+  });
+});
+
+describe('state lock', () => {
+  it('acquires and releases', () => {
+    const dir = tempDir();
+    const lockPath = join(dir, 'locks', 'state.lock');
+    const h = acquireStateLock(lockPath, {timeoutMs: 200, pollMs: 10});
+    expect(() => acquireStateLock(lockPath, {timeoutMs: 50, pollMs: 10})).toThrow(/StateLockTimeout/);
+    h.release();
+    const h2 = acquireStateLock(lockPath, {timeoutMs: 200, pollMs: 10});
+    h2.release();
+  });
+
+  it('takes over stale lock from dead pid', () => {
+    const dir = tempDir();
+    const lockPath = join(dir, 'locks', 'state.lock');
+    mkdirSync(join(dir, 'locks'), {recursive: true});
+    writeFileSync(lockPath, JSON.stringify({pid: 99999999, ts: Date.now() - 60_000}) + '\n');
+    const h = acquireStateLock(lockPath, {timeoutMs: 200, pollMs: 10, staleAfterMs: 30_000});
+    h.release();
+  });
+});
+
+describe('StateStore', () => {
+  it('initializes layout and canonical files', async () => {
+    const dir = tempDir();
+    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    await store.initialize();
+    const layout = store.readLayout();
+    expect(layout?.v).toBe(1);
+    expect(layout?.adapter).toBe('pi');
+    expect(store.readSeen()).toEqual({v: 1, max: 8192, ids: []});
+    expect(store.readCursors()).toEqual({v: 1, cursors: {}});
+    expect(store.readPending()).toEqual({v: 1, items: []});
+  });
+
+  it('storeBeforeAck is durable and dedupes by seen', async () => {
+    const dir = tempDir();
+    const store = openStateStore({stateDir: dir, adapter: 'agy'});
+    await store.initialize();
+    const r1 = await store.storeBeforeAck({
+      watchKey: 'w1',
+      seenEventId: 'e1',
+      observation: {type: 'event', event: {eventId: 'e1', name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}},
+      cursor: 'c1',
+    });
+    expect(r1).toEqual({accepted: true, duplicate: false, itemId: 'event:e1'});
+    // persisted on disk
+    const paths = statePaths(dir);
+    const seen = JSON.parse(readFileSync(paths.seen, 'utf8'));
+    expect(seen.ids).toContain('e1');
+    const pending = JSON.parse(readFileSync(paths.pending, 'utf8'));
+    expect(pending.items[0].id).toBe('event:e1');
+    const cursors = JSON.parse(readFileSync(paths.cursors, 'utf8'));
+    expect(cursors.cursors.w1).toBe('c1');
+
+    const r2 = await store.storeBeforeAck({
+      watchKey: 'w1',
+      seenEventId: 'e1',
+      observation: {type: 'event', event: {eventId: 'e1', name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}},
+      cursor: 'c1',
+    });
+    expect(r2.duplicate).toBe(true);
+    expect(r2.accepted).toBe(false);
+  });
+
+  it('crash between store and ack leaves durable pending/seen/cursor', async () => {
+    const dir = tempDir();
+    const store = openStateStore({stateDir: dir, adapter: 'opencode'});
+    await store.initialize();
+    await store.storeBeforeAck({
+      watchKey: 'w1', seenEventId: 'e1', cursor: 'c1',
+      observation: {type: 'event', event: {eventId: 'e1', name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}},
+    });
+    // simulate crash: no acknowledge, open new store
+    const store2 = openStateStore({stateDir: dir, adapter: 'opencode'});
+    await store2.initialize();
+    expect(store2.hasDelivered('e1')).toBe(true);
+    expect(store2.getCursor('w1')).toBe('c1');
+    expect(store2.readPending().items.map(i => i.id)).toEqual(['event:e1']);
+    // replay same event => duplicate
+    const r = await store2.storeBeforeAck({
+      watchKey: 'w1', seenEventId: 'e1', cursor: 'c1',
+      observation: {type: 'event', event: {eventId: 'e1', name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}},
+    });
+    expect(r.duplicate).toBe(true);
+  });
+});
