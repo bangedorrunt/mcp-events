@@ -24,6 +24,13 @@ export type WebhookRegistration = {
   bind(id: string): void;
   close(): Promise<void>;
 };
+
+export interface WebhookReceiverPort {
+  start(): Promise<void>;
+  register(accept: (body: WebhookDelivery) => Promise<void> | void, restoredIdentity?: WebhookIdentity): WebhookRegistration;
+  address(): import('node:net').AddressInfo | string | null | undefined;
+  close(): Promise<void>;
+}
 export const webhookOptionsSchema = z.object({
   publicUrl: z.url(), host: z.string().min(1).default('127.0.0.1'), port: z.number().int().min(0).max(65535),
   tls: z.object({key: z.string().min(1), cert: z.string().min(1)}).optional(),

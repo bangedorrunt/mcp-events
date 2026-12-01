@@ -80,17 +80,18 @@ export const pollResult = completeResult.extend({
   events: z.array(occurrence), cursor, truncated: z.boolean(),
   hasMore: z.boolean(), nextPollMs: z.number().int().nonnegative(),
 });
+export const deliveryStatusSchema = z.object({
+  active: z.boolean(), lastDeliveryAt: timestamp.nullable().optional(),
+  lastError: z.enum(['connection_refused', 'timeout', 'tls_error', 'http_4xx', 'http_5xx', 'challenge_failed']).nullable().optional(),
+  failedSince: timestamp.nullable().optional(),
+  throttled: z.boolean().optional(), retryAfterMs: z.number().int().nonnegative().optional(),
+});
 export const subscribeResult = completeResult.extend({
   id: z.string().min(1), refreshBefore: timestamp.nullable(),
   cursor, truncated: z.boolean(),
-  deliveryStatus: z.object({
-    active: z.boolean(), lastDeliveryAt: timestamp.nullable().optional(),
-    lastError: z.enum(['connection_refused', 'timeout', 'tls_error', 'http_4xx', 'http_5xx', 'challenge_failed']).nullable().optional(),
-    failedSince: timestamp.nullable().optional(),
-    throttled: z.boolean().optional(), retryAfterMs: z.number().int().nonnegative().optional(),
-  }).optional(),
+  deliveryStatus: deliveryStatusSchema.optional(),
 });
-export type WebhookDeliveryStatus = NonNullable<z.infer<typeof subscribeResult>['deliveryStatus']>;
+export type WebhookDeliveryStatus = z.infer<typeof deliveryStatusSchema>;
 export const remoteError = z.object({code: z.number().int(), message: z.string(), data: record.optional()});
 export const activeNotification = z.object({
   cursor, truncated: z.boolean(), heartbeatMs: z.number().int().positive().max(Number.MAX_SAFE_INTEGER / 3).optional(),

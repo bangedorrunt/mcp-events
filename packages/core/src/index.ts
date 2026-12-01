@@ -9,7 +9,7 @@ export type {
   LoadMarkerV1,
   MigrationFileV1,
   ObservationV1,
-  PayloadMode,
+  PayloadMode as StatePayloadMode,
   PendingFileV1,
   PendingItemV1,
   ProtocolErrorV1,
@@ -51,21 +51,59 @@ export {
 // Non-state core (ported from pi-mcp-events fork, stronger pieces from agy/opencode where noted)
 export { EventsClient, type ClientOptions, type CatchUpOptions, type WatchOptions, type Watch, type WatchStatus as ClientWatchStatus, type Observation } from "./client.js";
 export { EventsClientError, EventsClientErrorCode, limitExceeded } from "./errors.js";
-export { createHttpTransport, EventsWire } from "./wire.js";
+export { createHttpTransport, EventsWire, nameHeader } from "./wire.js";
 export {
   EVENTS_EXTENSION,
   PROTOCOL_VERSION,
+  SUBSCRIPTION_ID,
+  clientInfo,
+  clientCapabilities,
   EventMethod,
   EventNotification,
   EventProtocolError,
   EventProtocolErrorCode,
+  canonical,
+  normalizeTimestampOffset,
+  deliveryMode,
+  descriptor,
+  occurrence,
+  completeResult,
+  catalogResult,
+  pollResult,
+  deliveryStatusSchema,
+  subscribeResult,
+  remoteError,
+  activeNotification,
+  heartbeatNotification,
+  errorNotification,
   type DeliveryMode,
   type EventDescriptor,
   type EventOccurrence,
   type WebhookDeliveryStatus,
 } from "./protocol.js";
-export { WebhookReceiver, type WebhookOptions, type WebhookRegistration, type WebhookDelivery } from "./webhook.js";
-export { parseConfig, readConfig, createTransport, createReceiver, type EventsConfig, type ServerConfig } from "./config.js";
+export {
+  WebhookReceiver,
+  webhookOptionsSchema,
+  validateWebhookAddress,
+  type WebhookOptions,
+  type WebhookRegistration,
+  type WebhookDelivery,
+  type WebhookReceiverPort,
+} from "./webhook.js";
+export {
+  parseConfig,
+  readConfig,
+  createTransport,
+  createReceiver,
+  payloadModeSchema,
+  readTokenFile,
+  type EventsConfig,
+  type ServerConfig,
+  type WatchConfig,
+  type WebhookConfig,
+  type ClientConfig,
+  type PayloadMode,
+} from "./config.js";
 export { normalizeRequestError } from "./request-error.js";
 export { retryable, retryOperation } from "./retry.js";
 export { boundedResponse, defaultResponseLimits, type ResponseLimits } from "./http-limits.js";
@@ -83,11 +121,20 @@ export { listenCatalog } from "./catalog.js";
 export { watchOptionsSchema, clientSettingsSchema } from "./options.js";
 export {
   webhookIdentitySchema,
+  webhookSecretSchema,
   createWebhookIdentity,
   createWebhookSecret,
   rotateWebhookSecret,
+  WebhookIdentities,
   type WebhookIdentity,
 } from "./webhook-identities.js";
 export { subscribeWebhook } from "./webhook-subscription.js";
 export { recordDelivery, type DeliveryLogRow } from "./delivery-log.js";
 export { writeLoadMarker, readLoadMarker, pluginLoadMarker, type LoadMarker } from "./load-marker.js";
+export { failureDiagnostic, webhookDiagnostic } from "./diagnostics.js";
+
+// Pi/agy state helpers (ported for adapter compat; v1 store is in state/*)
+export { Inbox, Checkpoints, type InboxItem, type InboxOptions, type CheckpointOptions } from "./inbox.js";
+export { SessionState, type SessionStateOptions, type PersistenceWarning } from "./session-state.js";
+export { WatchDefinitions, watchDefinition, type WatchDefinition } from "./watch-definitions.js";
+export { encodeState, decodeState, readState, writeState } from "./state-file.js";

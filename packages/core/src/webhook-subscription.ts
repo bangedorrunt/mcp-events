@@ -9,7 +9,7 @@ import {completeResult, EventMethod, EventProtocolError, normalizeTimestampOffse
 import {normalizeRequestError} from './request-error.js';
 import {retryOperation} from './retry.js';
 import type {WebhookIdentity} from './webhook-identities.js';
-import type {WebhookReceiver} from './webhook.js';
+import type {WebhookReceiverPort} from './webhook.js';
 import type {EventsWire} from './wire.js';
 
 type SubscriptionOptions = {
@@ -34,7 +34,7 @@ type Callbacks = {
   retrying(): Promise<void>;
 };
 
-export async function subscribeWebhook(wire: EventsWire, receiver: WebhookReceiver, options: SubscriptionOptions, watchSignal: AbortSignal, callbacks: Callbacks) {
+export async function subscribeWebhook(wire: EventsWire, receiver: WebhookReceiverPort, options: SubscriptionOptions, watchSignal: AbortSignal, callbacks: Callbacks) {
   const stopped = new AbortController();
   const signal = AbortSignal.any([watchSignal, stopped.signal]);
   let tail = Promise.resolve();

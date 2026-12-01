@@ -29,6 +29,8 @@ export type WatchOptions = {
   arguments: Record<string, unknown>;
   mode: 'poll' | 'push' | 'webhook';
   webhookIdentity?: WebhookIdentity;
+  rotateSecretOnRefresh?: boolean;
+  onWebhookSecretRotated?: (identity: WebhookIdentity) => Promise<void> | void;
   ttlMs?: number | null;
   cursor?: string | null;
   maxAgeMs?: number;

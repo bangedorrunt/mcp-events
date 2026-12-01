@@ -14,6 +14,9 @@ import {canonical} from './protocol.js';
 import {WebhookReceiver, webhookOptionsSchema, validateWebhookAddress} from './webhook.js';
 import {createHttpTransport} from './wire.js';
 
+export const payloadModeSchema = z.enum(['full', 'hint']);
+export type PayloadMode = z.infer<typeof payloadModeSchema>;
+
 const environmentValue = z.union([
   z.string(), z.strictObject({env: z.string().min(1), prefix: z.string().optional()}),
 ]);
@@ -48,6 +51,9 @@ const configSchema = z.strictObject({
 });
 export type EventsConfig = z.output<typeof configSchema>;
 export type ServerConfig = z.output<typeof serverSchema>;
+export type WatchConfig = EventsConfig['watches'][number];
+export type WebhookConfig = NonNullable<EventsConfig['webhook']>;
+export type ClientConfig = EventsConfig['client'];
 
 function invalid(message: string, details?: Record<string, unknown>): never {
   throw new EventsClientError(ErrorCode.InvalidConfiguration, message, {details});
@@ -107,6 +113,18 @@ function environment(input?: Record<string, z.output<typeof environmentValue>>) 
     return [key, `${value.prefix ?? ''}${resolved}`];
   }));
 }
+export async function readTokenFile(path: string): Promise<string> {
+  try {
+    const {readFile} = await import('node:fs/promises');
+    const token = (await readFile(path, 'utf8')).trim();
+    if (!token) throw new EventsClientError(ErrorCode.ConfigurationReadFailed, 'MCP Events token file is empty', {details: {path}});
+    return token;
+  } catch (error) {
+    if (error instanceof EventsClientError) throw error;
+    throw new EventsClientError(ErrorCode.ConfigurationReadFailed, 'Could not read MCP Events token file', {cause: error, details: {path}});
+  }
+}
+
 export function createTransport(server: ServerConfig, baseDirectory: string): Transport {
   if (server.transport === 'http') {
     const values = environment(server.headers);
