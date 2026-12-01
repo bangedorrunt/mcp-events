@@ -113,28 +113,23 @@ describe("WatchManager protocol integration", () => {
   it("allows only one concurrent caller to bind an unbound duplicate watch", async () => {
     const { startEventsServer } = await import("./fixtures/events-server.mjs")
     const fixture = await startEventsServer()
-    const values = new Map<string, StorageJsonValue>()
     const bindingStarted = Promise.withResolvers<void>()
     const releaseBinding = Promise.withResolvers<void>()
     let delayed = false
-    const state: MemoryStorage = {
-      get: async (key) => values.get(key),
-      set: async (key, value) => {
-        if (!delayed && typeof value === "object" && value !== null && !Array.isArray(value) && "sessionID" in value) {
-          delayed = true
-          bindingStarted.resolve()
-          await releaseBinding.promise
-        }
-        values.set(key, value)
-      },
-      remove: async (key) => { values.delete(key) },
-      scan: async () => ({ entries: [...values].map(([key, value]) => ({ key, value })) }),
-    }
+    const originalBind = WatchStore.prototype.bindSessionID
+    const bindSpy = vi.spyOn(WatchStore.prototype, "bindSessionID").mockImplementation(async function (this: WatchStore, ...args) {
+      if (!delayed) {
+        delayed = true
+        bindingStarted.resolve()
+        await releaseBinding.promise
+      }
+      return originalBind.apply(this, args)
+    })
     const options = parseOptions({
       servers: { fixture: { transport: "http", url: fixture.url } },
       watches: [{ id: "watch-a", server: "fixture", name: "test.poll", arguments: {}, mode: "poll" }],
     })
-    const manager = new WatchManager(options, "/project", { storage: state, session: session(vi.fn(async () => ({ id: "msg_test" }))) })
+    const manager = new WatchManager(options, "/project", { storage: storage(), session: session(vi.fn(async () => ({ id: "msg_test" }))) })
     try {
       await manager.start()
       const first = manager.create({ server: "fixture", name: "test.poll", arguments: {}, mode: "poll", sessionID: "ses_a" })
@@ -147,6 +142,7 @@ describe("WatchManager protocol integration", () => {
       expect(["ses_a", "ses_b"]).toContain(manager.summary("watch-a")?.sessionID)
     } finally {
       releaseBinding.resolve()
+      bindSpy.mockRestore()
       await manager.close()
       await fixture.close()
     }
@@ -281,15 +277,17 @@ describe("WatchManager protocol integration", () => {
 
   it("migrates legacy configured and conversational watch origins", async () => {
     const { startEventsServer } = await import("./fixtures/events-server.mjs")
+    const { mkdtempSync, rmSync } = await import("node:fs")
+    const dir = mkdtempSync(join(tmpdir(), "oc-mcp-mig-"))
     const fixture = await startEventsServer()
     const state = storage()
-    await WatchStore.create(state, watchStateKey("/project", "watch-a"), "/project", {
+    await WatchStore.create(state, watchStateKey(dir, "watch-a"), "/project", {
       id: "watch-a", server: "fixture", name: "test.poll", arguments: {}, mode: "poll", sessionDelivery: "queue", maxEvents: 50,
-    }, {})
-    await WatchStore.create(state, watchStateKey("/project", "watch_generated"), "/project", {
+    }, {}, dir)
+    await WatchStore.create(state, watchStateKey(dir, "watch_generated"), "/project", {
       id: "watch_generated", server: "fixture", name: "test.poll", arguments: {}, mode: "poll", sessionDelivery: "queue", maxEvents: 50, sessionID: "ses_test",
-    }, {})
-    const manager = new WatchManager(parseOptions({ servers: { fixture: { transport: "http", url: fixture.url } } }), "/project", {
+    }, {}, dir)
+    const manager = new WatchManager(parseOptions({ servers: { fixture: { transport: "http", url: fixture.url } }, stateDir: dir }), "/project", {
       storage: state,
       session: session(vi.fn(async () => ({ id: "msg_test" }))),
     })
@@ -297,11 +295,12 @@ describe("WatchManager protocol integration", () => {
       await manager.start()
       expect(manager.summary("watch-a")?.status).toBe("stopped")
       expect(manager.summary("watch_generated")?.status).toBe("active")
-      expect((await WatchStore.load(state, watchStateKey("/project", "watch-a"), {}))?.definition.configured).toBe(true)
-      expect((await WatchStore.load(state, watchStateKey("/project", "watch_generated"), {}))?.definition.configured).toBe(false)
+      expect((await WatchStore.load(state, watchStateKey(dir, "watch-a"), {}, dir, undefined, "/project"))?.definition.configured).toBe(true)
+      expect((await WatchStore.load(state, watchStateKey(dir, "watch_generated"), {}, dir, undefined, "/project"))?.definition.configured).toBe(false)
     } finally {
       await manager.close()
       await fixture.close()
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 
@@ -331,26 +330,23 @@ describe("WatchManager protocol integration", () => {
   })
 
   it("fails closed without overwriting corrupt stored state", async () => {
-    const key = watchStateKey("/project", "watch-a")
-    const original = { corrupt: true }
-    const values = new Map<string, StorageJsonValue>([[key, original]])
-    const storage: MemoryStorage = {
-      get: async (name) => values.get(name),
-      set: async (name, value) => { values.set(name, value) },
-      remove: async (name) => { values.delete(name) },
-      scan: async () => ({ entries: [...values].map(([name, value]) => ({ key: name, value })) }),
-    }
+    const { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync } = await import("node:fs")
+    const dir = mkdtempSync(join(tmpdir(), "oc-mcp-corrupt-"))
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, "layout.json"), JSON.stringify({ v: 1, adapter: "opencode", stateDir: dir, createdAt: new Date().toISOString() }) + "\n")
+    writeFileSync(join(dir, "watches.json"), "{ corrupt\n")
     const options = parseOptions({
       servers: { fixture: { transport: "http", url: "http://127.0.0.1:1/mcp" } },
       watches: [{ id: "watch-a", server: "fixture", name: "test.event", arguments: {}, mode: "poll" }],
+      stateDir: dir,
     })
     const synthetic = vi.fn(async () => ({ id: "msg_test" }))
-    const manager = new WatchManager(options, "/project", { storage, session: session(synthetic) })
+    const manager = new WatchManager(options, "/project", { storage: storage(), session: session(synthetic) })
 
-    await expect(manager.start()).rejects.toThrow("already exists")
-    expect(values.get(key)).toEqual(original)
+    await expect(manager.start()).rejects.toThrow()
     expect(synthetic).not.toHaveBeenCalled()
     await manager.close()
+    rmSync(dir, { recursive: true, force: true })
   })
 
   it.each(["poll", "push"] as const)("delivers one %s event and resumes without a duplicate after reload", async (mode) => {

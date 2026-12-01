@@ -54,7 +54,7 @@ describe("WatchManager flush retry", () => {
     const manager = new WatchManager(opts, "/project", { storage: storage(), session })
     try {
       await manager.start()
-      await waitFor(() => readdirSync(dir).some((name) => name.endsWith(".watch.json")))
+      await waitFor(() => readdirSync(dir).includes("layout.json") && readdirSync(dir).includes("watches.json"))
     } finally {
       await manager.close()
       await fixture.close()
@@ -65,6 +65,7 @@ describe("WatchManager flush retry", () => {
   it("keeps a pre-session batch pending and delivers it once a root session exists", async () => {
     const { startEventsServer } = await import("./fixtures/events-server.mjs")
     const fixture = await startEventsServer()
+    const dir = mkdtempSync(join(tmpdir(), "oc-mcp-events-flush-"))
     let sessions: SessionInfo[] = []
     const synthetic = vi.fn(async () => {})
     const session: SessionGateway = {
@@ -77,18 +78,24 @@ describe("WatchManager flush retry", () => {
       synthetic,
     }
     const state = storage()
-    const snapshot = async (): Promise<Record<string, unknown>> => {
-      const entries = (await state.scan({ prefix: "" })).entries
-      const row = entries.find(({ value }) => typeof value === "object" && value !== null && !Array.isArray(value) && (value as Record<string, unknown>).definition !== undefined)
-      return (row?.value ?? {}) as Record<string, unknown>
-    }
     const opts = parseOptions({
       servers: { fixture: { transport: "http", url: fixture.url } },
       watches: [{ id: "watch-a", server: "fixture", name: "test.push", mode: "push" }],
+      stateDir: dir,
       batchMs: 1,
       maxDeliveryRetries: 10,
       deliveryTimeoutMs: 100,
     })
+    const snapshot = async (): Promise<Record<string, unknown>> => {
+      const { readFileSync, existsSync } = await import("node:fs")
+      if (!existsSync(join(dir, "watches.json"))) return {}
+      const watches = JSON.parse(readFileSync(join(dir, "watches.json"), "utf8"))
+      const pending = JSON.parse(readFileSync(join(dir, "pending.json"), "utf8"))
+      const cursors = JSON.parse(readFileSync(join(dir, "cursors.json"), "utf8"))
+      const w = watches.watches[0] ?? {}
+      const curEntry = cursors.cursors[w.id]
+      return { ...w, cursor: curEntry?.cursor ?? null, pending: pending.items, lastError: w.lastError }
+    }
     const manager = new WatchManager(opts, "/project", { storage: state, session })
     try {
       await manager.start()
@@ -106,6 +113,7 @@ describe("WatchManager flush retry", () => {
     } finally {
       await manager.close()
       await fixture.close()
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 

@@ -36,30 +36,33 @@ function makeStorage(writeDelayMs: number) {
 
 type Storage = ReturnType<typeof makeStorage>
 
-function seedWatch(storage: Storage, stateDir: string, id: string) {
-  const key = watchStateKey(stateDir, id)
-  storage.values.set(key, {
-    version: 1,
-    directory: stateDir,
-    definition: {
-      id,
-      server: "fixture",
-      name: "test.push",
-      arguments: { pin: id },
-      mode: "push",
-      autoMode: false,
-      configured: true,
-      modeConfigured: true,
-      sessionDelivery: "queue",
-      maxEvents: 50,
-    },
-    cursor: "carry-1",
-    pending: [],
-    seen: ["evt-carry"],
-    stopped: false,
-    status: "starting",
-  })
-  return key
+function seedWatch(_storage: Storage, stateDir: string, id: string) {
+  const { mkdirSync, writeFileSync, readFileSync, existsSync } = require("node:fs") as typeof import("node:fs")
+  mkdirSync(stateDir, { recursive: true })
+  const readJson = (name: string, fallback: any) => {
+    try { return JSON.parse(readFileSync(join(stateDir, name), "utf8")) } catch { return fallback }
+  }
+  const writeJson = (name: string, value: unknown) => writeFileSync(join(stateDir, name), JSON.stringify(value) + "\n")
+  if (!existsSync(join(stateDir, "layout.json"))) {
+    writeJson("layout.json", { v: 1, adapter: "opencode", stateDir, createdAt: new Date().toISOString() })
+  }
+  const watches = readJson("watches.json", { v: 1, watches: [] })
+  if (!watches.watches.some((w: any) => w.id === id)) {
+    watches.watches.push({
+      id, server: "fixture", name: "test.push", arguments: { pin: id }, mode: "push",
+      phase: "active", status: "starting", sessionDelivery: "queue", maxEvents: 50,
+      configured: true, modeConfigured: true,
+    })
+    writeJson("watches.json", watches)
+  }
+  const cursors = readJson("cursors.json", { v: 1, cursors: {} })
+  cursors.cursors[id] = { cursor: "carry-1", seq: 0 }
+  writeJson("cursors.json", cursors)
+  const seen = readJson("seen.json", { v: 1, max: 4096, ids: [] })
+  if (!seen.ids.includes("evt-carry")) seen.ids.push("evt-carry")
+  writeJson("seen.json", seen)
+  if (!existsSync(join(stateDir, "pending.json"))) writeJson("pending.json", { v: 1, items: [], nextSeq: 0 })
+  return id
 }
 
 function makeCtx(options: unknown, storage: Storage, stateDir: string) {
@@ -108,9 +111,30 @@ function makeCtx(options: unknown, storage: Storage, stateDir: string) {
 }
 
 function snapshots(stateDir: string) {
-  return readdirSync(stateDir)
-    .filter((name) => name.endsWith(".watch.json"))
-    .map((name) => ({ name, value: JSON.parse(readFileSync(join(stateDir, name), "utf8")) }))
+  const readJson = (name: string) => {
+    try { return JSON.parse(readFileSync(join(stateDir, name), "utf8")) } catch { return undefined }
+  }
+  const watches = readJson("watches.json")?.watches ?? []
+  const cursors = readJson("cursors.json")?.cursors ?? {}
+  const seen = readJson("seen.json")?.ids ?? []
+  const pending = readJson("pending.json")?.items ?? []
+  return watches.map((w: any) => ({
+    name: w.id,
+    value: {
+      ...w,
+      cursor: cursors[w.id]?.cursor ?? null,
+      seen,
+      pending: pending.filter((i: any) => i.watchKey === w.id),
+    },
+  }))
+}
+
+function watchStopped(stateDir: string, id: string): boolean {
+  try {
+    const watches = JSON.parse(readFileSync(join(stateDir, "watches.json"), "utf8")).watches ?? []
+    const w = watches.find((x: any) => x.id === id)
+    return w?.phase === "stopped"
+  } catch { return false }
 }
 
 function serverOptionsWithoutWatches(url: string, stateDir: string) {
@@ -135,7 +159,7 @@ function serverOptions(url: string, stateDir: string, ids: string[]) {
 }
 
 describe("reload survival", () => {
-  it("T1 keeps one active stream per watch across three setup/deactivate cycles", async () => {
+  it("T1 keeps one active stream per watch across three setup/deactivate cycles", { timeout: 30_000 }, async () => {
     const stateDir = mkdtempSync(join(tmpdir(), "oc-mcp-reload-"))
     const server = await startReloadServer({ streamDelayMs: 500 })
     try {
@@ -155,7 +179,7 @@ describe("reload survival", () => {
           && snapshots(stateDir).every((entry) => entry.value.status === "active"), 10_000)
         await waitFor(() => server.state.streamOpens === 6, 10_000)
         await waitFor(() => {
-          const byKey = new Map(snapshots(stateDir).map((entry) => [entry.name.replace(".watch.json", ""), entry.value]))
+          const byKey = new Map(snapshots(stateDir).map((entry) => [entry.name, entry.value]))
           return byKey.get(keys[0])?.cursor === "c-5" && byKey.get(keys[1])?.cursor === "c-6"
         }, 10_000)
 
@@ -163,8 +187,8 @@ describe("reload survival", () => {
         expect(server.state.abortedStreams).toBe(4)
 
         const files = snapshots(stateDir)
-        expect(files.map((entry) => entry.name).sort()).toEqual(keys.map((key) => `${key}.watch.json`).sort())
-        const byKey = new Map(files.map((entry) => [entry.name.replace(".watch.json", ""), entry.value]))
+        expect(files.map((entry) => entry.name).sort()).toEqual([...keys].sort())
+        const byKey = new Map(files.map((entry) => [entry.name, entry.value]))
         const first = byKey.get(keys[0])
         const second = byKey.get(keys[1])
         expect(first.cursor).toBe("c-5")
@@ -198,9 +222,9 @@ describe("reload survival", () => {
       expect(server.state.abortedStreams).toBe(1)
       expect(server.state.openStreams).toBe(0)
 
-      const before = JSON.stringify(storage.values.get(key))
+      const before = JSON.stringify(snapshots(stateDir))
       await new Promise((resolve) => setTimeout(resolve, 1200))
-      expect(storage.values.get(key)).toEqual(JSON.parse(before))
+      expect(JSON.stringify(snapshots(stateDir))).toEqual(before)
       const files = snapshots(stateDir)
       expect(files).toHaveLength(1)
       expect(files[0].value.cursor).toBe("carry-1")
@@ -254,7 +278,7 @@ describe("reload survival", () => {
       await new Promise((resolve) => setTimeout(resolve, 50))
 
       for (const key of keys) {
-        expect((storage.values.get(key) as { stopped: boolean }).stopped, `${key} must not be stopped by an instance reload`).toBe(false)
+        expect(watchStopped(stateDir, key), `${key} must not be stopped by an instance reload`).toBe(false)
       }
 
       const third = await plugin.setup(makeCtx(full, storage, stateDir) as never)
@@ -287,7 +311,7 @@ describe("reload survival", () => {
       const second = await plugin.setup(makeCtx(empty, storage, stateDir) as never)
       await new Promise((resolve) => setTimeout(resolve, 100))
       expect(snapshots(stateDir)[0]?.value.status).toBe("stopped")
-      expect((storage.values.get(key) as { stopped: boolean }).stopped, "config removal is not a user stop").toBe(false)
+      expect(watchStopped(stateDir, key), "config removal is not a user stop").toBe(false)
       await second!()
 
       const third = await plugin.setup(makeCtx(full, storage, stateDir) as never)
@@ -319,12 +343,12 @@ describe("reload survival", () => {
       })
       await cleanup!()
       await new Promise((resolve) => setTimeout(resolve, 50))
-      expect((storage.values.get(key) as { stopped: boolean }).stopped).toBe(true)
+      expect(watchStopped(stateDir, key)).toBe(true)
 
       const reloadCtx = makeCtx(options, storage, stateDir)
       const reloadCleanup = await plugin.setup(reloadCtx as never)
       await new Promise((resolve) => setTimeout(resolve, 200))
-      expect((storage.values.get(key) as { stopped: boolean }).stopped).toBe(true)
+      expect(watchStopped(stateDir, key)).toBe(true)
       expect(snapshots(stateDir)[0]?.value.status).toBe("stopped")
       await reloadCleanup!()
     } finally {

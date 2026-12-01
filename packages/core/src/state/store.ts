@@ -40,7 +40,7 @@ export interface StateStore {
   hasDelivered(eventId: string): boolean;
   markDelivered(eventId: string): Promise<void>;
   storeBeforeAck(input: StoreBeforeAckInput): Promise<StoreBeforeAckResult>;
-  claimPending(options: {owner: string; max: number; ceilingMs?: number}): Promise<PendingItemV1[]>;
+  claimPending(options: {owner: string; max: number; ceilingMs?: number; watchKey?: string}): Promise<PendingItemV1[]>;
   renewClaim(owner: string): Promise<void>;
   acknowledgePending(itemIds: readonly string[]): Promise<void>;
   reloadCheckpoints(): Promise<void>;
@@ -346,14 +346,16 @@ class StateStoreImpl implements StateStore {
     return (inflight ?? []).filter(c => !this.inflightIsStale(c, ceilingMs));
   }
 
-  async claimPending(options: {owner: string; max: number; ceilingMs?: number}): Promise<PendingItemV1[]> {
+  async claimPending(options: {owner: string; max: number; ceilingMs?: number; watchKey?: string}): Promise<PendingItemV1[]> {
     const ceilingMs = options.ceilingMs ?? 10 * 60_000;
     return this.withLock(() => {
       this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
       this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
       const live = this.liveInflight(this.pending.inflight, ceilingMs);
       const claimed = new Set(live.flatMap(c => c.itemIds));
-      const items = this.pending.items.filter(i => !claimed.has(i.id)).slice(0, Math.max(0, options.max));
+      const items = this.pending.items
+        .filter(i => !claimed.has(i.id) && (options.watchKey === undefined || i.watchKey === options.watchKey))
+        .slice(0, Math.max(0, options.max));
       if (items.length === 0) {
         this.pending = live.length ? {...this.pending, inflight: live} : (({inflight: _i, ...rest}: any) => rest)(this.pending);
         this.writePending();

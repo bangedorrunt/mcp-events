@@ -5,5 +5,6 @@ export default defineConfig({
     include: ["test/**/*.test.ts"],
     testTimeout: 10_000,
     hookTimeout: 10_000,
+    setupFiles: ["./test/setup.ts"],
   },
 })

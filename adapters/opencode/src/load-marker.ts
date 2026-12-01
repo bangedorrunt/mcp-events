@@ -1,26 +1,34 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { existsSync, readFileSync } from "node:fs"
+import { fileURLToPath } from "node:url"
+import { writeLoadMarker as writeCoreMarker, readLoadMarker as readCoreMarker, coreVersion, type LoadMarker } from "@mcp-events/core"
 
-export interface LoadMarker {
-  package: string
-  version: string
-  rev: string
-  pid: number
-  ppid: number
+export type { LoadMarker }
+
+declare const __MCP_EVENTS_VERSION__: string | undefined;
+
+function coreRev(): string {
+  try {
+    const revPath = fileURLToPath(new URL("./REVISION", import.meta.url))
+    if (existsSync(revPath)) return readFileSync(revPath, "utf8").trim() || "unknown"
+  } catch {}
+  return "unknown"
 }
 
-const MARKER = "load-marker.json"
+function adapterVersion(): string {
+  return typeof __MCP_EVENTS_VERSION__ !== "undefined" && __MCP_EVENTS_VERSION__
+    ? __MCP_EVENTS_VERSION__
+    : coreVersion()
+}
 
-export function writeLoadMarker(directory: string, marker: Omit<LoadMarker, "pid" | "ppid">): void {
-  mkdirSync(directory, { recursive: true })
-  const stamped: LoadMarker = { ...marker, pid: process.pid, ppid: process.ppid }
-  writeFileSync(join(directory, MARKER), `${JSON.stringify(stamped)}\n`, { mode: 0o600 })
+export function writeLoadMarker(directory: string, marker: { package: string; version?: string; rev?: string }): void {
+  writeCoreMarker(directory, {
+    package: marker.package,
+    adapter: "opencode",
+    version: marker.version ?? adapterVersion(),
+    rev: marker.rev ?? coreRev(),
+  })
 }
 
 export function readLoadMarker(directory: string): LoadMarker | undefined {
-  try {
-    return JSON.parse(readFileSync(join(directory, MARKER), "utf8")) as LoadMarker
-  } catch {
-    return undefined
-  }
+  return readCoreMarker(directory)
 }

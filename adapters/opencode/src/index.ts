@@ -1,3 +1,4 @@
+declare const __MCP_EVENTS_VERSION__: string | undefined;
 import { readFileSync } from "node:fs"
 import type { Plugin } from "@opencode/plugin"
 import { parseOptions } from "./config.js"
@@ -15,11 +16,14 @@ const plugin: Plugin.Plugin = {
     const options = parseOptions(ctx.options)
     let rev = "unknown"
     try {
-      rev = readFileSync(new URL("./REVISION", import.meta.url), "utf8").trim()
+      rev = readFileSync(new URL("./REVISION", import.meta.url), "utf8").trim() || "unknown"
     } catch {
       rev = "unknown"
     }
-    const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string
+    const version =
+      typeof __MCP_EVENTS_VERSION__ !== "undefined" && __MCP_EVENTS_VERSION__
+        ? __MCP_EVENTS_VERSION__
+        : "0.0.0-dev"
     const marker = { package: "opencode-mcp-events", version, rev }
     setLoadMarker(marker)
     writeLoadMarker(defaultStateDir(ctx.location.directory, options.stateDir), marker)

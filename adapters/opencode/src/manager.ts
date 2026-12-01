@@ -20,6 +20,7 @@ import { deliverBatch, NoSessionError, type SessionGateway } from "./session.js"
 import { recordDelivery } from "./delivery-log.js"
 import { SecretStore } from "./secrets.js"
 import { StateError, WatchStore, watchStateKey, type JsonValue, type MemoryStorage, type ResolvedWatchDefinition, type StoreLimits } from "./state.js"
+import type { StateStore } from "@mcp-events/core"
 import { createReceiver, createServerTransport } from "./transport.js"
 
 export interface ManagerContext {
@@ -95,7 +96,8 @@ export class WatchManager {
   readonly warnings: string[] = []
   private readonly connections = new Map<string, Connection>()
   private readonly secrets: SecretStore
-  private readonly stateDir: string | undefined
+  private readonly stateDir: string
+  private coreStore: StateStore | undefined
   private receiver: WebhookReceiverPort | undefined
   private receiverPromise: Promise<WebhookReceiverPort> | undefined
   private closed = false
@@ -112,8 +114,8 @@ export class WatchManager {
     private readonly onChange?: (watch: WatchSummary) => void | Promise<void>,
     private readonly configMissing = false,
   ) {
-    this.secrets = new SecretStore(defaultStateDir(directory, options.stateDir))
-    this.stateDir = options.stateDir === undefined ? undefined : resolve(directory, options.stateDir)
+    this.stateDir = defaultStateDir(directory, options.stateDir)
+    this.secrets = new SecretStore(this.stateDir)
   }
 
   private limits(): StoreLimits {
@@ -122,6 +124,12 @@ export class WatchManager {
       maxPendingBytes: this.options.maxPendingBytes,
       maxSeenEventIds: this.options.maxSeenEventIds,
     }
+  }
+
+  private async store(): Promise<StateStore> {
+    if (this.coreStore) return this.coreStore
+    this.coreStore = await WatchStore.openShared(this.stateDir, this.limits())
+    return this.coreStore
   }
 
   private notify(entry: RuntimeWatch) {
@@ -197,44 +205,33 @@ export class WatchManager {
   }
 
   private async loadStored(): Promise<void> {
-    let after: string | undefined
-    while (true) {
-      const page = await this.context.storage.scan({ prefix: "", limit: 1000, ...(after === undefined ? {} : { after }) })
-      if (this.closed) return
-      for (const entry of page.entries) {
-        if (!/^[a-f0-9]{64}$/.test(entry.key)) continue
-        try {
-          const store = await WatchStore.load(
-            this.context.storage,
-            entry.key,
-            this.limits(),
-            this.stateDir ?? this.directory,
-          )
-          if (!store || store.projectDirectory !== this.directory) continue
-          if (this.watches.has(store.definition.id)) {
-            this.warnings.push(`Stored watch "${store.definition.id}" conflicts with another state key; it was not started.`)
-            continue
-          }
-          this.watches.set(store.definition.id, {
-            store,
-            watch: undefined,
-            starting: undefined,
-            accepting: false,
-            flushTimer: undefined,
-            flushing: undefined,
-            flushController: undefined,
-            deferredCursor: undefined,
-            retryAttempt: 0,
-            diagnostic: store.lastError,
-            runtimeStopped: false,
-            lifecycle: Promise.resolve(),
-          })
-        } catch (error) {
-          this.warnings.push(`Stored watch state ${entry.key} could not be loaded. ${failureDiagnostic(error)}`)
+    const core = await this.store()
+    if (this.closed) return
+    for (const rec of core.readWatches().watches) {
+      try {
+        const ws = await WatchStore.load(this.context.storage, rec.id, this.limits(), this.stateDir, core, this.directory)
+        if (!ws) continue
+        if (this.watches.has(ws.definition.id)) {
+          this.warnings.push(`Stored watch "${ws.definition.id}" conflicts with another state key; it was not started.`)
+          continue
         }
+        this.watches.set(ws.definition.id, {
+          store: ws,
+          watch: undefined,
+          starting: undefined,
+          accepting: false,
+          flushTimer: undefined,
+          flushing: undefined,
+          flushController: undefined,
+          deferredCursor: undefined,
+          retryAttempt: 0,
+          diagnostic: ws.lastError,
+          runtimeStopped: false,
+          lifecycle: Promise.resolve(),
+        })
+      } catch (error) {
+        this.warnings.push(`Stored watch state ${rec.id} could not be loaded. ${failureDiagnostic(error)}`)
       }
-      if (!page.next) break
-      after = page.next
     }
   }
 
@@ -257,7 +254,8 @@ export class WatchManager {
       ...(input.maxAgeMs === undefined ? {} : { maxAgeMs: input.maxAgeMs }),
     }
     const key = watchStateKey(this.directory, input.id)
-    const store = await WatchStore.create(this.context.storage, key, this.directory, definition, this.limits(), this.stateDir)
+    const core = await this.store()
+    const store = await WatchStore.create(this.context.storage, key, this.directory, definition, this.limits(), this.stateDir, core)
     if (this.closed) {
       await store.destroy()
       throw new WatchRequestError("The MCP Events plugin is closed")

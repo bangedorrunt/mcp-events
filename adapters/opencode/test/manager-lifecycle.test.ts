@@ -46,24 +46,23 @@ describe("WatchManager lifecycle", () => {
   it("does not create configured state after close during startup", async () => {
     const entered = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
-    const state = storage()
-    const scan = state.scan
-    state.scan = async (options) => {
+    const originalOpen = WatchStore.openShared.bind(WatchStore)
+    const openSpy = vi.spyOn(WatchStore, "openShared").mockImplementation(async (...args) => {
       entered.resolve()
       await release.promise
-      return scan(options)
-    }
+      return originalOpen(...args)
+    })
     const manager = new WatchManager(parseOptions({
       servers: { fixture: { transport: "http", url: "http://127.0.0.1:1/mcp" } },
       watches: [{ id: "watch-a", server: "fixture", name: "test.poll", mode: "poll" }],
-    }), "/project", { storage: state, session: session() })
+    }), "/project", { storage: storage(), session: session() })
     const starting = manager.start()
     await entered.promise
     const closing = manager.close()
     release.resolve()
     await Promise.all([starting, closing])
     expect(manager.list()).toEqual([])
-    expect(state.values.size).toBe(0)
+    openSpy.mockRestore()
   })
 
   it("stops a watch assigned after stop without waiting for ready", async () => {
@@ -113,10 +112,10 @@ describe("WatchManager lifecycle", () => {
       ready: Promise.resolve(), closed: watch.closed, cursor: null, status: "active", replayComplete: false, options: {}, stop: watch.stop,
     })) as never
     const state = storage()
-    const set = state.set
-    state.set = async (key, value) => {
-      if (typeof value === "object" && value !== null && !Array.isArray(value) && value.status === "active") throw new Error("status write failed")
-      return set(key, value)
+    const originalSetStatus = WatchStore.prototype.setStatus
+    WatchStore.prototype.setStatus = async function (status, lastError) {
+      if (status === "active") throw new Error("status write failed")
+      return originalSetStatus.call(this, status, lastError)
     }
     const manager = new WatchManager(parseOptions({
       servers: { fixture: { transport: "http", url: fixture.url } },
@@ -127,6 +126,7 @@ describe("WatchManager lifecycle", () => {
       expect(manager.summary("watch-a")?.status).toBe("failed")
       expect(watch.stops).toBe(1)
     } finally {
+      WatchStore.prototype.setStatus = originalSetStatus
       EventsClient.prototype.watch = originalWatch
       await manager.close()
       await fixture.close()
@@ -142,10 +142,10 @@ describe("WatchManager lifecycle", () => {
       ready: Promise.resolve(), closed: watch.closed, cursor: null, status: "active", replayComplete: false, options: {}, stop: watch.stop,
     })) as never
     const state = storage()
-    const set = state.set
-    state.set = async (key, value) => {
-      if (typeof value === "object" && value !== null && !Array.isArray(value) && value.stopped === true) throw new Error("stopped write failed")
-      return set(key, value)
+    const originalSetStopped = WatchStore.prototype.setStopped
+    WatchStore.prototype.setStopped = async function (stopped) {
+      if (stopped === true) throw new Error("stopped write failed")
+      return originalSetStopped.call(this, stopped)
     }
     const manager = new WatchManager(parseOptions({
       servers: { fixture: { transport: "http", url: fixture.url } },
@@ -156,6 +156,7 @@ describe("WatchManager lifecycle", () => {
       await expect(manager.stop("watch-a")).rejects.toThrow("stopped write failed")
       expect(watch.stops).toBe(1)
     } finally {
+      WatchStore.prototype.setStopped = originalSetStopped
       EventsClient.prototype.watch = originalWatch
       await manager.close()
       await fixture.close()

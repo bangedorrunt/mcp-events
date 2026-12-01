@@ -105,7 +105,7 @@ export class SessionState {
 
   private stampMarker() {
     if (this.persistence !== 'persistent' || !this.markerDir) return;
-    try { writeLoadMarker(this.markerDir, pluginLoadMarker()); }
+    try { writeLoadMarker(this.markerDir, pluginLoadMarker('pi-mcp-events', 'pi')); }
     catch { /* marker freshness is best-effort; delivery state was already written */ }
   }
 

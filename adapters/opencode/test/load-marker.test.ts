@@ -12,7 +12,8 @@ describe("plugin load marker", () => {
       const marker = { package: "opencode-mcp-events", version: "0.1.0", rev: "abc1234" }
       writeLoadMarker(dir, marker)
       const written = JSON.parse(readFileSync(join(dir, "load-marker.json"), "utf8"))
-      expect(written).toEqual({ ...marker, pid: process.pid, ppid: process.ppid })
+      expect(written).toMatchObject({ ...marker, adapter: "opencode", v: 1, pid: process.pid, ppid: process.ppid, stateDir: dir })
+      expect(typeof written.startedAt).toBe("string")
       expect(readLoadMarker(dir)).toEqual(written)
     } finally {
       rmSync(dir, { recursive: true, force: true })
