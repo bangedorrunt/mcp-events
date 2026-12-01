@@ -6,13 +6,13 @@ import {closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, r
 import {homedir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {
+  createReceiver,
   createTransport,
   EventsClient,
   EventsClientError,
   EventsClientErrorCode,
   EventsWire,
   readConfig,
-  WebhookReceiver,
   type DeliveryMode,
   type EventDescriptor,
   type EventsConfig,
@@ -200,7 +200,7 @@ export class ConversationWatchManager {
   private readonly config: EventsConfig;
   private readonly clients = new Map<string, Connection>();
   readonly watches = new Map<string, SessionWatch>();
-  private receiver?: WebhookReceiver;
+  private receiver?: ReturnType<typeof createReceiver>;
   private receiverPromise?: Promise<void>;
   private hub?: WebhookHub;
   private stopping?: Promise<void>;
@@ -352,13 +352,12 @@ export class ConversationWatchManager {
     if (this.receiver) return this.receiver;
     const settings = this.config.webhook;
     if (!settings) return undefined;
-    const {keyFile, certFile, ...webhookOpts} = settings as any;
-    const receiver = new WebhookReceiver({
-      ...webhookOpts,
+    const receiver = createReceiver(this.config, this.options.configPath, {
       host: '127.0.0.1',
       port: 0,
-      tls: undefined,
+      tls: false,
     });
+    if (!receiver) return undefined;
     const base = dirname(this.options.configPath);
     const tls = settings.keyFile && settings.certFile
       ? {

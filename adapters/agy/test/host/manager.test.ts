@@ -79,6 +79,18 @@ describe('BridgeManager & ConversationWatchManager', () => {
     expect(resolveConfigPath({envConfig: envCfg, cwd: nested, homeDir: home})).toEqual({path: envCfg, exists: true});
   });
 
+  it('no webhook config means no webhook receiver', async () => {
+    const cfgPath = join(dir, 'mcp-events.json');
+    writeStdioConfig(cfgPath);
+    const bridge = new BridgeManager({dataDir: join(dir, 'data'), envConfig: cfgPath, homeDir: join(dir, 'home')});
+    try {
+      const discovered = await bridge.discover('conv-1');
+      expect(discovered[0]).toMatchObject({server: 'example', webhookReceiver: false});
+    } finally {
+      await bridge.close();
+    }
+  });
+
   it('supports start, duplicate check, expiry validation, in-place & atomic replacement update, stop, and restart', async () => {
     const cfgPath = join(dir, 'mcp-events.json');
     writeStdioConfig(cfgPath);
