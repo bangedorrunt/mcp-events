@@ -141,7 +141,7 @@ describe('webhook watches', () => {
     expect(unsubscribes).toHaveLength(1);
     expect(unsubscribes[0]?.params).toMatchObject({name: options.name, delivery: {url: expect.any(String)}});
     expect((unsubscribes[0]?.params!.delivery as Record<string, unknown>)).not.toHaveProperty('secret');
-    expect(await post(event, 'late')).toBe(404);
+    expect(await post(event, 'late')).toBe(410);
   });
 
   it('does not apply a renewal cursor after a newer delivery is queued', async () => {
@@ -349,7 +349,7 @@ describe('webhook subscription cleanup', () => {
       await vi.waitFor(() => expect(drain).toHaveBeenCalledOnce());
       await expect(harness.closed).rejects.toMatchObject({code: ErrorCode.ConnectionFailed});
       expect(harness.callbacks.cleanupFailed).toHaveBeenCalledWith(expect.objectContaining({code: ErrorCode.ConnectionFailed}));
-      expect(await postSigned(harness.receiver, harness.delivery, {...event, eventId: 'late'}, 'msg_late')).toBe(404);
+      expect(await postSigned(harness.receiver, harness.delivery, {...event, eventId: 'late'}, 'msg_late')).toBe(410);
     } finally {
       release.resolve();
       await pending;

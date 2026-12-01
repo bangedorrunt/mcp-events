@@ -215,16 +215,29 @@ export class EventsWire {
     this.connecting = connect().finally(() => { this.connecting = undefined; });
     return this.connecting;
   }
-  private async ensureConnected() {
+  private async ensureConnected(signal?: AbortSignal) {
     if (this.closed) throw new Error('MCP Events client is closed');
     if (this.connected) return;
-    if (this.connecting) { await this.connecting; return; }
+    signal?.throwIfAborted();
+    if (this.connecting) {
+      if (!signal) { await this.connecting; return; }
+      await Promise.race([
+        this.connecting,
+        new Promise<never>((_, reject) => {
+          const onAbort = () => reject(signal.reason);
+          if (signal.aborted) { onAbort(); return; }
+          signal.addEventListener('abort', onAbort, {once: true});
+          void this.connecting?.finally(() => signal.removeEventListener('abort', onAbort));
+        }),
+      ]);
+      return;
+    }
     if (!this.factory || this.closed) throw new Error('MCP Events client is not connected');
     this.connectionSignal?.throwIfAborted();
     await this.connect(this.connectionSignal);
   }
   async request<S extends StandardSchemaV1>(method: string, params: Record<string, unknown>, schema: S, options?: RequestOptions) {
-    await this.ensureConnected();
+    await this.ensureConnected(options?.signal);
     options?.signal?.throwIfAborted();
     return this.withHeaderRecovery(method, options?.signal, () => this.client.request({method, params}, schema, options));
   }
@@ -245,7 +258,7 @@ export class EventsWire {
     signal: AbortSignal,
     onNotification: (method: string, params: Record<string, unknown>) => Promise<void> | void,
   ): Promise<void> {
-    await this.ensureConnected();
+    await this.ensureConnected(signal);
     signal.throwIfAborted();
     const transport = this.transport;
     const id = `pi-events:${randomUUID()}`;
@@ -270,7 +283,7 @@ export class EventsWire {
     const disconnect = (error: unknown) => {
       if (!accepting) return;
       accepting = false;
-      void writes.then(() => end(error));
+      end(error);
     };
     const cancel = () => {
       requestAbort.abort();
@@ -323,7 +336,7 @@ export class EventsWire {
       },
     }).catch(disconnect);
     try { await done.promise; }
-    finally { await writes; }
+    finally { if (!ended) await writes; }
   }
 
   async close() {

@@ -28,6 +28,7 @@ export type WebhookRegistration = {
   bind(id: string): void;
   rotateSecret(nextSecret?: string): string;
   commitSecret(): void;
+  drain(options?: {tombstone?: boolean}): Promise<void>;
   close(options?: {tombstone?: boolean}): Promise<void>;
   unregister(): Promise<void>;
 };
@@ -60,10 +61,13 @@ type Route = {
   verifiers: Webhook[];
   id?: string;
   closed: boolean;
+  draining: boolean;
   deliveries: Map<string, number>;
   accept(body: WebhookDelivery): Promise<void> | void;
   tail: Promise<void>;
   pending: number;
+  idle: Promise<void>;
+  pendingDone: (() => void) | undefined;
 };
 
 function singleHeader(request: IncomingMessage, name: string) {
@@ -102,6 +106,7 @@ export class WebhookReceiver implements WebhookReceiverPort {
   private starting: Promise<void> | undefined;
   private closing: Promise<void> | undefined;
   private closed = false;
+  private serverError: EventsClientError | undefined;
 
   constructor(options: WebhookOptions) {
     const parsed = webhookOptionsSchema.safeParse(options);
@@ -112,6 +117,7 @@ export class WebhookReceiver implements WebhookReceiverPort {
   }
 
   private assertOpen() {
+    if (this.serverError) throw this.serverError;
     if (this.closed) throw new EventsClientError(ErrorCode.Closed, 'Webhook receiver is closed');
   }
 
@@ -153,6 +159,10 @@ export class WebhookReceiver implements WebhookReceiverPort {
         this.server = server;
         server.requestTimeout = this.options.requestTimeoutMs;
         server.headersTimeout = this.options.requestTimeoutMs;
+        server.on('error', error => {
+          this.serverError = new EventsClientError(ErrorCode.ConnectionFailed, 'Webhook receiver failed', {cause: error});
+          this.closed = true;
+        });
         await new Promise<void>((resolve, reject) => {
           server.once('error', reject);
           server.listen(this.options.port, this.options.host, () => { server.removeListener('error', reject); resolve(); });
@@ -192,15 +202,20 @@ export class WebhookReceiver implements WebhookReceiverPort {
     }
 
     this.tombstones.delete(url.pathname);
+    const idle = Promise.withResolvers<void>();
+    idle.resolve();
     const route: Route = {
       secret: identity.data.secret,
       ...(previousSecret === undefined ? {} : {previousSecret}),
       verifiers,
       closed: false,
+      draining: false,
       deliveries: new Map(),
       accept,
       tail: Promise.resolve(),
       pending: 0,
+      idle: idle.promise,
+      pendingDone: undefined,
     };
     this.routes.set(url.pathname, route);
 
@@ -241,6 +256,16 @@ export class WebhookReceiver implements WebhookReceiverPort {
         route.previousSecret = undefined;
         route.verifiers = [route.verifiers[0]!];
       },
+      drain: async (options?: {tombstone?: boolean}) => {
+        if (!route.closed) route.draining = true;
+        await route.idle;
+        await route.tail;
+        route.closed = true;
+        if (options?.tombstone === true && !this.closed) {
+          this.recordTombstone(url.pathname);
+        }
+        if (this.routes.get(url.pathname) === route) this.routes.delete(url.pathname);
+      },
       close: closeRoute,
       unregister: () => closeRoute({tombstone: true}),
     };
@@ -258,7 +283,7 @@ export class WebhookReceiver implements WebhookReceiverPort {
     if (request.method !== 'POST') { reply(405); return; }
     const pathname = request.url ?? '';
     const route = this.routes.get(pathname);
-    if (!route || route.closed) {
+    if (!route || route.closed || route.draining) {
       reply(this.tombstones.has(pathname) ? 410 : 404);
       return;
     }
@@ -276,7 +301,11 @@ export class WebhookReceiver implements WebhookReceiverPort {
       return;
     }
     if (route.pending >= this.options.maxPendingDeliveries) { reply(503); return; }
-    route.pending++;
+    if (route.pending++ === 0) {
+      const idle = Promise.withResolvers<void>();
+      route.idle = idle.promise;
+      route.pendingDone = idle.resolve;
+    }
     try {
       const chunks: Buffer[] = [];
       let bytes = 0;
@@ -294,9 +323,10 @@ export class WebhookReceiver implements WebhookReceiverPort {
       let body;
       try {
         const parsed: unknown = JSON.parse(raw.toString('utf8'));
-        body = typeof parsed === 'object' && parsed !== null && 'type' in parsed ? control.parse(parsed) : occurrence.parse(parsed);
+        const type = typeof parsed === 'object' && parsed !== null && 'type' in parsed ? (parsed as {type?: unknown}).type : undefined;
+        body = type === 'verification' || type === 'gap' || type === 'terminated' ? control.parse(parsed) : occurrence.parse(parsed);
       } catch { reply(400); return; }
-      if (route.closed) {
+      if (route.closed || route.draining) {
         reply(this.tombstones.has(pathname) ? 410 : 404);
         return;
       }
@@ -318,7 +348,12 @@ export class WebhookReceiver implements WebhookReceiverPort {
       route.tail = operation.catch(() => {});
       await operation;
       reply(204);
-    } finally { route.pending--; }
+    } finally {
+      if (--route.pending === 0) {
+        route.pendingDone?.();
+        route.pendingDone = undefined;
+      }
+    }
   }
 
   close(): Promise<void> {
@@ -337,6 +372,7 @@ export class WebhookReceiver implements WebhookReceiverPort {
         server.closeAllConnections();
       }) : Promise.resolve();
       await Promise.all([stopped, ...routes.map(route => route.tail)]);
+      if (this.serverError) throw this.serverError;
     })();
     return this.closing;
   }
