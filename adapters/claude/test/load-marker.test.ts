@@ -9,11 +9,13 @@ describe('claude bridge load marker', () => {
     const dir = mkdtempSync(join(tmpdir(), 'claude-mcp-marker-'));
     try {
       expect(readLoadMarker(dir)).toBeUndefined();
-      const marker = {package: 'claude-mcp-events', version: '0.1.0', rev: 'ce9b1549'};
-      writeLoadMarker(dir, marker);
+      writeLoadMarker(dir);
       const written = JSON.parse(readFileSync(join(dir, 'load-marker.json'), 'utf8'));
-      expect(written).toEqual({...marker, pid: process.pid, ppid: process.ppid});
-      expect(readLoadMarker(dir)).toEqual(written);
+      expect(written.v).toBe(1);
+      expect(written.package).toBe('claude-mcp-events');
+      expect(written.adapter).toBe('claude');
+      expect(written.pid).toBe(process.pid);
+      expect(readLoadMarker(dir)?.v).toBe(1);
       expect(statSync(join(dir, 'load-marker.json')).mode & 0o777).toBe(0o600);
     } finally {
       rmSync(dir, {recursive: true, force: true});

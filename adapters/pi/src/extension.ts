@@ -9,7 +9,7 @@ import {ConversationDelivery} from './conversation.js';
 import {recordDelivery} from '@mcp-events/core';
 import {failureDiagnostic, webhookDiagnostic} from '@mcp-events/core';
 import {EventsClientError, EventsClientErrorCode} from '@mcp-events/core';
-import {pluginLoadMarker, writeLoadMarker} from '@mcp-events/core';
+import {writeLoadMarkerV1} from '@mcp-events/core';
 import {MESSAGE_TYPE, OBSERVATION_EVENT, STATUS_MESSAGE_TYPE} from './pi-contract.js';
 import {renderEventMessage} from './message-renderer.js';
 import {watchDefinition, type WatchDefinition} from './watch-definitions.js';
@@ -94,7 +94,7 @@ export default function mcpEvents(pi: ExtensionAPI) {
 
       const persistent = ctx.sessionManager.getSessionFile() !== undefined;
       const directory = config.stateDir ? resolve(dirname(configPath), config.stateDir) : join(getAgentDir(), 'mcp-events');
-      writeLoadMarker(directory, pluginLoadMarker());
+      writeLoadMarkerV1({stateDir: directory, adapter: 'pi'});
       if (persistent) {
         session.path = join(directory, hash(`${configPath}\0${ctx.sessionManager.getSessionId()}`));
       }

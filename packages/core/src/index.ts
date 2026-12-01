@@ -130,7 +130,7 @@ export {
 } from "./webhook-identities.js";
 export { subscribeWebhook } from "./webhook-subscription.js";
 export { recordDelivery, type DeliveryLogRow } from "./delivery-log.js";
-export { writeLoadMarker, readLoadMarker, pluginLoadMarker, type LoadMarker } from "./load-marker.js";
+export { writeLoadMarker, writeLoadMarkerV1, readLoadMarker, pluginLoadMarker, coreVersion, type LoadMarker } from "./load-marker.js";
 export { failureDiagnostic, webhookDiagnostic } from "./diagnostics.js";
 
 // Pi/agy state helpers (ported for adapter compat; v1 store is in state/*)
