@@ -11,7 +11,7 @@ Maps SEP-3415 / mcp-events client rules to core code and tests. Adapters must no
 | Rule | Requirement | Core API / area | Test |
 |---|---|---|---|
 | C-STORE-BEFORE-ACK | MUST persist event observation + seen + pending mutation durably before cursor checkpoint/ack | `state/store.ts`, `delivery/ack.ts` | `packages/core/test/unit/store-before-ack.test.ts` (L1) |
-| C-NO-REPEAT | MUST NOT redeliver an event id already in durable seen/cursor-acked state after restart | `state/seen.ts`, `state/checkpoints.ts`, adapter startup | `packages/core/test/unit/restart-no-repeat.test.ts` (L1) |
+| C-NO-REPEAT | MUST NOT redeliver an event id already in durable seen/cursor-acked state after restart. Delivery is exactly once except one window, a crash after the host received the event and before acknowledgePending, which redelivers it once. | `state/seen.ts`, `state/checkpoints.ts`, adapter startup | `packages/core/test/unit/restart-no-repeat.test.ts` (L1) |
 | C-NO-LOSS | MUST retain durably-stored pre-ack event across crash/restart until delivered/acked | `state/pending.ts`, `state/store.ts` | `packages/core/test/unit/restart-no-loss.test.ts` (L1) |
 | C-SEEN-BOUNDED | MUST bound seen ids (default 8192) with FIFO eviction | `state/seen.ts` | unit |
 | C-LOCK | MUST guard mutating state ops with lock; timeout 5s; stale takeover dead pid or age>30s | `state/lock.ts` | unit |

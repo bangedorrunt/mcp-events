@@ -100,6 +100,10 @@ export interface PendingItemV1 {
   watchKey: string;
   observation: ObservationV1;
   enqueuedAt: string;
+  /** Watch cursor before this item was stored; used for compare-and-set roll-forward. */
+  prevCursor?: string | null;
+  /** Watch cursor after this item was stored. */
+  cursor?: string | null;
 }
 
 export interface InflightBatchV1 {

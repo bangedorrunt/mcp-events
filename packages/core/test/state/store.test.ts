@@ -170,4 +170,44 @@ describe('StateStore', () => {
     expect(final.hasDelivered('e1')).toBe(true);
     expect(final.readPending().items.filter(i => i.id === 'event:e1')).toHaveLength(1);
   });
+
+  it('crash between seen and cursor writes: restart+ack gives cursor == item.cursor', async () => {
+    const dir = tempDir();
+    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    await store.initialize();
+    // simulate: seen+pending persisted with prevCursor/cursor, but cursor file not advanced
+    const paths = statePaths(dir);
+    writeFileSync(paths.seen, JSON.stringify({v:1,max:8192,ids:['e1']})+'\n');
+    writeFileSync(paths.pending, JSON.stringify({v:1,items:[{
+      id:'event:e1', watchKey:'w1',
+      observation:{type:'event',event:{eventId:'e1',name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}},
+      enqueuedAt:'2026-01-01T00:00:00Z', prevCursor:null, cursor:'c1'
+    }]})+'\n');
+    writeFileSync(paths.cursors, JSON.stringify({v:1,cursors:{}})+'\n');
+    const restarted = openStateStore({stateDir: dir, adapter: 'pi'});
+    await restarted.initialize();
+    expect(restarted.getCursor('w1')).toBe('c1');
+    await restarted.acknowledgePending(['event:e1']);
+    expect(restarted.getCursor('w1')).toBe('c1');
+  });
+
+  it('two pending items acked out of order never move cursor back', async () => {
+    const dir = tempDir();
+    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    await store.initialize();
+    await store.storeBeforeAck({
+      watchKey:'w1', seenEventId:'e1', cursor:'c1',
+      observation:{type:'event',event:{eventId:'e1',name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}},
+    });
+    await store.storeBeforeAck({
+      watchKey:'w1', seenEventId:'e2', cursor:'c2',
+      observation:{type:'event',event:{eventId:'e2',name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}},
+    });
+    expect(store.getCursor('w1')).toBe('c2');
+    // ack older first (out of order) - should not move cursor back
+    await store.acknowledgePending(['event:e1']);
+    expect(store.getCursor('w1')).toBe('c2');
+    await store.acknowledgePending(['event:e2']);
+    expect(store.getCursor('w1')).toBe('c2');
+  });
 });

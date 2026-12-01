@@ -149,6 +149,7 @@ class StateStoreImpl implements StateStore {
       if (!existsSync(this.paths.seen)) writeJsonFileAtomic(this.paths.seen, {v: 1, max: this.limits.maxSeenIds, ids: []});
       if (!existsSync(this.paths.pending)) writeJsonFileAtomic(this.paths.pending, {v: 1, items: []});
       this.loadAll();
+      this.rollForwardPendingCursors();
     });
   }
 
@@ -217,6 +218,22 @@ class StateStoreImpl implements StateStore {
     }});
     this.seen = createSeenSet(seenFile?.max ?? this.limits.maxSeenIds, seenFile?.ids ?? []);
     this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
+    this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: []};
+    this.rollForwardPendingCursors();
+  }
+
+  private rollForwardPendingCursors() {
+    let changed = false;
+    for (const item of this.pending.items) {
+      if (item.cursor === undefined) continue;
+      const prev = item.prevCursor ?? null;
+      const cur = this.cursors.cursors[item.watchKey] ?? null;
+      if (cur === prev) {
+        this.cursors.cursors[item.watchKey] = item.cursor ?? null;
+        changed = true;
+      }
+    }
+    if (changed) this.writeCursors();
   }
 
   async storeBeforeAck(input: StoreBeforeAckInput): Promise<StoreBeforeAckResult> {
@@ -234,11 +251,13 @@ class StateStoreImpl implements StateStore {
       if (this.pending.items.some(i => i.id === itemId)) {
         return {accepted: false, duplicate: true, itemId};
       }
+      const prevCursor = this.cursors.cursors[input.watchKey] ?? null;
       const item: PendingItemV1 = {
         id: itemId,
         watchKey: input.watchKey,
         observation: input.observation,
         enqueuedAt: nowIso(this.now),
+        ...(input.cursor !== undefined ? {prevCursor, cursor: input.cursor} : {}),
       };
       const nextItems = [...this.pending.items, item];
       if (nextItems.length > this.limits.maxPendingItems) throw new Error(`LimitExceeded: maxPendingItems ${this.limits.maxPendingItems}`);
@@ -260,6 +279,19 @@ class StateStoreImpl implements StateStore {
     const drop = new Set(itemIds);
     await this.withLock(() => {
       this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: []};
+      this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
+      let cursorChanged = false;
+      for (const item of this.pending.items) {
+        if (!drop.has(item.id)) continue;
+        if (item.cursor === undefined) continue;
+        const prev = item.prevCursor ?? null;
+        const cur = this.cursors.cursors[item.watchKey] ?? null;
+        if (cur === prev) {
+          this.cursors.cursors[item.watchKey] = item.cursor ?? null;
+          cursorChanged = true;
+        }
+      }
+      if (cursorChanged) this.writeCursors();
       this.pending.items = this.pending.items.filter(i => !drop.has(i.id));
       if (this.pending.inflight && this.pending.inflight.itemIds.some(id => drop.has(id))) {
         const remaining = this.pending.inflight.itemIds.filter(id => !drop.has(id));
