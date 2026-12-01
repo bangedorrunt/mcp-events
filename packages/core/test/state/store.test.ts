@@ -297,7 +297,7 @@ describe('StateStore', () => {
     writeFileSync(paths.pending, JSON.stringify(pending)+'\n');
     const restarted = openStateStore({stateDir: dir, adapter: 'pi'});
     await restarted.initialize();
-    const claimed = await restarted.claimPending({owner:'live', max:10, staleAfterMs:30_000});
+    const claimed = await restarted.claimPending({owner:'live', max:10, ceilingMs:30_000});
     expect(claimed.map(i => i.id)).toEqual(['event:e1']);
   });
 

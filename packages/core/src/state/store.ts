@@ -7,7 +7,7 @@ import type {
 } from './types.js';
 import {DEFAULT_STATE_LIMITS} from './types.js';
 import {ensureStateDir, readJsonFile, statePaths, writeJsonFileAtomic} from './fs.js';
-import {acquireStateLock, type LockOptions} from './lock.js';
+import {acquireStateLock, pidAlive, type LockOptions} from './lock.js';
 import {createSeenSet, type SeenSet} from './seen.js';
 import {migrateLegacyState} from '../compat/migrate.js';
 
@@ -40,7 +40,7 @@ export interface StateStore {
   hasDelivered(eventId: string): boolean;
   markDelivered(eventId: string): Promise<void>;
   storeBeforeAck(input: StoreBeforeAckInput): Promise<StoreBeforeAckResult>;
-  claimPending(options: {owner: string; max: number; staleAfterMs?: number; ceilingMs?: number}): Promise<PendingItemV1[]>;
+  claimPending(options: {owner: string; max: number; ceilingMs?: number}): Promise<PendingItemV1[]>;
   renewClaim(owner: string): Promise<void>;
   acknowledgePending(itemIds: readonly string[]): Promise<void>;
   reloadCheckpoints(): Promise<void>;
@@ -336,7 +336,7 @@ class StateStoreImpl implements StateStore {
   }
 
   private inflightIsStale(inflight: InflightBatchV1, ceilingMs: number): boolean {
-    try { process.kill(inflight.pid, 0); } catch { return true; } // pid dead
+    if (!pidAlive(inflight.pid)) return true;
     const claimedAt = Date.parse(inflight.claimedAt);
     const ageMs = Number.isFinite(claimedAt) ? Date.now() - claimedAt : Infinity;
     return ageMs > ceilingMs;
@@ -346,8 +346,8 @@ class StateStoreImpl implements StateStore {
     return (inflight ?? []).filter(c => !this.inflightIsStale(c, ceilingMs));
   }
 
-  async claimPending(options: {owner: string; max: number; staleAfterMs?: number; ceilingMs?: number}): Promise<PendingItemV1[]> {
-    const ceilingMs = options.ceilingMs ?? options.staleAfterMs ?? 10 * 60_000;
+  async claimPending(options: {owner: string; max: number; ceilingMs?: number}): Promise<PendingItemV1[]> {
+    const ceilingMs = options.ceilingMs ?? 10 * 60_000;
     return this.withLock(() => {
       this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
       this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
