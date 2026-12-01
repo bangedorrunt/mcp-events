@@ -1,12 +1,14 @@
-import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, describe, expect, it} from 'vitest';
 import {
-  acquireStateLock,
   createSeenSet,
+  openStateStore,
   parseSeenFile,
   readJsonFile,
+  statePaths,
+  withStateLock,
   writeJsonFileAtomic,
 } from '@mcp-events/core';
 import type {ConformanceShim} from './shim.js';
@@ -15,8 +17,7 @@ import type {ConformanceShim} from './shim.js';
  * One test set per C-* rule in docs/conformance.md. Every adapter runs this
  * suite against its own host shim.
  *
- * Store-dependent cases are todo until openStateStore lands. Keep the case
- * names and intent stable so flipping todo->test is the only change needed.
+ * Migration cases stay todo until legacy readers land.
  */
 export function defineConformance(shim: ConformanceShim) {
   describe(`conformance: ${shim.adapter}`, () => {
@@ -35,16 +36,67 @@ export function defineConformance(shim: ConformanceShim) {
       return dir;
     }
 
+    const watchKey = 'w1';
+    const event = (id: string, cursor: string | null = id) => ({
+      type: 'event' as const,
+      event: {eventId: id, name: 'test.event', timestamp: '2026-01-01T00:00:00.000Z', data: {}},
+      ...(cursor !== null ? {cursor} : {}),
+    });
+
     describe('C-STORE-BEFORE-ACK', () => {
-      it.todo('MUST persist event observation + seen + pending mutation durably before cursor checkpoint/ack (StateStore.storeBeforeAck)');
+      it('MUST persist event observation + seen + pending mutation durably before cursor checkpoint/ack', async () => {
+        const dir = tempDir();
+        const store = openStateStore({stateDir: dir, adapter: shim.adapter});
+        await store.initialize();
+        const r = await store.storeBeforeAck({
+          watchKey,
+          seenEventId: 'e1',
+          observation: event('e1', 'c1'),
+          cursor: 'c1',
+        });
+        expect(r).toEqual({accepted: true, duplicate: false, itemId: 'event:e1'});
+
+        const paths = statePaths(dir);
+        expect(JSON.parse(readFileSync(paths.seen, 'utf8')).ids).toContain('e1');
+        expect(JSON.parse(readFileSync(paths.pending, 'utf8')).items.map((i: any) => i.id)).toEqual(['event:e1']);
+        expect(JSON.parse(readFileSync(paths.cursors, 'utf8')).cursors[watchKey]).toBe('c1');
+      });
     });
 
     describe('C-NO-REPEAT', () => {
-      it.todo('MUST NOT redeliver an event id already in durable seen/cursor-acked state after restart (StateStore)');
+      it('MUST NOT redeliver an event id already in durable seen/cursor-acked state after restart', async () => {
+        const dir = tempDir();
+        const store = openStateStore({stateDir: dir, adapter: shim.adapter});
+        await store.initialize();
+        await store.storeBeforeAck({watchKey, seenEventId: 'e1', observation: event('e1', 'c1'), cursor: 'c1'});
+        store.acknowledgePending(['event:e1']);
+
+        const restarted = openStateStore({stateDir: dir, adapter: shim.adapter});
+        await restarted.initialize();
+        expect(restarted.hasDelivered('e1')).toBe(true);
+        const r = await restarted.storeBeforeAck({watchKey, seenEventId: 'e1', observation: event('e1', 'c1'), cursor: 'c1'});
+        expect(r.duplicate).toBe(true);
+        expect(r.accepted).toBe(false);
+      });
     });
 
     describe('C-NO-LOSS', () => {
-      it.todo('MUST retain durably-stored pre-ack event across crash/restart until delivered/acked (StateStore)');
+      it('MUST retain durably-stored pre-ack event across crash/restart until delivered/acked', async () => {
+        const dir = tempDir();
+        const store = openStateStore({stateDir: dir, adapter: shim.adapter});
+        await store.initialize();
+        await store.storeBeforeAck({watchKey, seenEventId: 'e1', observation: event('e1', 'c1'), cursor: 'c1'});
+        // crash: no acknowledgePending
+
+        const restarted = openStateStore({stateDir: dir, adapter: shim.adapter});
+        await restarted.initialize();
+        expect(restarted.hasDelivered('e1')).toBe(true);
+        expect(restarted.getCursor(watchKey)).toBe('c1');
+        expect(restarted.readPending().items.map(i => i.id)).toEqual(['event:e1']);
+
+        restarted.acknowledgePending(['event:e1']);
+        expect(restarted.readPending().items).toEqual([]);
+      });
     });
 
     describe('C-SEEN-BOUNDED', () => {
@@ -72,19 +124,21 @@ export function defineConformance(shim: ConformanceShim) {
         const dir = tempDir();
         mkdirSync(join(dir, 'locks'), {recursive: true});
         const lockPath = join(dir, 'locks', 'state.lock');
-        const lock = acquireStateLock(lockPath, {timeoutMs: 200, staleAfterMs: 30_000, pollMs: 5});
-        expect(() => acquireStateLock(lockPath, {timeoutMs: 50, staleAfterMs: 30_000, pollMs: 5})).toThrow(/StateLockTimeout/);
-        lock.release();
+        let ran = false;
+        await withStateLock(lockPath, async () => {
+          ran = true;
+          await expect(withStateLock(lockPath, async () => {}, {timeoutMs: 50, staleAfterMs: 30_000, pollMs: 5}))
+            .rejects.toThrow(/StateLockTimeout/);
+        }, {timeoutMs: 200, staleAfterMs: 30_000, pollMs: 5});
+        expect(ran).toBe(true);
 
         // Stale takeover: dead pid.
         writeFileSync(lockPath, JSON.stringify({pid: 999_999_999, ts: Date.now()}) + '\n');
-        const lock2 = acquireStateLock(lockPath, {timeoutMs: 200, staleAfterMs: 30_000, pollMs: 5});
-        lock2.release();
+        await withStateLock(lockPath, async () => {}, {timeoutMs: 200, staleAfterMs: 30_000, pollMs: 5});
 
         // Stale takeover: old age.
         writeFileSync(lockPath, JSON.stringify({pid: process.pid, ts: Date.now() - 60_000}) + '\n');
-        const lock3 = acquireStateLock(lockPath, {timeoutMs: 200, staleAfterMs: 30_000, pollMs: 5});
-        lock3.release();
+        await withStateLock(lockPath, async () => {}, {timeoutMs: 200, staleAfterMs: 30_000, pollMs: 5});
       });
     });
 
@@ -122,7 +176,23 @@ export function defineConformance(shim: ConformanceShim) {
     });
 
     describe('C-STATE-DIR-CANONICAL', () => {
-      it.todo('MUST treat stateDir as canonical; opencode KV optional cache only (adapter + core store)');
+      it('MUST treat stateDir as canonical; opencode KV optional cache only', async () => {
+        const dir = tempDir();
+        const store = openStateStore({stateDir: dir, adapter: shim.adapter});
+        await store.initialize();
+        await store.storeBeforeAck({watchKey, seenEventId: 'e1', observation: event('e1', 'c1'), cursor: 'c1'});
+
+        const paths = statePaths(dir);
+        for (const p of [paths.layout, paths.watches, paths.cursors, paths.seen, paths.pending]) {
+          expect(existsSync(p)).toBe(true);
+        }
+        // Canonical state lives in stateDir: a fresh store reads from it.
+        const reopened = openStateStore({stateDir: dir, adapter: shim.adapter});
+        await reopened.initialize();
+        expect(reopened.readLayout()?.stateDir).toBe(dir);
+        expect(reopened.getCursor(watchKey)).toBe('c1');
+        expect(reopened.hasDelivered('e1')).toBe(true);
+      });
     });
 
     describe('C-DELIVERY-LOG', () => {
