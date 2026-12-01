@@ -14,7 +14,7 @@ function setup(route: DeliveryRoute = {kind: 'lease'}, fold?: typeof step) {
   const clock = new FakeClock();
   const trace: TraceObservation[] = [];
   const delivery = new Delivery({state, route, clock, newBatchId: batchIds(), trace: observation => trace.push(observation), fold});
-  const accept = (n: number) => { state.accept(event(n)); delivery.accepted(); };
+  const accept = async (n: number) => { await state.accept(event(n)); delivery.accepted(); };
   return {state, clock, delivery, trace, accept};
 }
 
@@ -23,10 +23,10 @@ describe('Delivery', () => {
     const {clock, delivery, accept} = setup();
     const waiting = delivery.next(5000);
     await settle();
-    accept(1);
+    await accept(1);
     await clock.advance(50);
-    accept(2);
-    accept(3);
+    await accept(2);
+    await accept(3);
     await clock.advance(200);
     expect(ids((await waiting).batch?.events ?? [])).toEqual(['e1', 'e2', 'e3']);
   });
@@ -51,23 +51,23 @@ describe('Delivery', () => {
 
   it('read_events skips the batch offered to the mod, so the prompt does not repeat it', async () => {
     const {state, delivery, accept} = setup();
-    accept(1);
+    await accept(1);
     const {batch} = await delivery.next(0);
-    accept(2);
-    accept(3);
-    const read = delivery.drain();
+    await accept(2);
+    await accept(3);
+    const read = await await delivery.drain();
     expect(read.kind === 'batch' ? ids(read.batch.events) : read.kind).toEqual(['e2', 'e3']);
-    expect(delivery.drain().kind).toBe('empty');
-    expect(delivery.ack(batch!.batchId)).toBe(true);
+    expect((await delivery.drain()).kind).toBe('empty');
+    expect(await delivery.ack(batch!.batchId)).toBe(true);
     expect(state.size).toBe(0);
   });
 
   it('a released batch is offered again with its events still at the head', async () => {
     const {delivery, accept} = setup();
-    accept(1);
+    await accept(1);
     const first = await delivery.next(0);
-    expect(delivery.release(first.batch!.batchId)).toBe(true);
-    expect(delivery.ack(first.batch!.batchId)).toBe(false);
+    expect(await delivery.release(first.batch!.batchId)).toBe(true);
+    expect(await delivery.ack(first.batch!.batchId)).toBe(false);
     const again = await delivery.next(0);
     expect(again.batch?.batchId).not.toBe(first.batch?.batchId);
     expect(ids(again.batch?.events ?? [])).toEqual(['e1']);
@@ -78,11 +78,11 @@ describe('Delivery', () => {
     const pushed: string[] = [];
     const push: ChannelPush = async content => { pushed.push(content); await new Promise<void>(resolve => { finish = resolve; }); };
     const {state, clock, delivery, accept} = setup({kind: 'channel', push});
-    accept(1);
+    await accept(1);
     await clock.advance(100);
     expect(pushed).toHaveLength(1);
     expect(state.size).toBe(1);
-    expect(delivery.drain().kind).toBe('empty');
+    expect((await delivery.drain()).kind).toBe('empty');
     finish();
     await settle();
     expect(state.size).toBe(0);
@@ -94,7 +94,7 @@ describe('Delivery', () => {
     const pushed: number[] = [];
     const push: ChannelPush = async () => { pushed.push(Date.length); if (failures-- > 0) throw new Error('stdout closed'); };
     const {state, clock, delivery, accept} = setup({kind: 'channel', push});
-    accept(1);
+    await accept(1);
     await clock.advance(100);
     expect(pushed).toHaveLength(1);
     await clock.advance(999);
@@ -123,16 +123,16 @@ function conform(trace: readonly TraceObservation[], config: string) {
 
 async function leaseRun(fold?: typeof step) {
   const {delivery, trace, accept} = setup({kind: 'lease'}, fold);
-  accept(1);
+  await accept(1);
   const held = await delivery.next(0);
-  delivery.release(held.batch!.batchId);
+  await delivery.release(held.batch!.batchId);
   const offered = await delivery.next(0);
-  accept(2);
-  delivery.drain();
-  accept(3);
-  delivery.ack(offered.batch!.batchId);
+  await accept(2);
+  await delivery.drain();
+  await accept(3);
+  await delivery.ack(offered.batch!.batchId);
   const last = await delivery.next(0);
-  delivery.ack(last.batch!.batchId);
+  await delivery.ack(last.batch!.batchId);
   return trace;
 }
 
@@ -150,11 +150,11 @@ describe.skipIf(!everystate)('trace conformance with Delivery.tla', () => {
   it('a channel run with a failed push is a behaviour of the spec', async () => {
     let failures = 1;
     const {clock, delivery, trace, accept} = setup({kind: 'channel', push: async () => { if (failures-- > 0) throw new Error('stdout closed'); }});
-    accept(1);
-    accept(2);
+    await accept(1);
+    await accept(2);
     await clock.advance(100);
     await clock.advance(1000);
-    accept(3);
+    await accept(3);
     await clock.advance(100);
     delivery.close();
     const result = conform(trace, 'conform-channel.cfg');

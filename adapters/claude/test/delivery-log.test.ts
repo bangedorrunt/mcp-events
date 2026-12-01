@@ -78,8 +78,8 @@ describe('delivery log', () => {
       seen.push(existsSync(logPath));
       return setCursor(key, cursor);
     });
-    accept(event('e-order', '8'));
-    checkpoint('8');
+    await accept(event('e-order', '8'));
+    await checkpoint('8');
     expect(seen).toEqual([true]);
     expect(JSON.parse(readFileSync(logPath, 'utf8')).cursor).toBe('8');
   });

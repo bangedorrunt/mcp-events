@@ -1,7 +1,7 @@
 import {CustomMessageComponent, initTheme, type MessageRenderer, type Theme} from '@earendil-works/pi-coding-agent';
 import {getKeybindings, KeybindingsManager, setKeybindings, stripTerminalSequences, TUI_KEYBINDINGS, visibleWidth} from '@earendil-works/pi-tui';
 import {beforeAll, expect, it} from 'vitest';
-import type {InboxItem} from '../src/inbox.js';
+import type {InboxItem} from '../src/session-state.js';
 import {renderEventMessage} from '../src/message-renderer.js';
 import {MESSAGE_TYPE} from '../src/pi-contract.js';
 import {EventProtocolError} from '@mcp-events/core';

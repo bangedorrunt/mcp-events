@@ -4,6 +4,6 @@ export {createHttpTransport, EventsWire} from '@mcp-events/core';
 export {EVENTS_EXTENSION, PROTOCOL_VERSION, EventMethod, EventNotification, EventProtocolError, EventProtocolErrorCode, type DeliveryMode, type EventDescriptor, type EventOccurrence, type WebhookDeliveryStatus} from '@mcp-events/core';
 export {WebhookReceiver, type WebhookOptions, type WebhookRegistration, type WebhookDelivery} from '@mcp-events/core';
 export {parseConfig, readConfig, createTransport, createReceiver, type EventsConfig, type ServerConfig} from '@mcp-events/core';
-export {Inbox, Checkpoints, type InboxItem, type InboxOptions, type CheckpointOptions} from './inbox.js';
+export {type InboxItem, type InboxOptions, type CheckpointOptions} from './session-state.js';
 export {SessionState, type SessionStateOptions, type PersistenceWarning} from './session-state.js';
 export type {WebhookIdentity} from '@mcp-events/core';

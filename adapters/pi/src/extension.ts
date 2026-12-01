@@ -96,9 +96,10 @@ export default function mcpEvents(pi: ExtensionAPI) {
       const directory = config.stateDir ? resolve(dirname(configPath), config.stateDir) : join(getAgentDir(), 'mcp-events');
       writeLoadMarker(directory, pluginLoadMarker());
       if (persistent) {
-        session.path = join(directory, `${hash(`${configPath}\0${ctx.sessionManager.getSessionId()}`)}.json`);
+        session.path = join(directory, hash(`${configPath}\0${ctx.sessionManager.getSessionId()}`));
       }
       const state = new SessionState(session.path, {onWarning: () => session.delivery?.schedule()});
+      await state.initialize();
       session.state = state;
       const delivery = new ConversationDelivery(pi, ctx, state, session.path);
       session.delivery = delivery;
@@ -137,7 +138,7 @@ export default function mcpEvents(pi: ExtensionAPI) {
       const isRunning = (entry: SessionWatch) => entry.starting || (entry.watch && entry.watch.status !== 'stopped');
       const duplicate = (value: WatchOptions & {server: string}) => [...session.watches].find(([, entry]) =>
         isRunning(entry) && subscriptionKey({...entry.options, server: entry.server}) === subscriptionKey(value));
-      const pruneHistory = () => {
+      const pruneHistory = async () => {
         const retained = new Set(state.watches.map(watch => watch.id));
         let removed = false;
         for (const [id, entry] of session.watches) {
@@ -149,13 +150,13 @@ export default function mcpEvents(pi: ExtensionAPI) {
         }
         if (removed) {
           const keys = [...session.watches].map(([id, entry]) => identity({...entry.options, id, server: entry.server}));
-          state.retainCursors(keys);
-          state.retainWebhookIdentities(keys);
+          await state.retainCursors(keys);
+          await state.retainWebhookIdentities(keys);
         }
       };
-      const save = (entry: SessionWatch, override = false) => {
-        if (entry.definition) state.saveWatch(entry.definition, override ? entry.definition.configuredId : undefined, historyCapacity());
-        pruneHistory();
+      const save = async (entry: SessionWatch, override = false) => {
+        if (entry.definition) await state.saveWatch(entry.definition, override ? entry.definition.configuredId : undefined, historyCapacity());
+        await pruneHistory();
       };
       const historyCapacity = () => 512 - [...session.watches.values()].filter(entry => !entry.definition).length;
       const define = (id: string, entry: SessionWatch) => {
@@ -167,9 +168,9 @@ export default function mcpEvents(pi: ExtensionAPI) {
         const overrides = state.configuredOverrides;
         return id !== undefined && Object.hasOwn(overrides, id) ? overrides[id] : undefined;
       };
-      const warn = (entry: SessionWatch, text: string) => {
+      const warn = async (entry: SessionWatch, text: string) => {
         entry.warning = text;
-        if (entry.definition) { entry.definition.warning = text; save(entry); }
+        if (entry.definition) { entry.definition.warning = text; await save(entry); }
         report(text);
       };
       session.stopWatch = async (id, persistOverride = true) => {
@@ -180,7 +181,7 @@ export default function mcpEvents(pi: ExtensionAPI) {
         clearTimeout(entry.timer);
         define(id, entry).phase = 'stopped';
         const current = currentOverride(entry);
-        save(entry, persistOverride && (current === undefined || current === id));
+        await save(entry, persistOverride && (current === undefined || current === id));
         await entry.watch?.stop();
         await entry.starting;
         await entry.watch?.stop();
@@ -203,7 +204,7 @@ export default function mcpEvents(pi: ExtensionAPI) {
           if (entry.definition?.expiresAt === undefined || entry.definition.phase !== 'active') return;
           const remaining = entry.definition.expiresAt - Date.now();
           entry.timer = setTimeout(() => {
-            if (expired()) void expire().catch(() => warn(entry, `MCP Events watch "${configured.id}" could not finish expiry catch-up. Events may have been missed.`));
+            if (expired()) void expire().catch(async () => { await warn(entry, `MCP Events watch "${configured.id}" could not finish expiry catch-up. Events may have been missed.`); });
             else armExpiry();
           }, Math.max(1, Math.min(remaining, 2 ** 31 - 1)));
         };
@@ -214,12 +215,12 @@ export default function mcpEvents(pi: ExtensionAPI) {
           const conflict = duplicate(configured);
           if (conflict && conflict[1] !== entry) {
             entry.failure = 'could not start';
-            warn(entry, `MCP Events watch "${configured.id}" conflicts with running watch "${conflict[0]}". Only the existing watch is running.`);
+            await warn(entry, `MCP Events watch "${configured.id}" conflicts with running watch "${conflict[0]}". Only the existing watch is running.`);
             return;
           }
           const catchingUp = expired() && entry.definition?.phase !== 'stopped';
-          if (entry.definition?.phase === 'catching-up') warn(entry, `MCP Events watch "${configured.id}" is resuming interrupted catch-up. Events may have been missed or repeated.`);
-          if (catchingUp && entry.definition) { entry.definition.phase = 'catching-up'; save(entry); }
+          if (entry.definition?.phase === 'catching-up') await warn(entry, `MCP Events watch "${configured.id}" is resuming interrupted catch-up. Events may have been missed or repeated.`);
+          if (catchingUp && entry.definition) { entry.definition.phase = 'catching-up'; await save(entry); }
           const restarting = entry.watch !== undefined || entry.failure !== undefined;
           entry.failure = undefined;
           entry.diagnostic = undefined;
@@ -246,7 +247,7 @@ export default function mcpEvents(pi: ExtensionAPI) {
             }
             if (session.closed || entry.stopped) return;
             entry.definition!.phase = 'expired';
-            warn(entry, `MCP Events watch "${configured.id}" expired. Replay is unavailable without a saved cursor; events may have been missed.${cleanup}`);
+            await warn(entry, `MCP Events watch "${configured.id}" expired. Replay is unavailable without a saved cursor; events may have been missed.${cleanup}`);
             return;
           }
           try {
@@ -260,7 +261,7 @@ export default function mcpEvents(pi: ExtensionAPI) {
             }
             const watch = client.watch({...configured, mode: replayMode, webhookIdentity, cursor: state.getCursor(key),
               ttlMs: state.mode !== 'persistent' && configured.ttlMs === null ? undefined : configured.ttlMs,
-            }, observation => {
+            }, async observation => {
               if (session.closed || !entry.accepting) throw new WatchRequestError('Pi watch stopped');
               if (observation.type === 'status') {
                 if (observation.status === 'source-error') {
@@ -275,11 +276,11 @@ export default function mcpEvents(pi: ExtensionAPI) {
               } else {
                 if (observation.type === 'event' && entry.definition?.expiresAt !== undefined
                   && Date.parse(normalizeTimestampOffset(observation.event.timestamp)) > entry.definition.expiresAt) {
-                  if (!catchingUp && !entry.warning) warn(entry, `MCP Events watch "${configured.id}" ignored an event timestamped after expiry. Out-of-order events may leave replay incomplete.`);
+                  if (!catchingUp && !entry.warning) await warn(entry, `MCP Events watch "${configured.id}" ignored an event timestamped after expiry. Out-of-order events may leave replay incomplete.`);
                   return;
                 }
-                if (observation.type === 'gap') warn(entry, `MCP Events watch "${configured.id}" reported a replay gap. Events may have been missed; delivery continues.`);
-                state.accept({server: configured.server, watch: configured.id, observation});
+                if (observation.type === 'gap') await warn(entry, `MCP Events watch "${configured.id}" reported a replay gap. Events may have been missed; delivery continues.`);
+                await state.accept({server: configured.server, watch: configured.id, observation});
                 if (observation.type === 'event') {
                   recordDelivery({
                     ts: observation.event.timestamp,
@@ -294,9 +295,9 @@ export default function mcpEvents(pi: ExtensionAPI) {
               }
               try { pi.events.emit(OBSERVATION_EVENT, {server: configured.server, watch: configured.id, observation}); }
               catch { /* Other extensions must not prevent conversation delivery. */ }
-            }, cursor => {
+            }, async cursor => {
               if (session.closed) throw new WatchRequestError('Pi session changed');
-              state.setCursor(key, cursor);
+              await state.setCursor(key, cursor);
             }, catchingUp ? {until: entry.definition!.expiresAt!} : undefined);
             entry.watch = watch;
             armExpiry();
@@ -315,15 +316,15 @@ export default function mcpEvents(pi: ExtensionAPI) {
               await watch.closed;
               if (!session.closed && entry.definition?.phase === 'catching-up') {
                 entry.definition.phase = 'expired';
-                if (!watch.replayComplete) warn(entry, `MCP Events watch "${configured.id}" expired. Bounded catch-up ended; completeness is unknown and events may have been missed.`);
-                else { save(entry); report(`MCP Events watch "${configured.id}" expired. Available polling pages have been drained; accepted events remain queued for delivery.`); }
+                if (!watch.replayComplete) await warn(entry, `MCP Events watch "${configured.id}" expired. Bounded catch-up ended; completeness is unknown and events may have been missed.`);
+                else { await save(entry); report(`MCP Events watch "${configured.id}" expired. Available polling pages have been drained; accepted events remain queued for delivery.`); }
               }
             } else {
               await watch.ready;
               if (!session.closed && !entry.stopped && entry.definition?.replaces) {
                 if (session.watches.has(entry.definition.replaces)) await session.stopWatch!(entry.definition.replaces, false);
                 delete entry.definition.replaces;
-                save(entry, true);
+                await save(entry, true);
               }
             }
           } catch (error) {
@@ -332,11 +333,11 @@ export default function mcpEvents(pi: ExtensionAPI) {
             if (error instanceof EventsClientError && error.code === EventsClientErrorCode.UnsupportedEventSchema) {
               entry.failure = 'unsupported schema';
               report(`MCP Events could not start watch "${configured.id}" because its event schemas are unsupported or invalid. Check the server's event schemas.`);
-              if (catchingUp) warn(entry, `MCP Events watch "${configured.id}" catch-up failed. Events may have been missed; catch-up will be retried on resume.`);
+              if (catchingUp) await warn(entry, `MCP Events watch "${configured.id}" catch-up failed. Events may have been missed; catch-up will be retried on resume.`);
               return;
             }
             report(`MCP Events could not start watch "${configured.id}". ${entry.diagnostic}`);
-            if (catchingUp) warn(entry, `MCP Events watch "${configured.id}" catch-up failed. Events may have been missed; catch-up will be retried on resume.`);
+            if (catchingUp) await warn(entry, `MCP Events watch "${configured.id}" catch-up failed. Events may have been missed; catch-up will be retried on resume.`);
           }
         };
         entry.start = () => {
@@ -390,7 +391,7 @@ export default function mcpEvents(pi: ExtensionAPI) {
             const definition = define(existing[0], old);
             if (input.expiresAt === undefined) delete definition.expiresAt;
             else definition.expiresAt = input.expiresAt;
-            save(old, true);
+            await save(old, true);
             old.armExpiry?.();
           }
           return {existing: true, watch: describeWatch(existing[0], existing[1], state)};
@@ -400,24 +401,24 @@ export default function mcpEvents(pi: ExtensionAPI) {
           ...(old ? {maxEvents: old.options.maxEvents, maxAgeMs: old.options.maxAgeMs, ttlMs: old.options.ttlMs} : {}),
           ...options, id: randomUUID(), phase: 'active', configuredId, ...(replacing ? {replaces: replacing} : {}),
         });
-        state.saveWatch(definition, undefined, historyCapacity());
-        pruneHistory();
+        await state.saveWatch(definition, undefined, historyCapacity());
+        await pruneHistory();
         if (old && old.server === input.server && old.name === input.name && canonical(old.options.arguments) === canonical(input.arguments)) {
-          state.setCursor(identity(definition), old.watch?.cursor ?? null);
+          await state.setCursor(identity(definition), old.watch?.cursor ?? null);
         }
         const entry = register(definition, definition);
         await entry.start!();
         if (entry.failure || entry.watch?.status !== 'active') {
           await session.stopWatch!(definition.id, false);
-          state.removeWatch(definition.id);
-          pruneHistory();
+          await state.removeWatch(definition.id);
+          await pruneHistory();
           throw new WatchRequestError(`${entry.diagnostic ?? 'Subscription did not become ready.'} The original watch, if any, is unchanged.`);
         }
         return {watch: describeWatch(definition.id, entry, state), continuity: old ? 'Replacement is active. Continuity between subscription scopes is not guaranteed.' : undefined};
       };
       const overrides = state.configuredOverrides;
       const defaults = config.watches.filter(watch => !Object.hasOwn(overrides, watch.id));
-      for (const configured of defaults) register(configured);
+      for (const configured of defaults) register(configured as any);
       for (const definition of state.watches) {
         if (session.watches.has(definition.id)) {
           report(`MCP Events saved watch "${definition.id}" conflicts with a configured watch ID. Only the configured watch will start.`);
@@ -426,15 +427,15 @@ export default function mcpEvents(pi: ExtensionAPI) {
         register(definition, definition);
       }
       const keys = [...session.watches].map(([id, entry]) => identity({...entry.options, id, server: entry.server}));
-      state.retainCursors(keys);
-      state.retainWebhookIdentities(keys);
+      await state.retainCursors(keys);
+      await state.retainWebhookIdentities(keys);
       // Configured definitions win restoration conflicts, even while their connections are starting.
       await Promise.all(defaults.map(({id}) => session.watches.get(id)!.start!()));
       await Promise.all([...session.watches].map(async ([id, entry]) => {
         if (!entry.definition || ['stopped', 'expired'].includes(entry.definition.phase)) return;
-        if (defaults.some(configured => subscriptionKey(configured) === subscriptionKey({...entry.options, server: entry.server}))) {
+        if (defaults.some(configured => subscriptionKey(configured as any) === subscriptionKey({...entry.options, server: entry.server}))) {
           entry.failure = 'could not start';
-          warn(entry, `MCP Events saved watch "${id}" conflicts with a configured subscription. Only the configured watch will start.`);
+          await warn(entry, `MCP Events saved watch "${id}" conflicts with a configured subscription. Only the configured watch will start.`);
         } else await entry.start!();
       }));
     } catch {

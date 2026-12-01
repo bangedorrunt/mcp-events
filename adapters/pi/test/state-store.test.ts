@@ -3,12 +3,12 @@ import {beforeEach, describe, expect, it, vi} from 'vitest';
 const mocks = vi.hoisted(() => {
   const initialize = vi.fn(async () => {});
   const writeLoadMarker = vi.fn();
-  const saveWatch = vi.fn();
-  const removeWatch = vi.fn();
+  const saveWatch = vi.fn(async () => {});
+  const removeWatch = vi.fn(async () => {});
   const getCursor = vi.fn(() => null as string | null);
-  const setCursor = vi.fn();
+  const setCursor = vi.fn(async () => {});
   const hasDelivered = vi.fn(() => false);
-  const markDelivered = vi.fn();
+  const markDelivered = vi.fn(async () => {});
   const storeBeforeAck = vi.fn(async () => ({accepted: true, duplicate: false, itemId: 'event:e1'}));
   const close = vi.fn(async () => {});
   const openStateStore = vi.fn(() => ({
@@ -27,14 +27,14 @@ const mocks = vi.hoisted(() => {
     removeWatch,
     getCursor,
     setCursor,
-    retainCursors: vi.fn(),
+    retainCursors: vi.fn(async () => {}),
     hasDelivered,
     markDelivered,
     storeBeforeAck,
-    acknowledgePending: vi.fn(),
-    reloadCheckpoints: vi.fn(),
-    lockCheckpoints: vi.fn(() => () => {}),
-    flushCheckpoints: vi.fn(),
+    acknowledgePending: vi.fn(async () => {}),
+    reloadCheckpoints: vi.fn(async () => {}),
+    lockCheckpoints: vi.fn(async () => () => {}),
+    flushCheckpoints: vi.fn(async () => {}),
     close,
   }));
   return {initialize, writeLoadMarker, saveWatch, removeWatch, getCursor, setCursor, hasDelivered, markDelivered, storeBeforeAck, close, openStateStore};
@@ -58,9 +58,9 @@ describe('pi state-store (mocked @mcp-events/core)', () => {
 
   it('delegates watch/cursor/seen operations to core store', async () => {
     const state = openPiStateStore({stateDir: '/tmp/state'});
-    state.saveWatch({id: 'w1', server: 's', name: 'n', arguments: {}, mode: 'poll', phase: 'active', status: 'active'} as any);
-    state.setCursor('wk', 'cur-1');
-    state.markDelivered('evt-1');
+    await state.saveWatch({id: 'w1', server: 's', name: 'n', arguments: {}, mode: 'poll', phase: 'active', status: 'active'} as any);
+    await state.setCursor('wk', 'cur-1');
+    await state.markDelivered('evt-1');
     expect(mocks.saveWatch).toHaveBeenCalledTimes(1);
     expect(mocks.setCursor).toHaveBeenCalledWith('wk', 'cur-1');
     expect(mocks.markDelivered).toHaveBeenCalledWith('evt-1');

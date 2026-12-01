@@ -97,18 +97,26 @@ export class WatchManager {
 
   static exists(configPath: string) { return existsSync(configPath); }
 
+  private initPromise?: Promise<void>;
+
   constructor(private readonly options: ManagerOptions) {
     this.config = readLocalConfig(options.configPath);
     this.markerDir = pluginStateDirectory(options.configPath, options.stateRoot);
     if (options.sessionId) {
       const directory = this.config.stateDir ? resolve(dirname(options.configPath), this.config.stateDir) : options.stateRoot;
-      this.statePath = join(directory, `${hash(`${options.configPath}\0${options.sessionId}`)}.json`);
+      this.statePath = join(directory, hash(`${options.configPath}\0${options.sessionId}`));
     }
     this.state = this.stampOnWrite(new SessionState(this.statePath, {inbox: INBOX_LIMITS, onWarning: warning => this.delivery?.notice(`${warning.message} Event state: ${this.statePath}`)}));
     const {clock, newBatchId, trace} = options.services;
     this.delivery = new Delivery({state: this.state, route: options.route, clock, newBatchId, limits: INBOX_LIMITS, trace});
-    if (this.state.warning) this.delivery.notice(`${this.state.warning.message} Event state: ${this.statePath}`);
     this.receiver = this.webhookReceiver();
+  }
+
+  private async ensureInitialized(): Promise<void> {
+    if (!this.initPromise) this.initPromise = this.state.initialize().then(() => {
+      if (this.state.warning) this.delivery.notice(`${this.state.warning.message} Event state: ${this.statePath}`);
+    });
+    return this.initPromise;
   }
 
   private stampMarker() {
@@ -122,6 +130,7 @@ export class WatchManager {
       const orig = (state as any)[method].bind(state);
       (state as any)[method] = (...args: unknown[]) => {
         const result = orig(...args);
+        if (result && typeof (result as any).then === 'function') return (result as Promise<unknown>).then(v => { stamp(); return v; });
         stamp();
         return result;
       };
@@ -197,12 +206,12 @@ export class WatchManager {
     return [...this.watches].find(([, entry]) => this.isRunning(entry) && this.subscriptionKey({...entry.options, server: entry.server}) === this.subscriptionKey(value));
   }
   private historyCapacity() { return HISTORY_LIMIT - [...this.watches.values()].filter(entry => !entry.definition).length; }
-  private retainKeys() {
+  private async retainKeys() {
     const keys = [...this.watches].map(([id, entry]) => this.identity({...entry.options, id, server: entry.server}));
-    this.state.retainCursors(keys);
-    this.state.retainWebhookIdentities(keys);
+    await this.state.retainCursors(keys);
+    await this.state.retainWebhookIdentities(keys);
   }
-  private pruneHistory() {
+  private async pruneHistory() {
     const retained = new Set(this.state.watches.map(watch => watch.id));
     let removed = false;
     for (const [id, entry] of this.watches) {
@@ -212,11 +221,11 @@ export class WatchManager {
         removed = true;
       }
     }
-    if (removed) this.retainKeys();
+    if (removed) await this.retainKeys();
   }
-  private save(entry: SessionWatch, override = false) {
-    if (entry.definition) this.state.saveWatch(definitionOf(entry.definition), override ? entry.definition.configuredId : undefined, this.historyCapacity());
-    this.pruneHistory();
+  private async save(entry: SessionWatch, override = false) {
+    if (entry.definition) await this.state.saveWatch(definitionOf(entry.definition), override ? entry.definition.configuredId : undefined, this.historyCapacity());
+    await this.pruneHistory();
   }
   private define(id: string, entry: SessionWatch) {
     const {name, arguments: args, mode, maxEvents, maxAgeMs, ttlMs} = entry.options;
@@ -228,9 +237,9 @@ export class WatchManager {
     const overrides = this.state.configuredOverrides;
     return id !== undefined && Object.hasOwn(overrides, id) ? overrides[id] : undefined;
   }
-  private warn(entry: SessionWatch, text: string) {
+  private async warn(entry: SessionWatch, text: string) {
     entry.warning = text;
-    if (entry.definition) { entry.definition.warning = text; this.save(entry); }
+    if (entry.definition) { entry.definition.warning = text; await this.save(entry); }
     this.report(text);
   }
 
@@ -293,11 +302,11 @@ export class WatchManager {
       if (entry.definition?.expiresAt === undefined || entry.definition.phase !== 'active') return;
       const remaining = entry.definition.expiresAt - this.options.services.clock.now();
       entry.cancelExpiry = this.options.services.clock.after(Math.max(1, Math.min(remaining, 2 ** 31 - 1)), () => {
-        if (expired()) void expire().catch(() => this.warn(entry, `MCP Events watch "${configured.id}" could not finish expiry catch-up. Events may have been missed.`));
+        if (expired()) void expire().catch(async () => { await this.warn(entry, `MCP Events watch "${configured.id}" could not finish expiry catch-up. Events may have been missed.`); });
         else armExpiry();
       });
     };
-    const accept = (catchingUp: boolean) => (observation: Observation) => {
+    const accept = (catchingUp: boolean) => async (observation: Observation) => {
       if (this.closed || !entry.accepting) throw new WatchClosed('Watch stopped');
       if (observation.type === 'status') {
         if (observation.status === 'source-error') {
@@ -312,11 +321,11 @@ export class WatchManager {
         return;
       }
       if (observation.type === 'event' && entry.definition?.expiresAt !== undefined && eventTime(observation.event.timestamp) > entry.definition.expiresAt) {
-        if (!catchingUp && !entry.warning) this.warn(entry, `MCP Events watch "${configured.id}" ignored an event timestamped after expiry. Out-of-order events may leave replay incomplete.`);
+        if (!catchingUp && !entry.warning) await this.warn(entry, `MCP Events watch "${configured.id}" ignored an event timestamped after expiry. Out-of-order events may leave replay incomplete.`);
         return;
       }
-      if (observation.type === 'gap') this.warn(entry, `MCP Events watch "${configured.id}" reported a replay gap. Events may have been missed; delivery continues.`);
-      this.state.accept({server: configured.server, watch: configured.id, observation});
+      if (observation.type === 'gap') await this.warn(entry, `MCP Events watch "${configured.id}" reported a replay gap. Events may have been missed; delivery continues.`);
+      await this.state.accept({server: configured.server, watch: configured.id, observation});
       if (observation.type === 'event') recordDelivery({
         ts: observation.event.timestamp,
         watch: configured.id,
@@ -334,12 +343,12 @@ export class WatchManager {
       const conflict = this.duplicate(configured);
       if (conflict && conflict[1] !== entry) {
         entry.failure = 'could not start';
-        this.warn(entry, `MCP Events watch "${configured.id}" conflicts with running watch "${conflict[0]}". Only the existing watch is running.`);
+        await this.warn(entry, `MCP Events watch "${configured.id}" conflicts with running watch "${conflict[0]}". Only the existing watch is running.`);
         return;
       }
       const catchingUp = expired() && entry.definition?.phase !== 'stopped';
-      if (entry.definition?.phase === 'catching-up') this.warn(entry, `MCP Events watch "${configured.id}" is resuming interrupted catch-up. Events may have been missed or repeated.`);
-      if (catchingUp && entry.definition) { entry.definition.phase = 'catching-up'; this.save(entry); }
+      if (entry.definition?.phase === 'catching-up') await this.warn(entry, `MCP Events watch "${configured.id}" is resuming interrupted catch-up. Events may have been missed or repeated.`);
+      if (catchingUp && entry.definition) { entry.definition.phase = 'catching-up'; await this.save(entry); }
       const restarting = entry.watch !== undefined || entry.failure !== undefined;
       entry.failure = undefined;
       entry.diagnostic = undefined;
@@ -367,7 +376,7 @@ export class WatchManager {
         }
         if (this.closed || entry.stopped) return;
         if (entry.definition) entry.definition.phase = 'expired';
-        this.warn(entry, `MCP Events watch "${configured.id}" expired. Replay is unavailable without a saved cursor; events may have been missed.${cleanup}`);
+        await this.warn(entry, `MCP Events watch "${configured.id}" expired. Replay is unavailable without a saved cursor; events may have been missed.${cleanup}`);
         return;
       }
       try {
@@ -382,9 +391,9 @@ export class WatchManager {
         const watch = client.watch({
           ...configured, mode: replayMode, webhookIdentity, cursor: this.state.getCursor(key),
           ttlMs: this.state.mode !== 'persistent' && configured.ttlMs === null ? undefined : configured.ttlMs,
-        }, accept(catchingUp), cursor => {
+        }, accept(catchingUp), async cursor => {
           if (this.closed) throw new WatchClosed('The event session has closed.');
-          this.state.setCursor(key, cursor);
+          await this.state.setCursor(key, cursor);
         }, catchingUp && entry.definition?.expiresAt !== undefined ? {until: entry.definition.expiresAt} : undefined);
         entry.watch = watch;
         armExpiry();
@@ -403,8 +412,8 @@ export class WatchManager {
           await watch.closed;
           if (!this.closed && entry.definition?.phase === 'catching-up') {
             entry.definition.phase = 'expired';
-            if (!watch.replayComplete) this.warn(entry, `MCP Events watch "${configured.id}" expired. Bounded catch-up ended; completeness is unknown and events may have been missed.`);
-            else { this.save(entry); this.report(`MCP Events watch "${configured.id}" expired. Available polling pages have been drained; accepted events remain queued for delivery.`); }
+            if (!watch.replayComplete) await this.warn(entry, `MCP Events watch "${configured.id}" expired. Bounded catch-up ended; completeness is unknown and events may have been missed.`);
+            else { await this.save(entry); this.report(`MCP Events watch "${configured.id}" expired. Available polling pages have been drained; accepted events remain queued for delivery.`); }
           }
         } else {
           await watch.ready;
@@ -421,7 +430,7 @@ export class WatchManager {
           entry.failure = 'unsupported schema';
           this.report(`MCP Events could not start watch "${configured.id}" because its event schemas are unsupported or invalid. Check the server's event schemas.`);
         } else this.report(`MCP Events could not start watch "${configured.id}". ${entry.diagnostic}`);
-        if (catchingUp) this.warn(entry, `MCP Events watch "${configured.id}" catch-up failed. Events may have been missed; catch-up will be retried on resume.`);
+        if (catchingUp) await this.warn(entry, `MCP Events watch "${configured.id}" catch-up failed. Events may have been missed; catch-up will be retried on resume.`);
       }
     };
     entry.start = () => {
@@ -495,17 +504,17 @@ export class WatchManager {
       server: options.server, name: options.name, arguments: options.arguments, mode, expiresAt: options.expiresAt,
       id: this.options.services.newId(), phase: 'active', configuredId, replaces: replacing,
     });
-    this.state.saveWatch(definition, undefined, this.historyCapacity());
+    await this.state.saveWatch(definition, undefined, this.historyCapacity());
     this.pruneHistory();
     if (old && old.server === input.server && old.name === input.name && canonical(old.options.arguments) === canonical(input.arguments)) {
-      this.state.setCursor(this.identity(this.configuredFrom(definition)), old.watch?.cursor ?? null);
+      await this.state.setCursor(this.identity(this.configuredFrom(definition)), old.watch?.cursor ?? null);
     }
     const entry = this.register(this.configuredFrom(definition), definition);
     await entry.start();
     if (entry.failure || entry.watch?.status !== 'active') {
       await this.stopWatch(definition.id, false);
-      this.state.removeWatch(definition.id);
-      this.pruneHistory();
+      await this.state.removeWatch(definition.id);
+      await this.pruneHistory();
       return refused(`${entry.diagnostic ?? 'Subscription did not become ready.'} The original watch, if any, is unchanged.`);
     }
     return accepted({watch: this.view(definition.id, entry), continuity: old ? 'Replacement is active. Continuity between subscription scopes is not guaranteed.' : undefined});
@@ -518,8 +527,9 @@ export class WatchManager {
 
   /** Registers configured defaults and saved watches, then starts every active one. */
   async start() {
+    await this.ensureInitialized();
     const overrides = this.state.configuredOverrides;
-    const defaults: Configured[] = this.config.watches.filter(watch => !Object.hasOwn(overrides, watch.id));
+    const defaults: Configured[] = this.config.watches.filter(watch => !Object.hasOwn(overrides, watch.id)) as Configured[];
     const registered = defaults.map(configured => this.register(configured));
     for (const saved of this.state.watches) {
       if (this.watches.has(saved.id)) {
@@ -528,13 +538,13 @@ export class WatchManager {
       }
       this.register(this.configuredFrom(saved), saved);
     }
-    this.retainKeys();
+    await this.retainKeys();
     await Promise.all(registered.map(entry => entry.start()));
     await Promise.all([...this.watches].map(async ([id, entry]) => {
       if (!entry.definition || ['stopped', 'expired'].includes(entry.definition.phase)) return;
       if (defaults.some(configured => this.subscriptionKey(configured) === this.subscriptionKey({...entry.options, server: entry.server}))) {
         entry.failure = 'could not start';
-        this.warn(entry, `MCP Events saved watch "${id}" conflicts with a configured subscription. Only the configured watch will start.`);
+        await this.warn(entry, `MCP Events saved watch "${id}" conflicts with a configured subscription. Only the configured watch will start.`);
       } else await entry.start();
     }));
   }
@@ -548,7 +558,7 @@ export class WatchManager {
       if (current && current !== id) return `MCP Events watch "${id}" was replaced. Run /mcp-events status to find the current watch.`;
       if (entry.definition.expiresAt !== undefined && entry.definition.expiresAt <= this.options.services.clock.now()) return `MCP Events watch "${id}" has expired. Start a new watch with a future expiry.`;
       entry.definition.phase = 'active';
-      this.state.saveWatch(definitionOf(entry.definition), entry.definition.configuredId);
+      await this.state.saveWatch(definitionOf(entry.definition), entry.definition.configuredId);
     }
     await entry.start();
     if (entry.failure) return `MCP Events watch "${id}" could not start. ${entry.diagnostic ?? ''}`.trim();

@@ -10,12 +10,12 @@ export interface PiStateStore {
   readonly store: StateStore;
   initialize(): Promise<void>;
   writeLoadMarker(marker: {package: string; version: string; rev?: string; pid: number; ppid: number; startedAt: string}): void;
-  saveWatch(watch: WatchRecordV1): void;
-  removeWatch(watchKey: string): void;
+  saveWatch(watch: WatchRecordV1): Promise<void>;
+  removeWatch(watchKey: string): Promise<void>;
   getCursor(watchKey: string): string | null;
-  setCursor(watchKey: string, cursor: string | null): void;
+  setCursor(watchKey: string, cursor: string | null): Promise<void>;
   hasDelivered(eventId: string): boolean;
-  markDelivered(eventId: string): void;
+  markDelivered(eventId: string): Promise<void>;
   storeBeforeAck(input: StoreBeforeAckInput): Promise<StoreBeforeAckResult>;
   close(): Promise<void>;
 }

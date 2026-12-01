@@ -68,24 +68,23 @@ export class Delivery {
   get pending() { return this.options.state.size; }
   get offeredCount() { return this.model.offered?.events.length ?? 0; }
 
-  private apply(msg: DeliveryMsg): DeliveryReply {
+  private async apply(msg: DeliveryMsg): Promise<DeliveryReply> {
     const {model, commands, reply} = (this.options.fold ?? step)(this.model, msg);
     this.model = model;
-    for (const command of commands) this.run(command);
+    for (const command of commands) await this.run(command);
     if (reply.kind === 'batch' && model.offered === reply.batch && !this.ordinals.has(reply.batch.batchId)) {
       this.ordinals.set(reply.batch.batchId, this.ordinals.size + 1);
     }
     return reply;
   }
 
-  private run(command: DeliveryCommand) {
+  private async run(command: DeliveryCommand) {
     switch (command.kind) {
       case 'acknowledge':
-        this.options.state.acknowledge(command.count);
+        await this.options.state.acknowledge(command.count);
         return;
       case 'rewrite':
-        for (const item of command.keep) this.options.state.accept(item);
-        this.options.state.acknowledge(command.drop);
+        await this.options.state.rewrite(command.keep, command.drop);
         return;
       case 'wake':
         this.wake();
@@ -126,16 +125,16 @@ export class Delivery {
   }
 
   notice(text: string) {
-    this.apply({kind: 'notice', text});
+    void this.apply({kind: 'notice', text});
   }
 
-  takeNotices(): string[] {
-    const reply = this.apply({kind: 'take-notices'});
+  async takeNotices(): Promise<string[]> {
+    const reply = await this.apply({kind: 'take-notices'});
     return reply.kind === 'notices' ? [...reply.notices] : [];
   }
 
-  private offer(action: string): Batch | undefined {
-    const reply = this.apply({kind: 'offer', batchId: this.options.newBatchId(), queued: this.options.state.snapshot()});
+  private async offer(action: string): Promise<Batch | undefined> {
+    const reply = await this.apply({kind: 'offer', batchId: this.options.newBatchId(), queued: this.options.state.snapshot()});
     if (reply.kind !== 'batch') return undefined;
     if (action === 'PushStart') this.pushing = reply.batch;
     this.observe(action);
@@ -147,8 +146,8 @@ export class Delivery {
     const {clock} = this.options;
     const deadline = clock.now() + Math.max(0, waitMs);
     while (!this.closed && !signal?.aborted) {
-      const batch = this.mode === 'lease' ? this.offer('ModNext') : undefined;
-      if (batch || this.model.notices.length) return {batch, notices: this.takeNotices()};
+      const batch = this.mode === 'lease' ? await this.offer('ModNext') : undefined;
+      if (batch || this.model.notices.length) return {batch, notices: await this.takeNotices()};
       const remaining = deadline - clock.now();
       if (remaining <= 0) break;
       const woken = await new Promise<boolean>(resolve => {
@@ -161,27 +160,27 @@ export class Delivery {
       });
       if (woken && !this.closed && !signal?.aborted && !this.model.offered) await new Promise<void>(resolve => clock.after(SETTLE_MS, resolve));
     }
-    return {notices: this.takeNotices()};
+    return {notices: await this.takeNotices()};
   }
 
-  private settle(msg: DeliveryMsg & {kind: 'ack' | 'release'}, action?: string): boolean {
-    const settled = this.apply(msg).kind === 'settled';
+  private async settle(msg: DeliveryMsg & {kind: 'ack' | 'release'}, action?: string): Promise<boolean> {
+    const settled = (await this.apply(msg)).kind === 'settled';
     this.settledId = this.ordinals.get(msg.batchId) ?? 0;
     this.observe(action);
     return settled;
   }
 
-  ack(batchId: BatchId): boolean {
+  async ack(batchId: BatchId): Promise<boolean> {
     return this.settle({kind: 'ack', batchId}, 'ModAck');
   }
 
-  release(batchId: BatchId): boolean {
+  async release(batchId: BatchId): Promise<boolean> {
     return this.settle({kind: 'release', batchId});
   }
 
   /** read_events: takes the oldest batch now, skipping a batch already offered to the session. */
-  drain(): {kind: 'batch'; batch: Batch} | {kind: 'empty'} | {kind: 'full'} {
-    const reply = this.apply({kind: 'drain', batchId: this.options.newBatchId(), queued: this.options.state.snapshot()});
+  async drain(): Promise<{kind: 'batch'; batch: Batch} | {kind: 'empty'} | {kind: 'full'}> {
+    const reply = await this.apply({kind: 'drain', batchId: this.options.newBatchId(), queued: this.options.state.snapshot()});
     if (reply.kind === 'batch') {
       this.observe('ReadEvents');
       return reply;
@@ -192,7 +191,7 @@ export class Delivery {
   private async flushChannel() {
     const route = this.options.route;
     if (route.kind !== 'channel' || this.pushing || this.closed) return;
-    const batch = this.offer('PushStart');
+    const batch = await this.offer('PushStart');
     if (!batch) return;
     const servers = [...new Set(batch.events.map(item => item.server))].join(',');
     const watches = [...new Set(batch.events.map(item => item.watch))].join(',');
@@ -201,14 +200,14 @@ export class Delivery {
       this.pushing = undefined;
       this.pushFailures = 0;
       this.retryAt = 0;
-      this.settle({kind: 'ack', batchId: batch.batchId}, 'PushOk');
+      await this.settle({kind: 'ack', batchId: batch.batchId}, 'PushOk');
     } catch {
       this.pushing = undefined;
       this.pushFailures++;
       this.retryAt = this.options.clock.now() + Math.min(RETRY_CEILING_MS, RETRY_MS * 2 ** Math.min(this.pushFailures - 1, 5));
       this.cancelFlush?.();
       this.cancelFlush = undefined;
-      this.settle({kind: 'release', batchId: batch.batchId});
+      await this.settle({kind: 'release', batchId: batch.batchId});
       this.scheduleFlush(0);
     }
   }

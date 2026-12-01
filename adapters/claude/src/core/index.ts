@@ -43,6 +43,5 @@ export {
   type WebhookIdentity,
 } from '@mcp-events/core';
 
-// State wiring: kept local until @mcp-events/core store lands (see CORE-BRIDGE-TODO.md)
-export { Inbox, Checkpoints, type InboxItem, type InboxOptions, type CheckpointOptions } from './inbox.js';
-export { SessionState, type SessionStateOptions, type PersistenceWarning } from './session-state.js';
+export { SessionState, type SessionStateOptions, type PersistenceWarning, type InboxItem, type InboxOptions, type CheckpointOptions, type WatchDefinition } from './session-state.js';
+export { watchDefinition } from './watch-definitions.js';

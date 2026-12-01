@@ -12,10 +12,10 @@ export class ConversationDelivery {
   constructor(private pi: ExtensionAPI, private context: ExtensionContext, private state: SessionState, private path?: string) {}
 
   schedule() {
-    if (!this.closed && !this.timer) this.timer = setTimeout(() => this.flush(), 100);
+    if (!this.closed && !this.timer) this.timer = setTimeout(() => { void this.flush(); }, 100);
   }
   close() { this.closed = true; clearTimeout(this.timer); }
-  private flush() {
+  private async flush() {
     this.timer = undefined;
     if (this.closed) return;
     try {
@@ -23,7 +23,7 @@ export class ConversationDelivery {
       if (pending && this.context.sessionManager.getEntries().some(entry =>
         entry.type === 'custom_message' && entry.customType === MESSAGE_TYPE
         && (entry.details as Partial<PiEventBatch> | undefined)?.batchId === pending.id)) {
-        this.state.acknowledge(pending.count);
+        await this.state.acknowledge(pending.count);
         this.pending = undefined;
       }
       if (!this.context.isIdle()) return;
@@ -36,9 +36,9 @@ export class ConversationDelivery {
       }
       if (this.pending || !this.state.size) return;
       const queued = this.state.snapshot();
-      const events = queued.filter(({observation}) => observation.type !== 'status');
+      const events = queued.filter(({observation}) => (observation as any).type !== 'status');
       if (!events.length) {
-        this.state.acknowledge(queued.length);
+        await this.state.acknowledge(queued.length);
         return;
       }
       this.pending = {id: randomUUID(), count: queued.length};
