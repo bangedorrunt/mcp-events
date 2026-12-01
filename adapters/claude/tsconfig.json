@@ -9,6 +9,6 @@
     "declarationMap": true,
     "sourceMap": true
   },
-  "include": ["src/**/*.ts", "plugins/mcp-events/hooks/**/*.ts", "scripts/**/*.mjs"],
-  "exclude": ["dist", "node_modules", "test", "plugins/mcp-events/dist"]
+  "include": ["src/**/*.ts", "scripts/**/*.mjs"],
+  "exclude": ["dist", "node_modules", "test", "plugins/mcp-events/dist", "plugins/mcp-events/hooks"]
 }

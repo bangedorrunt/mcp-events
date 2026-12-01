@@ -1,8 +1,8 @@
 import {resolve} from 'node:path';
 import {z} from 'zod';
-import type {Observation} from './client.js';
-import {EventsClientError, EventsClientErrorCode as ErrorCode, limitExceeded} from './errors.js';
-import {EventProtocolError, occurrence, remoteError, subscribeResult} from './protocol.js';
+import type {Observation} from '@mcp-events/core';
+import {EventsClientError, EventsClientErrorCode as ErrorCode, limitExceeded} from '@mcp-events/core';
+import {occurrence, remoteError, subscribeResult, EventProtocolError} from './protocol.js';
 import {decodeState, encodeState, readState, writeState} from './state-file.js';
 
 export type InboxItem = {server: string; watch: string; observation: Observation};
@@ -14,7 +14,7 @@ const fileOptions = z.object({
 });
 const inboxOptions = fileOptions.extend({maxItems: z.number().int().positive().default(100)});
 const checkpointOptions = fileOptions.extend({maxEntries: z.number().int().positive().default(512)});
-const observation: z.ZodType<Observation> = z.discriminatedUnion('type', [
+const observation = z.discriminatedUnion('type', [
   z.object({type: z.literal('event'), event: occurrence.extend({data: z.record(z.string(), z.json()), _meta: z.record(z.string(), z.json()).optional()})}),
   z.object({type: z.literal('gap'), cursor: z.string().nullable()}),
   z.discriminatedUnion('status', [

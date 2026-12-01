@@ -2,7 +2,7 @@ import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {describe, expect, it} from 'vitest';
-import {readLoadMarker, writeLoadMarker} from '../src/load-marker.js';
+import {readLoadMarker, writeLoadMarker} from '@mcp-events/core';
 
 describe('pi plugin load marker', () => {
   it('stamps the loading pid and ppid into the seat state dir', () => {

@@ -3,8 +3,8 @@ import {randomUUID} from 'node:crypto';
 import {closeSync, fsyncSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeFileSync} from 'node:fs';
 import {dirname} from 'node:path';
 import type {z} from 'zod';
-import {EventsClientError, EventsClientErrorCode as ErrorCode, limitExceeded} from './errors.js';
-import {EventProtocolError} from './protocol.js';
+import {EventsClientError, EventsClientErrorCode as ErrorCode, limitExceeded} from '@mcp-events/core';
+import {EventProtocolError} from '@mcp-events/core';
 
 export function encodeState(value: unknown, maxBytes: number): string {
   let text: string;

@@ -1,6 +1,6 @@
 import {keyText, type MessageRenderer} from '@earendil-works/pi-coding-agent';
 import {Box, Text, stripTerminalSequences, truncateToWidth} from '@earendil-works/pi-tui';
-import type {Observation} from './client.js';
+import type {Observation} from '@mcp-events/core';
 import type {PiEventBatch} from './pi-contract.js';
 
 const label = (value: string) => stripTerminalSequences(JSON.stringify(value)).slice(1, -1);

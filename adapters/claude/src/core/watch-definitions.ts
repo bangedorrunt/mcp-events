@@ -1,7 +1,7 @@
 import {z} from 'zod';
 import {deliveryMode} from './protocol.js';
 import {encodeState, readState, writeState} from './state-file.js';
-import {EventsClientError, EventsClientErrorCode, limitExceeded} from './errors.js';
+import {EventsClientError, EventsClientErrorCode, limitExceeded} from '@mcp-events/core';
 
 export const watchDefinition = z.strictObject({
   id: z.string().min(1), server: z.string().min(1), name: z.string().min(1),

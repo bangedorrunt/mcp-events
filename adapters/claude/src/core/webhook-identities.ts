@@ -1,7 +1,7 @@
 import {randomBytes} from 'node:crypto';
 import {resolve} from 'node:path';
 import {z} from 'zod';
-import {EventsClientError, EventsClientErrorCode as ErrorCode, limitExceeded} from './errors.js';
+import {EventsClientError, EventsClientErrorCode as ErrorCode, limitExceeded} from '@mcp-events/core';
 import type {CheckpointOptions} from './inbox.js';
 import {encodeState, readState, writeState} from './state-file.js';
 

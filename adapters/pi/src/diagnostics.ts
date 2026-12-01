@@ -1,4 +1,4 @@
-import {EventsClientError, EventsClientErrorCode as Code} from './errors.js';
+import {EventsClientError, EventsClientErrorCode as Code} from '@mcp-events/core';
 import {EventProtocolError, EventProtocolErrorCode as ProtocolCode, type WebhookDeliveryStatus} from './protocol.js';
 
 const callbackFailures = {

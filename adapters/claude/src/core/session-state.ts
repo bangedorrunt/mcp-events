@@ -1,9 +1,9 @@
 import {dirname} from 'node:path';
 import {WatchDefinitions, type WatchDefinition} from './watch-definitions.js';
 import {WebhookIdentities} from './webhook-identities.js';
-import {EventsClientError, EventsClientErrorCode as ErrorCode} from './errors.js';
+import {EventsClientError, EventsClientErrorCode as ErrorCode} from '@mcp-events/core';
 import {Checkpoints, Inbox, type CheckpointOptions, type InboxItem, type InboxOptions} from './inbox.js';
-import {pluginLoadMarker, writeLoadMarker} from './load-marker.js';
+import {pluginLoadMarker, writeLoadMarker} from '../load-marker.js';
 
 export type PersistenceWarning = Readonly<{
   code: 'PERSISTENCE_UNAVAILABLE';
