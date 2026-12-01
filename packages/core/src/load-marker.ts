@@ -3,8 +3,9 @@
  * Copyright (c) 2026 Sanity AS
  * SPDX-License-Identifier: MIT
  */
-import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
+import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
+import {writeJsonFileAtomic} from './state/fs.js';
 
 declare const __MCP_EVENTS_VERSION__: string | undefined;
 
@@ -40,7 +41,6 @@ export function writeLoadMarker(
   directory: string,
   marker: Omit<LoadMarker, 'pid' | 'ppid' | 'v' | 'startedAt' | 'stateDir'>,
 ): void {
-  mkdirSync(directory, {recursive: true});
   const stamped: LoadMarker = {
     v: 1,
     ...marker,
@@ -49,7 +49,7 @@ export function writeLoadMarker(
     startedAt: new Date().toISOString(),
     stateDir: directory,
   };
-  writeFileSync(join(directory, MARKER), `${JSON.stringify(stamped)}\n`, {mode: 0o600});
+  writeJsonFileAtomic(join(directory, MARKER), stamped, {mode: 0o600});
 }
 
 export function writeLoadMarkerV1(options: {stateDir: string; adapter: string; rev?: string}): LoadMarker {
@@ -62,8 +62,7 @@ export function writeLoadMarkerV1(options: {stateDir: string; adapter: string; r
     startedAt: new Date().toISOString(),
     stateDir: options.stateDir,
   };
-  mkdirSync(options.stateDir, {recursive: true});
-  writeFileSync(join(options.stateDir, MARKER), `${JSON.stringify(stamped)}\n`, {mode: 0o600});
+  writeJsonFileAtomic(join(options.stateDir, MARKER), stamped, {mode: 0o600});
   return stamped;
 }
 
