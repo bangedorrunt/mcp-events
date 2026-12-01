@@ -1,11 +1,6 @@
 # Temporary core bridge (bd-events-plugins-uniform-05zl7)
 
-Pi adapter currently contains vendored core modules alongside host glue for buildability while @mcp-events/core stubs land.
-**Delete/replace vendored core modules once @mcp-events/core exports the replacing APIs.**
+Pi host glue (keep): extension.ts, pi-contract.ts, message-renderer.ts, conversation.ts, index.ts, state-store.ts
+State wiring (keep until @mcp-events/core store lands): session-state.ts, inbox.ts, state-file.ts, watch-definitions.ts
 
-Host glue (keep): extension.ts, pi-contract.ts, message-renderer.ts, conversation.ts, index.ts, state-store.ts
-Vendored core (replace): client.ts, wire.ts, stream.ts, retry.ts, request-error.ts, protocol.ts, catalog.ts, argument-headers.ts, validation.ts, options.ts, errors.ts, config.ts, webhook.ts, webhook-subscription.ts, webhook-identities.ts, session-state.ts, state-file.ts, inbox.ts, checkpoints.ts, watch-definitions.ts, load-marker.ts, delivery-log.ts, diagnostics.ts, http-limits.ts
-
-Replace with @mcp-events/core: client/protocol/webhook/config/marker/delivery-log/diagnostics and StateStore v1 (openStateStore/storeBeforeAck/seen/cursors/lock/migrate).
-
-Owner: SnowySparrow lands core; RedGlacier swaps imports.
+All non-state core symbols now import from @mcp-events/core (7f35bd3). Remaining work: swap state wiring to core StateStore when openStateStore/migrate are implemented.

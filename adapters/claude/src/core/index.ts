@@ -32,13 +32,17 @@ export {
   createReceiver,
   type EventsConfig,
   type ServerConfig,
+  canonical,
+  normalizeTimestampOffset,
+  occurrence,
+  remoteError,
+  subscribeResult,
+  deliveryMode,
+  failureDiagnostic,
+  webhookDiagnostic,
+  type WebhookIdentity,
 } from '@mcp-events/core';
 
 // State wiring: kept local until @mcp-events/core store lands (see CORE-BRIDGE-TODO.md)
 export { Inbox, Checkpoints, type InboxItem, type InboxOptions, type CheckpointOptions } from './inbox.js';
 export { SessionState, type SessionStateOptions, type PersistenceWarning } from './session-state.js';
-export type { WebhookIdentity } from './webhook-identities.js';
-
-// Missing from core exports (TODO: remove when @mcp-events/core exports these)
-export { canonical, normalizeTimestampOffset, occurrence, remoteError, subscribeResult, deliveryMode } from './protocol.js';
-export { failureDiagnostic, webhookDiagnostic } from './diagnostics.js';

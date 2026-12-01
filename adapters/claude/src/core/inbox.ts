@@ -2,7 +2,7 @@ import {resolve} from 'node:path';
 import {z} from 'zod';
 import type {Observation} from '@mcp-events/core';
 import {EventsClientError, EventsClientErrorCode as ErrorCode, limitExceeded} from '@mcp-events/core';
-import {occurrence, remoteError, subscribeResult, EventProtocolError} from './protocol.js';
+import {occurrence, remoteError, subscribeResult, EventProtocolError} from '@mcp-events/core';
 import {decodeState, encodeState, readState, writeState} from './state-file.js';
 
 export type InboxItem = {server: string; watch: string; observation: Observation};

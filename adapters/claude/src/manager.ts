@@ -14,7 +14,7 @@ import {recordDelivery} from './delivery-log.js';
 import type {z} from 'zod';
 import {INBOX_LIMITS, type BatchId} from './delivery-core.js';
 import {Delivery, type Clock, type DeliveryRoute, type TraceObservation} from './delivery.js';
-import {failureDiagnostic, webhookDiagnostic} from './diagnostics.js';
+import {failureDiagnostic, webhookDiagnostic} from '@mcp-events/core';
 import {pluginLoadMarker, pluginStateDirectory, writeLoadMarker} from './load-marker.js';
 import {WebhookHub} from './webhook-hub.js';
 

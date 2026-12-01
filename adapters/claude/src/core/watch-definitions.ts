@@ -1,5 +1,5 @@
 import {z} from 'zod';
-import {deliveryMode} from './protocol.js';
+import {deliveryMode} from '@mcp-events/core';
 import {encodeState, readState, writeState} from './state-file.js';
 import {EventsClientError, EventsClientErrorCode, limitExceeded} from '@mcp-events/core';
 

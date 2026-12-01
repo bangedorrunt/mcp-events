@@ -1,17 +1,5 @@
 # Temporary core bridge (bd-events-plugins-uniform-05zl7)
 
-Vendored from pi-mcp-events/claude-mcp-events for buildability while @mcp-events/core stubs land.
-**Delete this entire directory once @mcp-events/core exports the replacing APIs.**
+State wiring (keep until @mcp-events/core store lands): session-state.ts, inbox.ts, state-file.ts, watch-definitions.ts, index.ts (bridge)
 
-| Local module | Replace with @mcp-events/core export |
-|---|---|
-| client.ts, wire.ts, stream.ts, retry.ts, request-error.ts | client/protocol transport (EventsClient, EventsWire, createTransport/createReceiver) |
-| protocol.ts, catalog.ts, argument-headers.ts, validation.ts, options.ts, errors.ts | protocol + errors + options types |
-| config.ts | config parse/read helpers |
-| webhook.ts, webhook-subscription.ts, webhook-identities.ts | webhook receiver/subscription/identities |
-| session-state.ts, state-file.ts, inbox.ts, checkpoints.ts, watch-definitions.ts | StateStore v1 (openStateStore/storeBeforeAck/seen/cursors/lock/migrate) |
-| load-marker.ts | marker write/read helper |
-| delivery-log.ts | delivery log helper |
-| diagnostics.ts, http-limits.ts | diagnostics/http-limits helpers |
-
-Owner: SnowySparrow lands core; RedGlacier swaps imports.
+All non-state core symbols now import from @mcp-events/core (7f35bd3). Remaining work: swap state wiring to core StateStore when openStateStore/migrate are implemented.

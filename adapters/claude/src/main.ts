@@ -6,7 +6,7 @@ import {join, resolve} from 'node:path';
 import {StdioServerTransport} from '@modelcontextprotocol/sdk/server/stdio.js';
 import {isBatchId, type BatchId} from './delivery-core.js';
 import {systemClock, type DeliveryRoute, type TraceObservation} from './delivery.js';
-import {failureDiagnostic} from './diagnostics.js';
+import {failureDiagnostic} from '@mcp-events/core';
 import {WatchManager} from './manager.js';
 import {createServer} from './server.js';
 

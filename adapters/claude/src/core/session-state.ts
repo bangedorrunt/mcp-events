@@ -1,6 +1,6 @@
 import {dirname} from 'node:path';
 import {WatchDefinitions, type WatchDefinition} from './watch-definitions.js';
-import {WebhookIdentities} from './webhook-identities.js';
+import {WebhookIdentities} from '@mcp-events/core';
 import {EventsClientError, EventsClientErrorCode as ErrorCode} from '@mcp-events/core';
 import {Checkpoints, Inbox, type CheckpointOptions, type InboxItem, type InboxOptions} from './inbox.js';
 import {pluginLoadMarker, writeLoadMarker} from '../load-marker.js';

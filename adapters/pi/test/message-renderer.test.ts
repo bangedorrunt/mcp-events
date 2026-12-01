@@ -4,7 +4,7 @@ import {beforeAll, expect, it} from 'vitest';
 import type {InboxItem} from '../src/inbox.js';
 import {renderEventMessage} from '../src/message-renderer.js';
 import {MESSAGE_TYPE} from '../src/pi-contract.js';
-import {EventProtocolError} from '../src/protocol.js';
+import {EventProtocolError} from '@mcp-events/core';
 
 beforeAll(() => initTheme('dark', false));
 const event = (value: string): InboxItem => ({server: 'scores', watch: 'plays', observation: {

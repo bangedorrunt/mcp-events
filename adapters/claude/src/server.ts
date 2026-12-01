@@ -2,7 +2,7 @@ import {Server} from '@modelcontextprotocol/sdk/server/index.js';
 import {CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool, type ToolAnnotations} from '@modelcontextprotocol/sdk/types.js';
 import {z} from 'zod';
 import {isBatchId} from './delivery-core.js';
-import {failureDiagnostic} from './diagnostics.js';
+import {failureDiagnostic} from '@mcp-events/core';
 import type {Outcome, WatchManager} from './manager.js';
 
 export const SERVER_NAME = 'mcp-events';
