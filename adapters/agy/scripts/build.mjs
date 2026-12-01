@@ -1,5 +1,7 @@
-import {chmod, mkdir, stat} from 'node:fs/promises';
+import {chmod, mkdir, readFile, stat} from 'node:fs/promises';
 import {build} from 'esbuild';
+
+const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 
 const entrypoints = [
   {in: 'src/bridge.ts', out: 'plugins/mcp-events/dist/bridge.mjs'},
@@ -24,6 +26,9 @@ await Promise.all(entrypoints.map(async ({in: entry, out}) => {
     target: 'node22',
     legalComments: 'eof',
     banner,
+    define: {
+      __MCP_EVENTS_VERSION__: JSON.stringify(pkg.version),
+    },
     logLevel: 'info',
   });
   await chmod(out, 0o755);
