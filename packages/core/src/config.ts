@@ -39,6 +39,7 @@ const serverSchema = z.discriminatedUnion('transport', [
 ]);
 const configSchema = z.strictObject({
   stateDir: z.string().min(1).optional(),
+  payload: payloadModeSchema.default('full'),
   client: clientSettingsSchema.strict().prefault({}),
   servers: z.record(z.string().min(1), serverSchema),
   webhook: webhookOptionsSchema.omit({tls: true}).extend({
@@ -47,6 +48,7 @@ const configSchema = z.strictObject({
   watches: z.array(watchOptionsSchema.omit({cursor: true, webhookIdentity: true}).extend({
     id: z.string().min(1), server: z.string().min(1),
     arguments: z.record(z.string(), z.json()).default({}),
+    payload: payloadModeSchema.optional(),
   }).strict()).default([]),
 });
 export type EventsConfig = z.output<typeof configSchema>;
@@ -125,7 +127,7 @@ export async function readTokenFile(path: string): Promise<string> {
   }
 }
 
-export function createTransport(server: ServerConfig, baseDirectory: string): Transport {
+export function createTransport(server: ServerConfig, baseDirectory: string, _options?: unknown): Transport {
   if (server.transport === 'http') {
     const values = environment(server.headers);
     if (server.tokenFile) {

@@ -16,7 +16,7 @@ import {EventsClientError, EventsClientErrorCode as ErrorCode, limitExceeded} fr
 import {retryable, retryOperation} from './retry.js';
 import {clientSettingsSchema, watchOptionsSchema} from './options.js';
 import type {WebhookIdentity} from './webhook-identities.js';
-import {WebhookReceiver} from './webhook.js';
+import type {WebhookReceiverPort} from './webhook.js';
 import {subscribeWebhook} from './webhook-subscription.js';
 import {streamEvents} from './stream.js';
 import {listenCatalog} from './catalog.js';
@@ -54,7 +54,7 @@ export type Watch = {
   stop(): Promise<void>;
 };
 export type ClientOptions = {
-  webhookReceiver?: WebhookReceiver;
+  webhookReceiver?: WebhookReceiverPort;
   webhookRefreshMs?: number;
   webhookUnsubscribeTimeoutMs?: number;
   pollFloorMs?: number;
@@ -69,7 +69,7 @@ export type ClientOptions = {
   maxResponseBytes?: number;
   maxTrackedEventIds?: number;
 };
-const clientSchema = clientSettingsSchema.extend({webhookReceiver: z.instanceof(WebhookReceiver).optional()});
+const clientSchema = clientSettingsSchema.extend({webhookReceiver: z.custom<WebhookReceiverPort>(value => typeof value === 'object' && value !== null && typeof (value as any).start === 'function' && typeof (value as any).register === 'function' && typeof (value as any).close === 'function').optional()});
 type CatalogEntry = EventContract | {descriptor: EventDescriptor; error: EventsClientError; excluded?: boolean};
 class StalledPollError extends Error {}
 
