@@ -1,0 +1,24 @@
+{
+  "servers": {
+    "local": {
+      "transport": "stdio",
+      "command": "node",
+      "args": ["./server.mjs", "--transport", "stdio"],
+      "cwd": ".",
+      "env": {
+        "API_KEY": {
+          "env": "API_KEY"
+        }
+      }
+    }
+  },
+  "watches": [
+    {
+      "id": "local-events",
+      "server": "local",
+      "name": "example.event",
+      "mode": "poll",
+      "arguments": {}
+    }
+  ]
+}

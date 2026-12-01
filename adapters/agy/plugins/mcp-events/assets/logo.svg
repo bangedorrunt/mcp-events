@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <title>MCP Events</title>
+  <rect width="256" height="256" rx="56" fill="#0F172A"/>
+  <rect x="10" y="10" width="236" height="236" rx="46" stroke="#1E293B" stroke-width="4"/>
+  <path d="M84 184C54 154 54 102 84 72" stroke="#38BDF8" stroke-width="14" stroke-linecap="round"/>
+  <path d="M172 72C202 102 202 154 172 184" stroke="#38BDF8" stroke-width="14" stroke-linecap="round"/>
+  <path d="M104 162C85 143 85 113 104 94" stroke="#7DD3FC" stroke-width="12" stroke-linecap="round"/>
+  <path d="M152 94C171 113 171 143 152 162" stroke="#7DD3FC" stroke-width="12" stroke-linecap="round"/>
+  <circle cx="128" cy="128" r="22" fill="#38BDF8"/>
+  <circle cx="128" cy="128" r="10" fill="#0F172A"/>
+  <circle cx="192" cy="64" r="14" fill="#34D399"/>
+</svg>

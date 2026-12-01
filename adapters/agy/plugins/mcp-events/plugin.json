@@ -1,0 +1,22 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "mcp-events",
+  "displayName": "MCP Events",
+  "version": "0.1.0",
+  "description": "Subscribe to MCP Events (SEP-3415) over push streams, polling, or signed webhooks and deliver event batches into active sessions.",
+  "logo": "assets/logo.svg",
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "events",
+    "sep-3415",
+    "webhooks",
+    "streaming",
+    "subscriptions"
+  ],
+  "suggestedPrompts": [
+    "Show what events my configured MCP servers offer",
+    "Watch weather.alert for station harbor for the next hour",
+    "Check the status of my active MCP event watches"
+  ]
+}

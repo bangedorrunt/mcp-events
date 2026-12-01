@@ -1,0 +1,25 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "/path/to/opencode-mcp-events",
+      "options": {
+        "servers": {
+          "weather": {
+            "transport": "http",
+            "url": "http://127.0.0.1:3015/mcp"
+          }
+        },
+        "watches": [
+          {
+            "id": "harbor-alerts",
+            "server": "weather",
+            "name": "weather.alert",
+            "arguments": { "stationId": "harbor" },
+            "mode": "push"
+          }
+        ]
+      }
+    }
+  ]
+}

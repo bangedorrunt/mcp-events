@@ -1,0 +1,28 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "/path/to/opencode-mcp-events",
+      "options": {
+        "servers": {
+          "local": {
+            "transport": "stdio",
+            "command": "node",
+            "args": ["/absolute/path/to/server.mjs"],
+            "cwd": "."
+          }
+        },
+        "watches": [
+          {
+            "id": "local-events",
+            "server": "local",
+            "name": "example.event",
+            "arguments": {},
+            "mode": "poll",
+            "sessionDelivery": "queue"
+          }
+        ]
+      }
+    }
+  ]
+}

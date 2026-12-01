@@ -1,0 +1,7 @@
+{
+  "command": "node",
+  "args": ["../../dist/relay.mjs"],
+  "restart_policy": "on-failure",
+  "display_name": "MCP Events Push Relay",
+  "description": "Pushes queued MCP event batches to idle conversations through agentapi send-message."
+}

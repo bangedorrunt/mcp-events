@@ -1,0 +1,26 @@
+{
+  "servers": {
+    "events": {
+      "transport": "http",
+      "url": "https://events.example.com/mcp",
+      "tokenFile": "/secure/path/events-token"
+    }
+  },
+  "webhook": {
+    "publicUrl": "https://callback.example.com/hooks",
+    "host": "127.0.0.1",
+    "port": 18081
+  },
+  "watches": [
+    {
+      "id": "incidents",
+      "server": "events",
+      "name": "incident.created",
+      "mode": "webhook",
+      "arguments": {
+        "severity": "P1"
+      },
+      "ttlMs": 3600000
+    }
+  ]
+}

@@ -1,0 +1,57 @@
+import { readFileSync } from "node:fs"
+import type { Plugin } from "@opencode/plugin"
+import { parseOptions } from "./config.js"
+import { writeLoadMarker } from "./load-marker.js"
+import { failureDiagnostic } from "./diagnostics.js"
+import { defaultStateDir, WatchManager } from "./manager.js"
+import { McpEvents, registerRpc, type McpEventsClient } from "./rpc.js"
+import { setLoadMarker } from "./state.js"
+import { registerTools } from "./tools.js"
+
+const plugin: Plugin.Plugin = {
+  id: "mcp-events",
+  async setup(ctx) {
+    const configMissing = typeof ctx.options !== "object" || ctx.options === null || !("watches" in ctx.options)
+    const options = parseOptions(ctx.options)
+    let rev = "unknown"
+    try {
+      rev = readFileSync(new URL("./REVISION", import.meta.url), "utf8").trim()
+    } catch {
+      rev = "unknown"
+    }
+    const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string
+    const marker = { package: "opencode-mcp-events", version, rev }
+    setLoadMarker(marker)
+    writeLoadMarker(defaultStateDir(ctx.location.directory, options.stateDir), marker)
+    console.log(`[mcp-events] loaded ${marker.package}@${marker.version} (${rev})`)
+    const runtime: {
+      registration?: Awaited<ReturnType<typeof registerRpc>>
+      tools?: Awaited<ReturnType<typeof registerTools>>
+    } = {}
+    const manager = new WatchManager(
+      options,
+      ctx.location.directory,
+      { storage: ctx.storage, session: ctx.session },
+      (watch) => runtime.registration?.events.emit("changed", watch),
+      configMissing,
+    )
+
+    try {
+      runtime.registration = await registerRpc(ctx, manager)
+      await (ctx.rpc(McpEvents) as unknown as McpEventsClient).status({})
+      runtime.tools = await registerTools(ctx, manager)
+      void manager.start().catch((error) => {
+        console.error(`[mcp-events] watch startup failed: ${failureDiagnostic(error)}`)
+      })
+    } catch (error) {
+      await Promise.allSettled([runtime.tools?.dispose(), runtime.registration?.dispose(), manager.close()])
+      throw error
+    }
+
+    return async () => {
+      await Promise.allSettled([runtime.registration?.dispose(), runtime.tools?.dispose(), manager.close()])
+    }
+  },
+}
+
+export default plugin

@@ -1,0 +1,10 @@
+The MCP Events client core in src/core and durable state stores in src/state are
+adapted from @sanity-labs/pi-mcp-events 0.2.0 by Sanity AS (MIT License).
+
+https://github.com/sanity-labs/pi-mcp-events
+
+The original MIT license is included in LICENSE. Changes include Antigravity
+client identity, JSON Schema DoS/security guards, permanent SDK error
+classification, abortable shared reconnects, strict stream validation, webhook
+410 Gone tombstones, dual-secret verification and rotation helpers, dynamic
+tokenFile auth, and multi-session WebhookHub port sharing.

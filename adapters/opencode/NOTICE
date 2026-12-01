@@ -1,0 +1,8 @@
+The MCP Events client core in src/core is adapted from
+@sanity-labs/pi-mcp-events 0.2.0 by Sanity AS.
+
+https://github.com/sanity-labs/pi-mcp-events
+
+The original MIT license is included in LICENSE. Changes include OpenCode
+identity, stricter schema validation, permanent-error classification, abort
+handling during reconnect, and malformed-stream error handling.

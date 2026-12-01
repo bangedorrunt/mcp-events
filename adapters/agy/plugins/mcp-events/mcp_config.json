@@ -1,0 +1,40 @@
+{
+  "mcpServers": {
+    "events": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/dist/bridge.mjs",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ],
+      "timeoutSeconds": -1,
+      "tools": {
+        "discover_events": {
+          "eager": true
+        },
+        "start_watch": {
+          "eager": true
+        },
+        "list_watches": {
+          "eager": true
+        },
+        "update_watch": {
+          "eager": true
+        },
+        "stop_watch": {
+          "eager": true
+        },
+        "restart_watch": {
+          "eager": true
+        },
+        "read_events": {
+          "eager": true
+        },
+        "wait_events": {
+          "eager": true,
+          "background": "always"
+        }
+      }
+    }
+  }
+}

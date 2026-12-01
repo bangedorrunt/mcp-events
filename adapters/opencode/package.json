@@ -1,0 +1,73 @@
+{
+  "name": "@mcp-events/adapter-opencode",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OpenCode v2 adapter for MCP Events polling, streaming, and signed webhooks.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "mcp",
+    "events"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./tui": {
+      "types": "./dist/tui.d.ts",
+      "import": "./dist/tui.js"
+    },
+    "./rpc": {
+      "types": "./dist/rpc.d.ts",
+      "import": "./dist/rpc.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && node scripts/write-revision.mjs",
+    "check": "tsc --noEmit",
+    "test": "vitest run",
+    "prepack": "npm run build",
+    "lint": "eslint . --max-warnings=0",
+    "validate": "npm run lint && npm run check && npm test && npm run build"
+  },
+  "dependencies": {
+    "@mcp-events/core": "0.0.0",
+    "@modelcontextprotocol/client": "2.4.0",
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1",
+    "delay": "7.0.0",
+    "p-retry": "8.0.1",
+    "standardwebhooks": "1.1.1",
+    "zod": "4.6.7"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": "2.4.2"
+  },
+  "peerDependenciesMeta": {
+    "@opencode/plugin": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@opencode/plugin": "2.4.2",
+    "@types/node": "24.12.2",
+    "eslint": "10.15.0",
+    "globals": "17.13.0",
+    "typescript": "6.0.2",
+    "typescript-eslint": "8.74.0",
+    "vitest": "5.1.0"
+  }
+}
