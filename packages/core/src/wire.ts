@@ -89,7 +89,7 @@ class EventsTransport implements Transport {
   private closed = false;
   private readonly disconnected: () => void;
   constructor(raw: Transport, disconnected: () => void, private headers: () => HeaderProvider | undefined) { this.raw = raw; this.disconnected = disconnected; }
-  get hasPerRequestStream() { return this.raw.hasPerRequestStream; }
+  get hasPerRequestStream() { return this.raw.hasPerRequestStream === true; }
   get sessionId() { return this.raw.sessionId; }
   setProtocolVersion(version: string) { this.raw.setProtocolVersion?.(version); }
   setSupportedProtocolVersions(versions: string[]) { this.raw.setSupportedProtocolVersions?.(versions); }
@@ -133,16 +133,16 @@ export class EventsWire {
   readonly client: Client;
   private readonly streams = new Set<Stream>();
   private transport: EventsTransport;
-  private readonly factory?: () => Transport;
+  private readonly factory: (() => Transport) | undefined;
   private connected = false;
   private connectionAttempted = false;
-  private extension?: Record<string, unknown>;
+  private extension: Record<string, unknown> | undefined = undefined;
   private closed = false;
-  private connecting?: Promise<Record<string, unknown>>;
-  private responseLimits?: ResponseLimits;
-  private connectionSignal?: AbortSignal;
-  private eventHeaders?: HeaderProvider;
-  private refreshHeaders?: (signal?: AbortSignal) => Promise<unknown>;
+  private connecting: Promise<Record<string, unknown>> | undefined = undefined;
+  private responseLimits: ResponseLimits | undefined = undefined;
+  private connectionSignal: AbortSignal | undefined = undefined;
+  private eventHeaders: HeaderProvider | undefined = undefined;
+  private refreshHeaders: ((signal?: AbortSignal) => Promise<unknown>) | undefined = undefined;
   get usesHttpHeaders() { return this.transport.hasPerRequestStream === true; }
   setEventHeaders(provider: HeaderProvider, refresh: (signal?: AbortSignal) => Promise<unknown>) {
     this.eventHeaders = provider;
@@ -175,7 +175,8 @@ export class EventsWire {
     }, () => this.eventHeaders);
     const http = httpStates.get(transport);
     if (http) {
-      http.headers = this.eventHeaders;
+      if (this.eventHeaders !== undefined) http.headers = this.eventHeaders;
+      else delete (http as Partial<HttpState>).headers;
       applyResponseLimits(http, this.responseLimits);
       http.onLimit = (id, error) => {
         if (typeof id === 'string') wrapped.streams.get(id)?.disconnect(error);
@@ -200,7 +201,7 @@ export class EventsWire {
           this.transport = this.wrap(this.factory());
         }
         this.connectionAttempted = true;
-        await this.client.connect(this.transport, {signal});
+        await this.client.connect(this.transport, signal ? {signal} : undefined);
         if (this.closed) throw new Error('MCP Events client is closed');
         const extension = this.client.getServerCapabilities()?.extensions?.[EVENTS_EXTENSION];
         if (!extension || typeof extension !== 'object') throw new Error('Server does not advertise MCP Events');

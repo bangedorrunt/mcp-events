@@ -3,7 +3,7 @@
   "compilerOptions": {
     "rootDir": "src",
     "outDir": "dist",
-    "exactOptionalPropertyTypes": false,
+    "exactOptionalPropertyTypes": true,
     "lib": [
       "ES2024"
     ],

@@ -57,7 +57,7 @@ export type WebhookOptions = z.input<typeof webhookOptionsSchema>;
 
 type Route = {
   secret: string;
-  previousSecret?: string;
+  previousSecret: string | undefined;
   verifiers: Webhook[];
   id?: string;
   closed: boolean;
@@ -206,7 +206,7 @@ export class WebhookReceiver implements WebhookReceiverPort {
     idle.resolve();
     const route: Route = {
       secret: identity.data.secret,
-      ...(previousSecret === undefined ? {} : {previousSecret}),
+      previousSecret,
       verifiers,
       closed: false,
       draining: false,

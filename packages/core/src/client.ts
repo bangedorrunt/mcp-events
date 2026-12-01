@@ -48,13 +48,13 @@ export type WatchOptions = {
   name: string;
   arguments: Record<string, unknown>;
   mode: 'poll' | 'push' | 'webhook';
-  webhookIdentity?: WebhookIdentity;
-  rotateSecretOnRefresh?: boolean;
-  onWebhookSecretRotated?: (identity: WebhookIdentity) => Promise<void> | void;
-  ttlMs?: number | null;
-  cursor?: string | null;
-  maxAgeMs?: number;
-  maxEvents?: number;
+  webhookIdentity?: WebhookIdentity | undefined;
+  rotateSecretOnRefresh?: boolean | undefined;
+  onWebhookSecretRotated?: ((identity: WebhookIdentity) => Promise<void> | void) | undefined;
+  ttlMs?: number | null | undefined;
+  cursor?: string | null | undefined;
+  maxAgeMs?: number | undefined;
+  maxEvents?: number | undefined;
 };
 export type Observation =
   | {type: 'event'; event: EventOccurrence}
@@ -107,7 +107,7 @@ export class EventsClient {
   private readonly lifetime = new AbortController();
   private readonly watches = new Map<string, Watch>();
   private catalogEntries = new Map<string, CatalogEntry>();
-  private refreshing?: Promise<EventDescriptor[]>;
+  private refreshing: Promise<EventDescriptor[]> | undefined = undefined;
   private catalog?: Readonly<Pick<Watch, 'ready' | 'closed'>>;
   private catalogRunning = false;
 

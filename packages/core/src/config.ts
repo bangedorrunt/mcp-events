@@ -59,7 +59,7 @@ export type WebhookConfig = NonNullable<EventsConfig['webhook']>;
 export type ClientConfig = EventsConfig['client'];
 
 function invalid(message: string, details?: Record<string, unknown>): never {
-  throw new EventsClientError(ErrorCode.InvalidConfiguration, message, {details});
+  throw new EventsClientError(ErrorCode.InvalidConfiguration, message, details === undefined ? undefined : {details});
 }
 export function parseConfig(input: unknown): EventsConfig {
   const result = configSchema.safeParse(input);
