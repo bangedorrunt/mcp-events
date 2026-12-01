@@ -62,9 +62,14 @@ export interface WatchesFileV1 {
   overrides?: Record<string, string>;
 }
 
+export interface CursorEntryV1 {
+  cursor: string | null;
+  seq: number;
+}
+
 export interface CursorsFileV1 {
   v: 1;
-  cursors: Record<string, string | null>;
+  cursors: Record<string, CursorEntryV1>;
 }
 
 export interface SeenFileV1 {
@@ -100,24 +105,30 @@ export interface PendingItemV1 {
   watchKey: string;
   observation: ObservationV1;
   enqueuedAt: string;
-  /** Watch cursor before this item was stored; used for compare-and-set roll-forward. */
-  prevCursor?: string | null;
+  /** Monotonic store sequence; roll-forward uses seq, never opaque cursor comparison. */
+  seq?: number;
   /** Watch cursor after this item was stored. */
   cursor?: string | null;
+  /** Legacy: cursor before store; ignored by seq roll-forward. */
+  prevCursor?: string | null;
 }
 
 export interface InflightBatchV1 {
   id: string;
   itemIds: string[];
+  owner: string;
+  pid: number;
+  claimedAt: string;
   watchKey?: string;
   cursor?: string | null;
   sessionID?: string;
-  leasedAt: string;
+  leasedAt?: string;
 }
 
 export interface PendingFileV1 {
   v: 1;
   items: PendingItemV1[];
+  nextSeq?: number;
   inflight?: InflightBatchV1;
 }
 

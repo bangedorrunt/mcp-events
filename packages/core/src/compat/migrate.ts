@@ -22,19 +22,27 @@ function asString(v: unknown): string | undefined { return typeof v === 'string'
 function asObj(v: unknown): Record<string, any> | undefined { return v && typeof v === 'object' && !Array.isArray(v) ? v as any : undefined; }
 function asArr(v: unknown): any[] | undefined { return Array.isArray(v) ? v : undefined; }
 
+function normalizeCursorEntry(v: unknown): {cursor: string|null; seq: number} {
+  if (v === null || typeof v === 'string') return {cursor: v, seq: 0};
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    const o = v as any;
+    return {cursor: o.cursor === null || typeof o.cursor === 'string' ? o.cursor : null, seq: typeof o.seq === 'number' ? o.seq : 0};
+  }
+  return {cursor: null, seq: 0};
+}
 function normalizeCursors(entries: unknown): CursorsFileV1 {
   // supports v1 array [[key,cursor],...] or record
   if (Array.isArray(entries)) {
-    const cursors: Record<string, string | null> = {};
+    const cursors: Record<string, {cursor: string|null; seq: number}> = {};
     for (const e of entries) {
-      if (Array.isArray(e) && typeof e[0] === 'string') cursors[e[0]] = typeof e[1] === 'string' ? e[1] : null;
+      if (Array.isArray(e) && typeof e[0] === 'string') cursors[e[0]] = normalizeCursorEntry(e[1]);
     }
     return {v: 1, cursors};
   }
   if (entries && typeof entries === 'object') {
-    const cursors: Record<string, string | null> = {};
+    const cursors: Record<string, {cursor: string|null; seq: number}> = {};
     for (const [k, v] of Object.entries(entries as any)) {
-      if (typeof k === 'string') cursors[k] = typeof v === 'string' ? v : null;
+      if (typeof k === 'string') cursors[k] = normalizeCursorEntry(v);
     }
     return {v: 1, cursors};
   }
@@ -254,7 +262,7 @@ export function readOpencodeLegacy(stateDir: string): LegacyStateSnapshot | unde
   const watchFiles = files.filter(f => f.endsWith('.watch.json'));
   if (watchFiles.length === 0) return undefined;
   const detected: string[] = [];
-  const cursors: Record<string, string | null> = {};
+  const cursors: Record<string, {cursor: string|null; seq: number}> = {};
   const watches: WatchRecordV1[] = [];
   const items: PendingItemV1[] = [];
   const seenIds: string[] = [];
@@ -276,7 +284,7 @@ export function readOpencodeLegacy(stateDir: string): LegacyStateSnapshot | unde
         ...(typeof raw.sessionID === 'string' ? {sessionID: raw.sessionID} : {}),
       });
     }
-    if (raw.cursor === null || typeof raw.cursor === 'string') cursors[watchKey] = raw.cursor;
+    if (raw.cursor === null || typeof raw.cursor === 'string') cursors[watchKey] = {cursor: raw.cursor, seq: 0};
     if (Array.isArray(raw.seen)) for (const id of raw.seen) if (typeof id === 'string') seenIds.push(id);
     if (Array.isArray(raw.pending)) {
       for (const it of raw.pending) {

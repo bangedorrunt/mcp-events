@@ -1,7 +1,7 @@
 import {existsSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import type {
-  AdapterId, CursorsFileV1, LayoutV1, LoadMarkerV1, PendingFileV1, PendingItemV1,
+  AdapterId, CursorEntryV1, CursorsFileV1, InflightBatchV1, LayoutV1, LoadMarkerV1, PendingFileV1, PendingItemV1,
   SeenFileV1, StateLimits, StoreBeforeAckInput, StoreBeforeAckResult,
   WatchRecordV1, WatchesFileV1, WebhooksFileV1,
 } from './types.js';
@@ -40,6 +40,7 @@ export interface StateStore {
   hasDelivered(eventId: string): boolean;
   markDelivered(eventId: string): Promise<void>;
   storeBeforeAck(input: StoreBeforeAckInput): Promise<StoreBeforeAckResult>;
+  claimPending(options: {owner: string; max: number; staleAfterMs?: number}): Promise<PendingItemV1[]>;
   acknowledgePending(itemIds: readonly string[]): Promise<void>;
   reloadCheckpoints(): Promise<void>;
   lockCheckpoints(): Promise<() => void>;
@@ -59,15 +60,28 @@ function asWatches(raw: unknown): WatchesFileV1 {
   if (!o || o.v !== 1 || !Array.isArray(o.watches)) throw new Error('InvalidState: watches.json');
   return o as WatchesFileV1;
 }
+function normalizeCursorEntry(v: unknown): CursorEntryV1 {
+  if (v === null || typeof v === 'string') return {cursor: v, seq: 0};
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    const o = v as any;
+    const cursor = o.cursor === null || typeof o.cursor === 'string' ? o.cursor : null;
+    const seq = typeof o.seq === 'number' && Number.isFinite(o.seq) ? o.seq : 0;
+    return {cursor, seq};
+  }
+  return {cursor: null, seq: 0};
+}
 function asCursors(raw: unknown): CursorsFileV1 {
   const o = raw as any;
   if (!o || o.v !== 1 || typeof o.cursors !== 'object' || !o.cursors || Array.isArray(o.cursors)) throw new Error('InvalidState: cursors.json');
-  return o as CursorsFileV1;
+  const cursors: Record<string, CursorEntryV1> = {};
+  for (const [k, v] of Object.entries(o.cursors)) cursors[k] = normalizeCursorEntry(v);
+  return {v: 1, cursors};
 }
 function asPending(raw: unknown): PendingFileV1 {
   const o = raw as any;
   if (!o || o.v !== 1 || !Array.isArray(o.items)) throw new Error('InvalidState: pending.json');
-  return o as PendingFileV1;
+  const nextSeq = typeof o.nextSeq === 'number' && Number.isFinite(o.nextSeq) ? o.nextSeq : 0;
+  return {...o, nextSeq} as PendingFileV1;
 }
 function asWebhooks(raw: unknown): WebhooksFileV1 {
   const o = raw as any;
@@ -95,9 +109,10 @@ class StateStoreImpl implements StateStore {
   private watches: WatchesFileV1 = {v: 1, watches: []};
   private cursors: CursorsFileV1 = {v: 1, cursors: {}};
   private seen: SeenSet = createSeenSet(DEFAULT_STATE_LIMITS.maxSeenIds);
-  private pending: PendingFileV1 = {v: 1, items: []};
+  private pending: PendingFileV1 = {v: 1, items: [], nextSeq: 0};
   private webhooks: WebhooksFileV1 | undefined;
   private loadMarker: LoadMarkerV1 | undefined;
+  private nextSeq = 0;
 
   constructor(opts: OpenStateStoreOptions) {
     this.stateDir = opts.stateDir;
@@ -113,6 +128,15 @@ class StateStoreImpl implements StateStore {
     try { return await fn(); } finally { lock.release(); }
   }
 
+  private computeNextSeq(pending: PendingFileV1): number {
+    let max = typeof pending.nextSeq === 'number' ? pending.nextSeq : 0;
+    for (const item of pending.items) {
+      const s = typeof item.seq === 'number' ? item.seq : 0;
+      if (s >= max) max = s + 1;
+    }
+    return max;
+  }
+
   private loadAll() {
     this.layout = readJsonFile(this.paths.layout, {parse: asLayout});
     this.loadMarker = readJsonFile(this.paths.loadMarker, {parse: asLoadMarker});
@@ -125,7 +149,8 @@ class StateStoreImpl implements StateStore {
       return {v: 1, max, ids: o.ids.filter((x: any) => typeof x === 'string')} as SeenFileV1;
     }});
     this.seen = createSeenSet(seenFile?.max ?? this.limits.maxSeenIds, seenFile?.ids ?? []);
-    this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: []};
+    this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: 0};
+    this.nextSeq = this.computeNextSeq(this.pending);
     this.webhooks = readJsonFile(this.paths.webhooks, {parse: asWebhooks});
   }
 
@@ -147,7 +172,7 @@ class StateStoreImpl implements StateStore {
       if (!existsSync(this.paths.watches)) writeJsonFileAtomic(this.paths.watches, {v: 1, watches: []});
       if (!existsSync(this.paths.cursors)) writeJsonFileAtomic(this.paths.cursors, {v: 1, cursors: {}});
       if (!existsSync(this.paths.seen)) writeJsonFileAtomic(this.paths.seen, {v: 1, max: this.limits.maxSeenIds, ids: []});
-      if (!existsSync(this.paths.pending)) writeJsonFileAtomic(this.paths.pending, {v: 1, items: []});
+      if (!existsSync(this.paths.pending)) writeJsonFileAtomic(this.paths.pending, {v: 1, items: [], nextSeq: 0});
       this.loadAll();
       this.rollForwardPendingCursors();
     });
@@ -183,12 +208,18 @@ class StateStoreImpl implements StateStore {
     });
   }
 
-  getCursor(watchKey: string): string | null { return this.cursors.cursors[watchKey] ?? null; }
+  getCursor(watchKey: string): string | null { return this.cursors.cursors[watchKey]?.cursor ?? null; }
   async setCursor(watchKey: string, cursor: string | null): Promise<void> {
     await this.withLock(() => {
       this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
-      this.cursors.cursors[watchKey] = cursor;
+      const prev = this.cursors.cursors[watchKey]?.seq ?? 0;
+      const seq = this.nextSeq++;
+      this.cursors.cursors[watchKey] = {cursor, seq: Math.max(seq, prev + 1)};
+      // persist nextSeq in pending file so seq stays monotonic across restart
+      this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
+      this.pending.nextSeq = this.nextSeq;
       this.writeCursors();
+      this.writePending();
     });
   }
   async retainCursors(watchKeys: Iterable<string>): Promise<void> {
@@ -218,7 +249,8 @@ class StateStoreImpl implements StateStore {
     }});
     this.seen = createSeenSet(seenFile?.max ?? this.limits.maxSeenIds, seenFile?.ids ?? []);
     this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
-    this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: []};
+    this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: 0};
+    this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
     this.rollForwardPendingCursors();
   }
 
@@ -226,10 +258,11 @@ class StateStoreImpl implements StateStore {
     let changed = false;
     for (const item of this.pending.items) {
       if (item.cursor === undefined) continue;
-      const prev = item.prevCursor ?? null;
-      const cur = this.cursors.cursors[item.watchKey] ?? null;
-      if (cur === prev) {
-        this.cursors.cursors[item.watchKey] = item.cursor ?? null;
+      const seq = typeof item.seq === 'number' ? item.seq : 0;
+      const cur = this.cursors.cursors[item.watchKey];
+      const curSeq = cur?.seq ?? -1;
+      if (seq > curSeq) {
+        this.cursors.cursors[item.watchKey] = {cursor: item.cursor ?? null, seq};
         changed = true;
       }
     }
@@ -239,7 +272,8 @@ class StateStoreImpl implements StateStore {
   async storeBeforeAck(input: StoreBeforeAckInput): Promise<StoreBeforeAckResult> {
     return this.withLock(() => {
       this.reloadCheckpointsLocked();
-      this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: []};
+      this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
+      this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
       if (input.seenEventId && this.seen.has(input.seenEventId)) {
         return {accepted: false, duplicate: true};
       }
@@ -251,43 +285,88 @@ class StateStoreImpl implements StateStore {
       if (this.pending.items.some(i => i.id === itemId)) {
         return {accepted: false, duplicate: true, itemId};
       }
-      const prevCursor = this.cursors.cursors[input.watchKey] ?? null;
+      const seq = this.nextSeq++;
       const item: PendingItemV1 = {
         id: itemId,
         watchKey: input.watchKey,
         observation: input.observation,
         enqueuedAt: nowIso(this.now),
-        ...(input.cursor !== undefined ? {prevCursor, cursor: input.cursor} : {}),
+        ...(input.cursor !== undefined ? {seq, cursor: input.cursor} : {seq}),
       };
       const nextItems = [...this.pending.items, item];
       if (nextItems.length > this.limits.maxPendingItems) throw new Error(`LimitExceeded: maxPendingItems ${this.limits.maxPendingItems}`);
       if (pendingSizeBytes(nextItems) > this.limits.maxPendingBytes) throw new Error(`LimitExceeded: maxPendingBytes ${this.limits.maxPendingBytes}`);
       // Store-before-ack: persist seen+pending before cursor advance/ack
       if (input.seenEventId) this.seen.mark(input.seenEventId);
-      this.pending = {v: 1, items: nextItems, ...(this.pending.inflight ? {inflight: this.pending.inflight} : {})};
+      this.pending = {v: 1, items: nextItems, nextSeq: this.nextSeq, ...(this.pending.inflight ? {inflight: this.pending.inflight} : {})};
       this.writePending();
       this.writeSeen();
       if (input.cursor !== undefined) {
-        this.cursors.cursors[input.watchKey] = input.cursor;
-        this.writeCursors();
+        const curSeq = this.cursors.cursors[input.watchKey]?.seq ?? -1;
+        if (seq > curSeq) {
+          this.cursors.cursors[input.watchKey] = {cursor: input.cursor, seq};
+          this.writeCursors();
+        }
       }
       return {accepted: true, duplicate: false, itemId};
+    });
+  }
+
+  private inflightIsStale(inflight: InflightBatchV1, staleAfterMs: number): boolean {
+    const claimedAt = Date.parse(inflight.claimedAt);
+    const ageMs = Number.isFinite(claimedAt) ? Date.now() - claimedAt : Infinity;
+    if (ageMs > staleAfterMs) return true;
+    try { process.kill(inflight.pid, 0); return false; } catch { return true; }
+  }
+
+  private releaseStaleInflight(staleAfterMs = 30_000) {
+    if (this.pending.inflight && this.inflightIsStale(this.pending.inflight, staleAfterMs)) {
+      delete (this.pending as any).inflight;
+      this.writePending();
+    }
+  }
+
+  async claimPending(options: {owner: string; max: number; staleAfterMs?: number}): Promise<PendingItemV1[]> {
+    const staleAfterMs = options.staleAfterMs ?? 30_000;
+    return this.withLock(() => {
+      this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
+      this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
+      if (this.pending.inflight && this.inflightIsStale(this.pending.inflight, staleAfterMs)) {
+        delete (this.pending as any).inflight;
+      }
+      const claimed = new Set(this.pending.inflight?.itemIds ?? []);
+      const items = this.pending.items.filter(i => !claimed.has(i.id)).slice(0, Math.max(0, options.max));
+      if (items.length === 0) {
+        this.writePending();
+        return [];
+      }
+      const inflight: InflightBatchV1 = {
+        id: `claim-${randomUUID()}`,
+        owner: options.owner,
+        pid: process.pid,
+        itemIds: items.map(i => i.id),
+        claimedAt: nowIso(this.now),
+      };
+      this.pending = {...this.pending, inflight};
+      this.writePending();
+      return items;
     });
   }
 
   async acknowledgePending(itemIds: readonly string[]): Promise<void> {
     const drop = new Set(itemIds);
     await this.withLock(() => {
-      this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: []};
+      this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
       this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
+      this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
       let cursorChanged = false;
       for (const item of this.pending.items) {
         if (!drop.has(item.id)) continue;
         if (item.cursor === undefined) continue;
-        const prev = item.prevCursor ?? null;
-        const cur = this.cursors.cursors[item.watchKey] ?? null;
-        if (cur === prev) {
-          this.cursors.cursors[item.watchKey] = item.cursor ?? null;
+        const seq = typeof item.seq === 'number' ? item.seq : 0;
+        const curSeq = this.cursors.cursors[item.watchKey]?.seq ?? -1;
+        if (seq > curSeq) {
+          this.cursors.cursors[item.watchKey] = {cursor: item.cursor ?? null, seq};
           cursorChanged = true;
         }
       }
@@ -298,6 +377,7 @@ class StateStoreImpl implements StateStore {
         if (remaining.length === 0) delete (this.pending as any).inflight;
         else this.pending.inflight = {...this.pending.inflight, itemIds: remaining};
       }
+      this.pending.nextSeq = this.nextSeq;
       this.writePending();
     });
   }

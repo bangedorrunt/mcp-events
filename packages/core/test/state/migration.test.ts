@@ -19,7 +19,7 @@ describe('legacy migration readers', () => {
     expect(snap?.adapter).toBe('pi');
     expect(snap?.seenIncomplete).toBe(false);
     expect(snap?.seen?.ids).toEqual(['e1','e2']);
-    expect(snap?.cursors?.cursors.wk1).toBe('c100');
+    expect(snap?.cursors?.cursors.wk1?.cursor).toBe('c100');
     expect(snap?.watches?.watches[0].id).toBe('w1');
     expect(snap?.pending?.items[0].id).toBe('event:e3');
   });
@@ -31,7 +31,7 @@ describe('legacy migration readers', () => {
     const snap = readClaudeLegacy(dir);
     expect(snap?.adapter).toBe('claude');
     expect(snap?.seenIncomplete).toBe(true);
-    expect(snap?.cursors?.cursors.wk1).toBe('c42');
+    expect(snap?.cursors?.cursors.wk1?.cursor).toBe('c42');
   });
 
   it('reads agy legacy cursors+deliveredIds+watches+webhooks', () => {
@@ -56,7 +56,7 @@ describe('legacy migration readers', () => {
     const snap = readOpencodeLegacy(dir);
     expect(snap?.adapter).toBe('opencode');
     expect(snap?.seenIncomplete).toBe(false);
-    expect(snap?.cursors?.cursors['abc123']).toBe('c9');
+    expect(snap?.cursors?.cursors['abc123']?.cursor).toBe('c9');
     expect(snap?.seen?.ids).toEqual(['e1']);
     expect(snap?.pending?.items[0].id).toBe('event:e1');
     expect(snap?.watches?.watches[0].id).toBe('ow1');

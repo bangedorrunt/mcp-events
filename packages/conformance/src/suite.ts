@@ -64,7 +64,8 @@ export function defineConformance(shim: ConformanceShim) {
         const paths = statePaths(dir);
         expect(JSON.parse(readFileSync(paths.seen, 'utf8')).ids).toContain('e1');
         expect(JSON.parse(readFileSync(paths.pending, 'utf8')).items.map((i: any) => i.id)).toEqual(['event:e1']);
-        expect(JSON.parse(readFileSync(paths.cursors, 'utf8')).cursors[watchKey]).toBe('c1');
+        const cur = JSON.parse(readFileSync(paths.cursors, 'utf8')).cursors[watchKey];
+        expect(cur === 'c1' || cur?.cursor === 'c1').toBe(true);
       });
     });
 
