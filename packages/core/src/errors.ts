@@ -24,6 +24,7 @@ export const EventsClientErrorCode = {
   ConnectionFailed: 'CONNECTION_FAILED',
   RequestFailed: 'REQUEST_FAILED',
   InvalidResponse: 'INVALID_RESPONSE',
+  ConsumerFailed: 'CONSUMER_FAILED',
   ConsumerRejected: 'CONSUMER_REJECTED',
   CheckpointFailed: 'CHECKPOINT_FAILED',
   RetryExhausted: 'RETRY_EXHAUSTED',
@@ -34,11 +35,22 @@ export type EventsClientErrorCode = typeof EventsClientErrorCode[keyof typeof Ev
 export class EventsClientError extends Error {
   readonly code: EventsClientErrorCode;
   readonly details?: Readonly<Record<string, unknown>>;
-  constructor(code: EventsClientErrorCode, message: string, options: ErrorOptions & {details?: Record<string, unknown>} = {}) {
+  readonly retryable?: boolean;
+  constructor(code: EventsClientErrorCode, message: string, options: ErrorOptions & {details?: Record<string, unknown>; retryable?: boolean} = {}) {
     super(message, options);
     this.name = 'EventsClientError';
     this.code = code;
-    this.details = options.details;
+    if (options.details !== undefined) this.details = options.details;
+    if (options.retryable !== undefined) this.retryable = options.retryable;
+  }
+}
+
+export class ConsumerError extends Error {
+  readonly retryable: boolean;
+  constructor(message: string, options: ErrorOptions & {retryable: boolean}) {
+    super(message, options);
+    this.name = 'ConsumerError';
+    this.retryable = options.retryable;
   }
 }
 

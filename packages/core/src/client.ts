@@ -12,7 +12,27 @@ import {
   canonical, catalogResult, completeResult, normalizeTimestampOffset, EventMethod, EventProtocolError, EventProtocolErrorCode, pollResult,
   type EventDescriptor, type EventOccurrence, type WebhookDeliveryStatus,
 } from './protocol.js';
-import {EventsClientError, EventsClientErrorCode as ErrorCode, limitExceeded} from './errors.js';
+import {ConsumerError, EventsClientError, EventsClientErrorCode as ErrorCode, limitExceeded} from './errors.js';
+export {ConsumerError};
+
+function withAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted', 'AbortError'));
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason ?? new DOMException('The operation was aborted', 'AbortError'));
+    signal.addEventListener('abort', abort, {once: true});
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', abort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', abort);
+        reject(error);
+      },
+    );
+  });
+}
 import {retryable, retryOperation} from './retry.js';
 import {clientSettingsSchema, watchOptionsSchema} from './options.js';
 import type {WebhookIdentity} from './webhook-identities.js';
@@ -223,26 +243,52 @@ export class EventsClient {
     let cursor = options.cursor ?? null;
     let currentStatus: WatchStatus = 'starting';
     const seen = new Set<string>();
-    const status = async (value: 'retrying' | 'stopped') => {
+    const deliveredGaps = new Set<string | null>();
+    const waitForCallback = <T>(callback: (value: T, signal: AbortSignal) => Promise<void> | void, value: T, callbackSignal = signal) => {
+      callbackSignal.throwIfAborted();
+      const pending = Promise.resolve().then(() => callback(value, callbackSignal));
+      void pending.catch(() => {});
+      return withAbort(pending, callbackSignal);
+    };
+    const status = async (value: 'retrying' | 'stopped', callbackSignal = signal) => {
       currentStatus = value;
-      try { await accept({type: 'status', status: value}); }
+      try { await waitForCallback(accept, {type: 'status', status: value}, callbackSignal); }
       catch { /* A full consumer inbox must not prevent delivery retries. */ }
     };
-    const retry = <T>(operation: () => Promise<T>) => retryOperation(operation, {
-      ...this.settings, signal, onRetry: () => status('retrying'),
+    const retry = <T>(operation: () => Promise<T>, retrySignal = signal) => retryOperation(operation, {
+      ...this.settings, signal: retrySignal, onRetry: () => status('retrying', retrySignal),
     });
-    const deliver = (observation: Observation) => {
-      if (observation.type === 'gap') replayGap = true;
+    const deliver = (observation: Observation, callbackSignal = signal) => {
+      if (observation.type === 'gap') {
+        replayGap = true;
+        if (deliveredGaps.has(observation.cursor)) return Promise.resolve();
+      }
       return retry(async () => {
-        try { await accept(observation); }
-        catch (error) { throw new EventsClientError(ErrorCode.ConsumerRejected, 'Event consumer rejected delivery', {cause: error}); }
-      });
+        try { await waitForCallback(accept, observation, callbackSignal); }
+        catch (error) {
+          callbackSignal.throwIfAborted();
+          if (error instanceof ConsumerError && error.retryable) {
+            throw new EventsClientError(ErrorCode.ConsumerRejected, 'Event consumer rejected delivery', {cause: error});
+          }
+          throw new EventsClientError(ErrorCode.ConsumerFailed, 'Event consumer failed', {cause: error});
+        }
+        if (observation.type === 'gap') {
+          deliveredGaps.add(observation.cursor);
+          if (deliveredGaps.size > this.settings.maxTrackedEventIds) deliveredGaps.delete(deliveredGaps.values().next().value!);
+        }
+      }, callbackSignal);
     };
-    const advance = async (next: string | null) => {
+    const advance = async (next: string | null, callbackSignal = signal) => {
       await retry(async () => {
-        try { await checkpoint?.(next); }
-        catch (error) { throw new EventsClientError(ErrorCode.CheckpointFailed, 'Event checkpoint failed', {cause: error}); }
-      });
+        try { if (checkpoint) await waitForCallback(checkpoint, next, callbackSignal); }
+        catch (error) {
+          callbackSignal.throwIfAborted();
+          throw new EventsClientError(ErrorCode.CheckpointFailed, 'Event checkpoint failed', {
+            cause: error,
+            retryable: error instanceof ConsumerError && error.retryable,
+          });
+        }
+      }, callbackSignal);
       cursor = next;
     };
     const validateEvent = (event: EventOccurrence) => {
@@ -351,7 +397,7 @@ export class EventsClient {
               event: async event => { await emit(event); await advance(event.cursor); progress(); },
               heartbeat: async next => { await advance(next); progress(); },
               sourceError: async error => {
-                try { await accept({type: 'status', status: 'source-error', error}); }
+                try { await waitForCallback(accept, {type: 'status', status: 'source-error', error}); }
                 catch { /* Status delivery must not stop the source. */ }
               },
             });
@@ -401,7 +447,7 @@ export class EventsClient {
               currentStatus = 'active';
             },
             deliveryStatus: async deliveryStatus => {
-              try { await accept({type: 'status', status: 'webhook-delivery', deliveryStatus}); }
+              try { await waitForCallback(accept, {type: 'status', status: 'webhook-delivery', deliveryStatus}); }
               catch { /* Status delivery must not stop the source. */ }
             },
             refreshCatalog: async () => { await this.refresh(); this.contract(options); },
