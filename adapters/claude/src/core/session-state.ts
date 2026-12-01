@@ -246,7 +246,7 @@ export class SessionState {
 
   private async stamp() {
     if (!this.store || this.persistence !== 'persistent') return;
-    try { await this.store.writeLoadMarker(pluginLoadMarker() as any); } catch {}
+    try { await this.store.writeLoadMarker({...pluginLoadMarker(), pid: process.pid, ppid: process.ppid, startedAt: new Date().toISOString()} as any); } catch {}
   }
 
   private handleWrite(error: unknown) {

@@ -88,7 +88,7 @@ export class SessionState {
     for (const w of watches.watches) this.memWatches.set(w.id, w as unknown as WatchDefinition);
     this.memOverrides = {...(watches.overrides ?? {})};
     const cursors = this.store.readCursors();
-    this.memCursors = new Map(Object.entries(cursors.cursors).filter(([, v]) => typeof v === 'string') as [string, string][]);
+    this.memCursors = new Map(Object.entries(cursors.cursors).map(([k, v]: [string, any]) => [k, typeof v === 'string' ? v : v?.cursor]).filter(([, v]) => typeof v === 'string') as [string, string][]);
     this.memPending = this.store.readPending().items.map(toInboxItem);
     const seen = this.store.readSeen();
     this.memSeen = new Set(seen.ids);
@@ -246,7 +246,7 @@ export class SessionState {
 
   private async stamp() {
     if (!this.store || this.persistence !== 'persistent') return;
-    try { await this.store.writeLoadMarker(pluginLoadMarker() as any); } catch {}
+    try { await this.store.writeLoadMarker({...pluginLoadMarker(), pid: process.pid, ppid: process.ppid, startedAt: new Date().toISOString()} as any); } catch {}
   }
 
   private handleWrite(error: unknown) {
