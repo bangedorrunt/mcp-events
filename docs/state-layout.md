@@ -151,7 +151,7 @@ Marker freshness is best-effort after durable state writes; marker failure must 
 {
   "v": 1,
   "cursors": {
-    "<watchKey>": "cursor-opaque-string-or-null"
+    "<watchKey>": { "cursor": "cursor-opaque-string-or-null", "seq": 3 }
   }
 }
 ```
@@ -159,9 +159,13 @@ Marker freshness is best-effort after durable state writes; marker failure must 
 | Field | Type | Required | Notes |
 |---|---:|:---:|---|
 | `v` | `1` | yes | |
-| `cursors` | record `<watchKey, string \| null>` | yes | missing key means unknown/no cursor; null means explicit null cursor |
+| `cursors` | record `<watchKey, CursorEntry>` | yes | missing key means unknown/no cursor |
+| `CursorEntry.cursor` | string \| null | yes | opaque upstream cursor |
+| `CursorEntry.seq` | integer >= 0 | yes | monotonic per-store sequence; roll-forward compares seq only, never opaque cursor strings |
 
-Cursor advance happens only after store-before-ack durable write for the event batch it represents.
+Additive v1 compat: readers accept legacy `string | null` cursor values as `{cursor: value, seq: 0}`. Writers emit the object form.
+
+Cursor advance happens only after store-before-ack durable write for the event batch it represents. Roll-forward rule: `set cursors[w] = {item.cursor, item.seq}` only when `item.seq > cursors[w].seq` (absent cursor treated as seq -1).
 
 ## `seen.json`
 
@@ -186,34 +190,50 @@ Semantics: `has(id)` iff in `ids`. `mark(id)` appends if absent and evicts from 
 ```json
 {
   "v": 1,
+  "nextSeq": 4,
   "items": [
     {
       "id": "event:<eventId>",
       "watchKey": "<watchKey>",
+      "seq": 3,
+      "cursor": "cursor-after-item",
+      "prevCursor": "cursor-before-item",
       "observation": { "type": "event", "event": { "eventId": "...", "name": "...", "timestamp": "...", "data": {} } },
-      "accepted_at": "2026-12-02T00:00:00.000Z"
+      "enqueuedAt": "2026-12-02T00:00:00.000Z"
     }
   ],
-  "inflight": {
-    "id": "batch-id",
-    "itemIds": ["event:<eventId>"],
-    "watchKey": "<watchKey>",
-    "cursor": "cursor",
-    "sessionID": "ses_123",
-    "leased_at": "2026-12-02T00:00:00.000Z"
-  }
+  "inflight": [
+    {
+      "id": "claim-id",
+      "owner": "bridge:session-1",
+      "pid": 12345,
+      "itemIds": ["event:<eventId>"],
+      "claimedAt": "2026-12-02T00:00:00.000Z"
+    }
+  ]
 }
 ```
 
 | Field | Type | Required | Notes |
 |---|---:|:---:|---|
 | `v` | `1` | yes | |
-| `items` | `PendingItem[]` | yes | durable undelivered/leased items |
-| `inflight` | object \| null | yes | at most one inflight batch per state file in v1 |
+| `nextSeq` | integer >= 0 | no | monotonic per-store sequence allocator; readers treat missing as max item seq + 1 or 0 |
+| `items` | `PendingItem[]` | yes | durable undelivered/claimed items |
+| `inflight` | `InflightClaim[]` | no | active claims; readers accept legacy single object as one-item list |
 | `PendingItem.id` | string | yes | stable idempotency key, `event:<eventId>` or `gap:<cursor|none>` |
 | `PendingItem.watchKey` | string | yes | |
-| `PendingItem.observation` | object | yes | `event` or `gap` observation |
-| `PendingItem.accepted_at` | ISO-8601 string | yes | |
+| `PendingItem.seq` | integer >= 0 | no | item sequence; missing treated as 0 for legacy |
+| `PendingItem.cursor` | string \| null | no | cursor after item; used for seq roll-forward |
+| `PendingItem.prevCursor` | string \| null | no | legacy diagnostic; not used by seq roll-forward |
+| `PendingItem.observation` | object | yes | `event` / `gap` / status observation |
+| `PendingItem.enqueuedAt` | ISO-8601 string | yes | |
+| `InflightClaim.id` | string | yes | claim id |
+| `InflightClaim.owner` | string | yes | claimer identity |
+| `InflightClaim.pid` | integer | yes | claimer pid for liveness |
+| `InflightClaim.itemIds` | string[] | yes | claimed pending item ids |
+| `InflightClaim.claimedAt` | ISO-8601 string | yes | refreshed by `renewClaim` |
+
+Claim rules: `claimPending` skips items in any live claim and appends a claim. A claim is stale only when owner pid is dead (EPERM counts alive) or age exceeds ceiling (default 10m). `acknowledgePending` rolls cursor forward by seq rule before dropping items and prunes acked ids from every claim. Long deliveries call `renewClaim(owner)`.
 
 `pending.json` bounds are enforced by core config (`maxPendingItems`, `maxPendingBytes`). Exceeding bounds is `LimitExceeded`.
 
