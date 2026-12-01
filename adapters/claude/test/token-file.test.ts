@@ -1,0 +1,65 @@
+import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {createServer, type Server} from 'node:http';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {createTransport, EventsClient, EventsWire, EVENTS_EXTENSION} from '../src/core/index.js';
+import {afterEach, describe, expect, it} from 'vitest';
+import {readLocalConfig} from '../src/config.js';
+
+const cleanup: (() => Promise<void> | void)[] = [];
+afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step(); });
+
+function result(method: string) {
+  if (method === 'initialize') {
+    return {protocolVersion: '2026-07-28', capabilities: {extensions: {[EVENTS_EXTENSION]: {}}}, serverInfo: {name: 'token-fixture', version: '1'}};
+  }
+  if (method === 'server/discover') {
+    return {resultType: 'complete', supportedVersions: ['2026-07-28'], capabilities: {extensions: {[EVENTS_EXTENSION]: {}}}};
+  }
+  if (method === 'events/list') {
+    return {resultType: 'complete', events: [{
+      name: 'example.changed', description: 'A value changed', delivery: ['push'],
+      inputSchema: {type: 'object', properties: {}, additionalProperties: false},
+      payloadSchema: {type: 'object', properties: {}},
+    }]};
+  }
+  return undefined;
+}
+
+describe('tokenFile', () => {
+  it('reads the token from the file and sends it as the bearer header', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mcp-events-token-'));
+    cleanup.push(() => rmSync(dir, {recursive: true, force: true}));
+    writeFileSync(join(dir, 'token'), 'secret-token\n', {mode: 0o600});
+
+    const seen: string[] = [];
+    const http: Server = createServer((req, res) => {
+      seen.push(req.headers.authorization ?? '');
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        const message = JSON.parse(body);
+        if (message.id === undefined) { res.writeHead(202); res.end(); return; }
+        const value = result(message.method);
+        if (value === undefined) { res.writeHead(404); res.end(); return; }
+        res.writeHead(200, {'content-type': 'application/json', 'mcp-session-id': 'token-fixture'});
+        res.end(JSON.stringify({jsonrpc: '2.0', id: message.id, result: value}));
+      });
+    });
+    await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
+    cleanup.push(() => new Promise<void>(resolve => http.close(() => resolve())));
+    const port = (http.address() as {port: number}).port;
+    const configPath = join(dir, 'mcp-events.json');
+    writeFileSync(configPath, JSON.stringify({
+      servers: {events: {transport: 'http', url: `http://127.0.0.1:${port}/mcp`, tokenFile: 'token'}},
+    }));
+
+    const config = readLocalConfig(configPath);
+    expect(config.servers.events).toMatchObject({headers: {Authorization: 'Bearer secret-token'}});
+    const client = new EventsClient(new EventsWire(() => createTransport(config.servers.events, dir)), config.client);
+    cleanup.push(() => client.close());
+    await client.connect();
+    expect(seen[0]).toBe('Bearer secret-token');
+    expect(client.list().map(event => event.name)).toEqual(['example.changed']);
+  });
+});

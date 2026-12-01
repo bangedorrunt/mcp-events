@@ -26,9 +26,9 @@ export function readLoadMarker(directory: string): LoadMarker | undefined {
 }
 
 export function pluginLoadMarker(): Omit<LoadMarker, 'pid' | 'ppid'> {
-  const version = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {version: string}).version;
+  const version = (JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as {version: string}).version;
   let rev = 'unknown';
-  const revision = new URL('./REVISION', import.meta.url);
+  const revision = new URL('../REVISION', import.meta.url);
   if (existsSync(revision)) rev = readFileSync(revision, 'utf8').trim();
   return {package: 'pi-mcp-events', version, rev};
 }

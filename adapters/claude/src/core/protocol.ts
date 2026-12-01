@@ -34,7 +34,12 @@ export const EventProtocolErrorCode = {
   Unsupported: -32026,
   CallbackEndpointError: -32027,
 } as const;
-export const clientInfo = {name: 'pi-mcp-events', version: createRequire(import.meta.url)('../package.json').version as string};
+declare const __MCP_EVENTS_VERSION__: string | undefined;
+declare const __CLAUDE_MCP_EVENTS_VERSION__: string | undefined;
+const _pkgVersion = typeof __CLAUDE_MCP_EVENTS_VERSION__ !== 'undefined' ? __CLAUDE_MCP_EVENTS_VERSION__
+  : typeof __MCP_EVENTS_VERSION__ !== 'undefined' ? __MCP_EVENTS_VERSION__
+  : (() => { try { return createRequire(import.meta.url)('../../package.json').version as string; } catch { return '0.0.0'; } })();
+export const clientInfo = {name: 'pi-mcp-events', version: _pkgVersion};
 export const clientCapabilities = {extensions: {[EVENTS_EXTENSION]: {}}};
 export const record = z.record(z.string(), z.unknown());
 export const cursor = z.string().nullable().optional().transform(value => value ?? null);

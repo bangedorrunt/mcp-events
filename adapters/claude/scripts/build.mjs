@@ -5,7 +5,7 @@ const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url
 
 await build({
   entryPoints: ['src/main.ts'],
-  outfile: 'plugin/dist/bridge.mjs',
+  outfile: 'plugins/mcp-events/dist/bridge.mjs',
   bundle: true,
   platform: 'node',
   format: 'esm',

@@ -1,0 +1,169 @@
+import {spawnSync} from 'node:child_process';
+import {mkdtempSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {SessionState} from '../src/core/index.js';
+import {describe, expect, it} from 'vitest';
+import {step, type DeliveryMsg, type DeliveryModel} from '../src/delivery-core.js';
+import {Delivery, type ChannelPush, type DeliveryRoute, type TraceObservation} from '../src/delivery.js';
+import {FakeClock, batchIds, event, ids, settle} from './support.js';
+
+function setup(route: DeliveryRoute = {kind: 'lease'}, fold?: typeof step) {
+  const state = new SessionState(undefined, {inbox: {maxItems: 1000}});
+  const clock = new FakeClock();
+  const trace: TraceObservation[] = [];
+  const delivery = new Delivery({state, route, clock, newBatchId: batchIds(), trace: observation => trace.push(observation), fold});
+  const accept = (n: number) => { state.accept(event(n)); delivery.accepted(); };
+  return {state, clock, delivery, trace, accept};
+}
+
+describe('Delivery', () => {
+  it('wakes a waiting consumer and batches events that land within the settle window', async () => {
+    const {clock, delivery, accept} = setup();
+    const waiting = delivery.next(5000);
+    await settle();
+    accept(1);
+    await clock.advance(50);
+    accept(2);
+    accept(3);
+    await clock.advance(200);
+    expect(ids((await waiting).batch?.events ?? [])).toEqual(['e1', 'e2', 'e3']);
+  });
+
+  it('returns no batch when the wait runs out', async () => {
+    const {clock, delivery} = setup();
+    const waiting = delivery.next(1000);
+    await clock.advance(1000);
+    expect((await waiting).batch).toBeUndefined();
+    expect(clock.waiting).toBe(0);
+  });
+
+  it('stops waiting when the request is cancelled', async () => {
+    const {clock, delivery} = setup();
+    const abort = new AbortController();
+    const waiting = delivery.next(10_000, abort.signal);
+    await settle();
+    abort.abort();
+    expect(await waiting).toEqual({notices: []});
+    expect(clock.waiting).toBe(0);
+  });
+
+  it('read_events skips the batch offered to the mod, so the prompt does not repeat it', async () => {
+    const {state, delivery, accept} = setup();
+    accept(1);
+    const {batch} = await delivery.next(0);
+    accept(2);
+    accept(3);
+    const read = delivery.drain();
+    expect(read.kind === 'batch' ? ids(read.batch.events) : read.kind).toEqual(['e2', 'e3']);
+    expect(delivery.drain().kind).toBe('empty');
+    expect(delivery.ack(batch!.batchId)).toBe(true);
+    expect(state.size).toBe(0);
+  });
+
+  it('a released batch is offered again with its events still at the head', async () => {
+    const {delivery, accept} = setup();
+    accept(1);
+    const first = await delivery.next(0);
+    expect(delivery.release(first.batch!.batchId)).toBe(true);
+    expect(delivery.ack(first.batch!.batchId)).toBe(false);
+    const again = await delivery.next(0);
+    expect(again.batch?.batchId).not.toBe(first.batch?.batchId);
+    expect(ids(again.batch?.events ?? [])).toEqual(['e1']);
+  });
+
+  it('a channel push keeps its batch in the inbox until the write succeeds', async () => {
+    let finish!: () => void;
+    const pushed: string[] = [];
+    const push: ChannelPush = async content => { pushed.push(content); await new Promise<void>(resolve => { finish = resolve; }); };
+    const {state, clock, delivery, accept} = setup({kind: 'channel', push});
+    accept(1);
+    await clock.advance(100);
+    expect(pushed).toHaveLength(1);
+    expect(state.size).toBe(1);
+    expect(delivery.drain().kind).toBe('empty');
+    finish();
+    await settle();
+    expect(state.size).toBe(0);
+    delivery.close();
+  });
+
+  it('a failed channel push leaves the events queued and retries with backoff', async () => {
+    let failures = 2;
+    const pushed: number[] = [];
+    const push: ChannelPush = async () => { pushed.push(Date.length); if (failures-- > 0) throw new Error('stdout closed'); };
+    const {state, clock, delivery, accept} = setup({kind: 'channel', push});
+    accept(1);
+    await clock.advance(100);
+    expect(pushed).toHaveLength(1);
+    await clock.advance(999);
+    expect(pushed).toHaveLength(1);
+    await clock.advance(1);
+    expect(pushed).toHaveLength(2);
+    expect(state.size).toBe(1);
+    await clock.advance(2000);
+    expect(pushed).toHaveLength(3);
+    expect(state.size).toBe(0);
+    delivery.close();
+  });
+});
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+const spec = join(root, 'verification/delivery/MC_conform.tla');
+const everystate = spawnSync('everystate', ['--help'], {encoding: 'utf8'}).status !== null;
+
+function conform(trace: readonly TraceObservation[], config: string) {
+  const dir = mkdtempSync(join(tmpdir(), 'mcp-events-trace-'));
+  const path = join(dir, 'run.jsonl');
+  writeFileSync(path, [{state: {inbox: [], offered: {id: 0, items: []}, push: {id: 0, items: []}, settledId: 0}}, ...trace].map(line => JSON.stringify(line)).join('\n'));
+  const result = spawnSync('everystate', ['conform', '-hidden', '3', '-json', '-config', join(root, 'verification/delivery', config), '-trace', path, spec], {encoding: 'utf8'});
+  return {status: result.status, output: result.stdout + result.stderr};
+}
+
+async function leaseRun(fold?: typeof step) {
+  const {delivery, trace, accept} = setup({kind: 'lease'}, fold);
+  accept(1);
+  const held = await delivery.next(0);
+  delivery.release(held.batch!.batchId);
+  const offered = await delivery.next(0);
+  accept(2);
+  delivery.drain();
+  accept(3);
+  delivery.ack(offered.batch!.batchId);
+  const last = await delivery.next(0);
+  delivery.ack(last.batch!.batchId);
+  return trace;
+}
+
+function drainCancelsOffer(model: DeliveryModel, msg: DeliveryMsg) {
+  return step(msg.kind === 'drain' ? {...model, offered: undefined} : model, msg);
+}
+
+describe.skipIf(!everystate)('trace conformance with Delivery.tla', () => {
+  it('a lease run with a release, a read_events and acks is a behaviour of the spec', async () => {
+    const result = conform(await leaseRun(), 'conform-lease.cfg');
+    expect(result.output).toContain('"status":"conforms"');
+    expect(result.status).toBe(0);
+  });
+
+  it('a channel run with a failed push is a behaviour of the spec', async () => {
+    let failures = 1;
+    const {clock, delivery, trace, accept} = setup({kind: 'channel', push: async () => { if (failures-- > 0) throw new Error('stdout closed'); }});
+    accept(1);
+    accept(2);
+    await clock.advance(100);
+    await clock.advance(1000);
+    accept(3);
+    await clock.advance(100);
+    delivery.close();
+    const result = conform(trace, 'conform-channel.cfg');
+    expect(result.output).toContain('"status":"conforms"');
+    expect(result.status).toBe(0);
+  });
+
+  it('a run of the old read_events, which cancelled the offer, does not conform', async () => {
+    const result = conform(await leaseRun(drainCancelsOffer), 'conform-lease.cfg');
+    expect(result.status).toBe(20);
+  });
+});
