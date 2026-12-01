@@ -137,13 +137,9 @@ export class SessionState {
     const obs: any = item.observation;
     const eventId = obs?.type === 'event' ? obs.event?.eventId as string | undefined : undefined;
     if (eventId && this.memSeen.has(eventId)) {
-      // True duplicate if already seen and not pending; requeue if seen but acked from pending.
       const pendingHas = this.memPending.some(p => (p.observation as any)?.event?.eventId === eventId);
       if (pendingHas) return;
-      // requeue of acked-but-seen item: add back to pending
-      this.memPending.push({server: item.server, watch: item.watch, observation: item.observation});
-      await this.persistPending();
-      return;
+      return; // already delivered/seen
     }
     if (this.memPending.length >= this.maxItems) throw new EventsClientError(ErrorCode.LimitExceeded, `Limit exceeded: maxItems ${this.maxItems}`);
     if (!this.store || this.persistence === 'degraded') {

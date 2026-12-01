@@ -1,6 +1,7 @@
-import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync} from 'node:fs';
+import {cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {afterEach, describe, expect, it} from 'vitest';
 import {
   createSeenSet,
@@ -12,6 +13,10 @@ import {
   writeJsonFileAtomic,
 } from '@mcp-events/core';
 import type {ConformanceShim} from './shim.js';
+
+function legacyFixtureDir(adapter: string): string {
+  return fileURLToPath(new URL(`../../../packages/core/test/fixtures/legacy/${adapter}`, import.meta.url));
+}
 
 /**
  * One test set per C-* rule in docs/conformance.md. Every adapter runs this
@@ -77,6 +82,25 @@ export function defineConformance(shim: ConformanceShim) {
         const r = await restarted.storeBeforeAck({watchKey, seenEventId: 'e1', observation: event('e1', 'c1'), cursor: 'c1'});
         expect(r.duplicate).toBe(true);
         expect(r.accepted).toBe(false);
+      });
+
+      it('MAY redeliver exactly once across crash window after store-before-ack and before acknowledgePending', async () => {
+        const dir = tempDir();
+        const store = openStateStore({stateDir: dir, adapter: shim.adapter});
+        await store.initialize();
+        await store.storeBeforeAck({watchKey, seenEventId: 'e1', observation: event('e1', 'c1'), cursor: 'c1'});
+        // crash: host received/stored, ack not durable
+
+        const restarted = openStateStore({stateDir: dir, adapter: shim.adapter});
+        await restarted.initialize();
+        const pending = restarted.readPending().items.filter(i => i.id === 'event:e1');
+        expect(pending).toHaveLength(1);
+        await restarted.acknowledgePending(['event:e1']);
+        expect(restarted.readPending().items.filter(i => i.id === 'event:e1')).toHaveLength(0);
+
+        const dup = await restarted.storeBeforeAck({watchKey, seenEventId: 'e1', observation: event('e1', 'c1'), cursor: 'c1'});
+        expect(dup.duplicate).toBe(true);
+        expect(restarted.readPending().items.filter(i => i.id === 'event:e1')).toHaveLength(0);
       });
     });
 
@@ -168,11 +192,45 @@ export function defineConformance(shim: ConformanceShim) {
     });
 
     describe('C-MIGRATION-IDEMPOTENT', () => {
-      it.todo('MUST be idempotent when layout.json.v==1; never rewind cursor (migrateLegacyState)');
+      const run = (shim.adapter === 'pi' || shim.adapter === 'claude') ? it : it.todo;
+      run('MUST be idempotent when layout.json.v==1; never rewind cursor (migrateLegacyState)', async () => {
+        const dir = tempDir();
+        cpSync(legacyFixtureDir(shim.adapter), dir, {recursive: true});
+        const store = openStateStore({stateDir: dir, adapter: shim.adapter});
+        await store.initialize();
+        expect(existsSync(join(dir, 'layout.json'))).toBe(true);
+        expect(existsSync(join(dir, 'migration.json'))).toBe(true);
+        const cursorsAfterFirst = store.readCursors().cursors;
+        const seenAfterFirst = store.readSeen().ids;
+        const layout = JSON.parse(readFileSync(join(dir, 'layout.json'), 'utf8'));
+        expect(layout.v).toBe(1);
+
+        const again = await openStateStore({stateDir: dir, adapter: shim.adapter});
+        await again.initialize();
+        expect(again.readCursors().cursors).toEqual(cursorsAfterFirst);
+        expect(again.readSeen().ids).toEqual(seenAfterFirst);
+        const migration = JSON.parse(readFileSync(join(dir, 'migration.json'), 'utf8'));
+        expect(migration.v).toBe(1);
+      });
     });
 
     describe('C-MIGRATION-SEEN-INCOMPLETE', () => {
-      it.todo('MUST record migration.json.seen_incomplete=true when legacy cursor exists without seen ids (migrateLegacyState)');
+      const run = (shim.adapter === 'pi' || shim.adapter === 'claude') ? it : it.todo;
+      run('MUST record migration.json.seen_incomplete=true when legacy cursor exists without seen ids (migrateLegacyState)', async () => {
+        const dir = tempDir();
+        cpSync(legacyFixtureDir(shim.adapter), dir, {recursive: true});
+        if (shim.adapter === 'pi') {
+          // pi fixture includes deliveredIds; create a cursor-only case with no seen ids.
+          const cursorPath = join(dir, 'cursors.json');
+          const raw = JSON.parse(readFileSync(cursorPath, 'utf8'));
+          delete raw.deliveredIds;
+          writeFileSync(cursorPath, JSON.stringify(raw, null, 2) + '\n');
+        }
+        const store = openStateStore({stateDir: dir, adapter: shim.adapter});
+        await store.initialize();
+        const migration = JSON.parse(readFileSync(join(dir, 'migration.json'), 'utf8'));
+        expect(migration.seenIncomplete).toBe(true);
+      });
     });
 
     describe('C-STATE-DIR-CANONICAL', () => {
