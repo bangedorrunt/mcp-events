@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "directory": "/tmp/proj",
+  "definition": {
+    "id": "w1",
+    "server": "filesystem",
+    "name": "resources/updated",
+    "arguments": {"uri": "file:///tmp/a"},
+    "mode": "poll",
+    "sessionDelivery": "queue",
+    "maxEvents": 50
+  },
+  "cursor": "cur-1",
+  "pending": [{"id":"event:e1","observation":{"type":"event","event":{"eventId":"e1","name":"resources/updated","timestamp":"2026-01-01T00:00:00Z","data":{"uri":"file:///tmp/a"}}}}],
+  "seen": ["e0"],
+  "stopped": false,
+  "status": "active"
+}
