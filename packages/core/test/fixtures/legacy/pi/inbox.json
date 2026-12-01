@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "items": [
+    {
+      "server": "example",
+      "watch": "w-watch1",
+      "observation": {
+        "type": "event",
+        "event": {
+          "eventId": "evt-pending-1",
+          "name": "example.changed",
+          "timestamp": "2026-12-01T00:00:00.000Z",
+          "data": {"channel": "a", "value": 1},
+          "cursor": "cursor-101"
+        }
+      }
+    }
+  ]
+}

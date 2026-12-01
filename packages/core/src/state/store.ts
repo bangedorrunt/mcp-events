@@ -9,6 +9,7 @@ import {DEFAULT_STATE_LIMITS} from './types.js';
 import {ensureStateDir, readJsonFile, statePaths, writeJsonFileAtomic} from './fs.js';
 import {acquireStateLock, type LockOptions} from './lock.js';
 import {createSeenSet, type SeenSet} from './seen.js';
+import {migrateLegacyState} from '../compat/migrate.js';
 
 export interface OpenStateStoreOptions {
   stateDir: string;
@@ -134,19 +135,19 @@ class StateStoreImpl implements StateStore {
   private writeWatches() { writeJsonFileAtomic(this.paths.watches, this.watches); }
 
   async initialize(): Promise<void> {
+    ensureStateDir(this.stateDir);
+    await migrateLegacyState({stateDir: this.stateDir, adapter: this.adapter, now: this.now});
     await this.withLock(() => {
-      ensureStateDir(this.stateDir);
       const existing = readJsonFile(this.paths.layout, {parse: asLayout});
       if (!existing) {
         const layout: LayoutV1 = {v: 1, adapter: this.adapter, stateDir: this.stateDir, createdAt: nowIso(this.now)};
         writeJsonFileAtomic(this.paths.layout, layout);
         this.layout = layout;
-        // create empty canonical files if absent
-        if (!existsSync(this.paths.watches)) writeJsonFileAtomic(this.paths.watches, {v: 1, watches: []});
-        if (!existsSync(this.paths.cursors)) writeJsonFileAtomic(this.paths.cursors, {v: 1, cursors: {}});
-        if (!existsSync(this.paths.seen)) writeJsonFileAtomic(this.paths.seen, {v: 1, max: this.limits.maxSeenIds, ids: []});
-        if (!existsSync(this.paths.pending)) writeJsonFileAtomic(this.paths.pending, {v: 1, items: []});
       }
+      if (!existsSync(this.paths.watches)) writeJsonFileAtomic(this.paths.watches, {v: 1, watches: []});
+      if (!existsSync(this.paths.cursors)) writeJsonFileAtomic(this.paths.cursors, {v: 1, cursors: {}});
+      if (!existsSync(this.paths.seen)) writeJsonFileAtomic(this.paths.seen, {v: 1, max: this.limits.maxSeenIds, ids: []});
+      if (!existsSync(this.paths.pending)) writeJsonFileAtomic(this.paths.pending, {v: 1, items: []});
       this.loadAll();
     });
   }

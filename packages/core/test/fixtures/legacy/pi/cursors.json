@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "cursors": [
+    ["wk_server1_hash", "cursor-100"],
+    ["wk_server2_hash", "cursor-200"]
+  ],
+  "deliveredIds": ["evt-1", "evt-2", "evt-3"]
+}
