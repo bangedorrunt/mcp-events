@@ -42,13 +42,10 @@ export const EventProtocolErrorCode = {
 } as const;
 
 declare const __MCP_EVENTS_VERSION__: string | undefined;
-declare const __CLAUDE_MCP_EVENTS_VERSION__: string | undefined;
 const mcpEventsVersion =
   typeof __MCP_EVENTS_VERSION__ !== 'undefined' && __MCP_EVENTS_VERSION__
     ? __MCP_EVENTS_VERSION__
-    : typeof __CLAUDE_MCP_EVENTS_VERSION__ !== 'undefined' && __CLAUDE_MCP_EVENTS_VERSION__
-      ? __CLAUDE_MCP_EVENTS_VERSION__
-      : '0.0.0-dev';
+    : '0.0.0-dev';
 export const clientInfo = {name: 'pi-mcp-events', version: mcpEventsVersion};
 export const clientCapabilities = {extensions: {[EVENTS_EXTENSION]: {}}};
 export const record = z.record(z.string(), z.unknown());

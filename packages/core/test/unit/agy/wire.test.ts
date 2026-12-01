@@ -36,7 +36,7 @@ describe('EventsWire protocol, reconnect, and stream validation', () => {
 
     const discover = transport.messages.find(({message}) => 'method' in message && message.method === 'server/discover')!.message;
     expect(discover).toMatchObject({params: {_meta: {'io.modelcontextprotocol/clientInfo': clientInfo}}});
-    expect(clientInfo).toEqual({name: 'pi-mcp-events', version: '0.1.0'});
+    expect(clientInfo).toEqual({name: 'pi-mcp-events', version: '0.0.0-dev'});
 
     transport.handle = request => { transport.notify(request, 'active', {cursor: null, truncated: false}); };
     const stream = wire.stream(EventMethod.Stream, {name: 'example.changed'}, new AbortController().signal, () => {});

@@ -15,6 +15,7 @@ import {
   EVENTS_EXTENSION, PROTOCOL_VERSION, SUBSCRIPTION_ID, clientCapabilities,
   clientInfo, record, remoteError, EventMethod, EventProtocolError, EventProtocolErrorCode,
 } from './protocol.js';
+import {EventsClientError, EventsClientErrorCode as ErrorCode} from './errors.js';
 
 export {nameHeader};
 
@@ -292,12 +293,17 @@ export class EventsWire {
         bytes += size;
         writes = writes.then(async () => {
           if (ended) return;
-          if ('error' in message) throw new EventProtocolError(remoteError.parse(message.error));
-          if ('method' in message) {
-            await onNotification(message.method, record.parse(message.params));
-          } else {
-            if (message.result.resultType !== 'complete') throw new Error('Invalid final stream result');
-            end();
+          try {
+            if ('error' in message) throw new EventProtocolError(remoteError.parse(message.error));
+            if ('method' in message) {
+              await onNotification(message.method, record.parse(message.params));
+            } else {
+              if ((message.result as any)?.resultType !== 'complete') throw new Error('Invalid final stream result');
+              end();
+            }
+          } catch (error) {
+            if (error instanceof EventsClientError) throw error;
+            throw new EventsClientError(ErrorCode.InvalidResponse, 'Invalid event stream message', {cause: error});
           }
         }).catch(error => { cancel(); end(error); }).finally(() => { queued--; bytes -= size; });
       },
