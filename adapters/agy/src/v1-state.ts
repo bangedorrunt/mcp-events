@@ -55,11 +55,11 @@ export function readJson(path: string): unknown | undefined {
   }
 }
 
-function sleepMs(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+async function sleepMs(ms: number): Promise<void> {
+  await new Promise((r) => setTimeout(r, ms))
 }
 
-export function acquireLock(lockPath: string, timeoutMs = LOCK_TIMEOUT_MS, staleMs = LOCK_STALE_MS): () => void {
+export async function acquireLock(lockPath: string, timeoutMs = LOCK_TIMEOUT_MS, staleMs = LOCK_STALE_MS): Promise<() => void> {
   ensureDir(dirname(lockPath))
   const start = Date.now()
   while (true) {
@@ -89,14 +89,14 @@ export function acquireLock(lockPath: string, timeoutMs = LOCK_TIMEOUT_MS, stale
         continue
       }
       if (Date.now() - start > timeoutMs) throw new Error(`lock timeout: ${lockPath}`)
-      sleepMs(LOCK_POLL_MS)
+      await sleepMs(LOCK_POLL_MS)
     }
   }
 }
 
-export function withLock<T>(lockPath: string, fn: () => T): T {
-  const release = acquireLock(lockPath)
-  try { return fn() } finally { release() }
+export async function withLock<T>(lockPath: string, fn: () => T | Promise<T>): Promise<T> {
+  const release = await acquireLock(lockPath)
+  try { return await fn() } finally { release() }
 }
 
 export interface V1Layout {
@@ -229,7 +229,7 @@ export class V1StateDir {
     writeJsonAtomic(this.markerPath, stamped)
   }
 
-  mutate<T>(fn: () => T): T {
+  async mutate<T>(fn: () => T | Promise<T>): Promise<T> {
     this.ensureLayout()
     return withLock(this.lockPath, fn)
   }

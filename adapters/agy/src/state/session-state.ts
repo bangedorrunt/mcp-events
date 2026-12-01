@@ -61,7 +61,7 @@ export class SessionState {
       const dir = path.replace(/[\\/][^\\/]+$/, "");
       this.v1 = new V1StateDir(dir, "agy");
       this.v1.ensureLayout();
-      this.syncV1();
+      void this.syncV1();
     } catch {
       // best-effort v1 sync
     }
@@ -122,16 +122,17 @@ export class SessionState {
         this.notify();
       }
     }
-    this.syncV1();
+    void this.syncV1();
   }
 
-  private syncV1(): void {
+  private async syncV1(): Promise<void> {
     if (!this.v1) return;
     try {
-      this.v1.mutate(() => {
+      await this.v1.mutate(() => {
         const watches: Record<string, any> = {};
         for (const w of this.definitions.list()) {
           const wk = v1WatchKey(w.server, w.name, w.arguments);
+          const wa = w as any;
           watches[wk] = {
             ...w,
             id: w.id ?? wk,
@@ -139,15 +140,14 @@ export class SessionState {
             name: w.name,
             arguments: w.arguments ?? {},
             mode: w.mode ?? "poll",
-            sessionDelivery: w.sessionDelivery ?? "queue",
-            status: w.status ?? "active",
-            stopped: Boolean(w.stopped),
+            sessionDelivery: wa.sessionDelivery ?? "queue",
+            status: wa.status ?? (w.phase === "stopped" || w.phase === "expired" ? "stopped" : "active"),
+            stopped: wa.stopped ?? (w.phase === "stopped" || w.phase === "expired"),
           };
         }
         this.v1!.writeWatches({v: 1, watches});
         const cursors: Record<string, string | null> = {};
         for (const [k, v] of this.checkpoints.entries()) cursors[k] = v;
-        // also ensure cursor keys exist for watches
         for (const wk of Object.keys(watches)) if (!(wk in cursors)) cursors[wk] = null;
         this.v1!.writeCursors({v: 1, cursors});
         const delivered = this.checkpoints.delivered();

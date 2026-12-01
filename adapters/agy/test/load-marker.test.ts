@@ -10,7 +10,8 @@ describe("agy load marker", () => {
     try {
       writeLoadMarker(dir, { package: "agy-mcp-events" })
       const marker = JSON.parse(readFileSync(join(dir, "load-marker.json"), "utf8"))
-      expect(marker).toEqual({ package: "agy-mcp-events", pid: process.pid, ppid: process.ppid })
+      expect(marker).toMatchObject({ v: 1, adapter: "agy", package: "agy-mcp-events", version: "0.0.0", pid: process.pid, ppid: process.ppid })
+      expect(typeof marker.started_at).toBe("string")
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

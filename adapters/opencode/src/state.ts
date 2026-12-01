@@ -388,28 +388,29 @@ export class WatchStore {
     // Write v1 layout files (best-effort, do not fail KV write)
     if (this.v1) {
       try {
-        this.v1.mutate(() => {
+        await this.v1.mutate(() => {
           const wk = v1WatchKey(next.definition.server, next.definition.name, next.definition.arguments)
           const watches = this.v1!.readWatches()
-          watches.watches[wk] = {
+          const rec: any = {
             id: next.definition.id,
             server: next.definition.server,
             name: next.definition.name,
             arguments: next.definition.arguments as Record<string, unknown>,
             mode: next.definition.mode,
-            autoMode: next.definition.autoMode,
-            configured: next.definition.configured,
-            modeConfigured: next.definition.modeConfigured,
-            sessionID: next.sessionID,
             sessionDelivery: next.definition.sessionDelivery ?? "queue",
-            payload: next.definition.payload,
-            ttlMs: next.definition.ttlMs,
-            maxAgeMs: next.definition.maxAgeMs,
-            maxEvents: next.definition.maxEvents,
             status: next.status,
             stopped: next.stopped,
             lastError: next.lastError ?? null,
           }
+          if (next.definition.autoMode !== undefined) rec.autoMode = next.definition.autoMode
+          if (next.definition.configured !== undefined) rec.configured = next.definition.configured
+          if (next.definition.modeConfigured !== undefined) rec.modeConfigured = next.definition.modeConfigured
+          if (next.sessionID !== undefined) rec.sessionID = next.sessionID
+          if (next.definition.payload !== undefined) rec.payload = next.definition.payload
+          if (next.definition.ttlMs !== undefined) rec.ttlMs = next.definition.ttlMs
+          if (next.definition.maxAgeMs !== undefined) rec.maxAgeMs = next.definition.maxAgeMs
+          if (next.definition.maxEvents !== undefined) rec.maxEvents = next.definition.maxEvents
+          watches.watches[wk] = rec
           this.v1!.writeWatches(watches)
           const cursors = this.v1!.readCursors()
           cursors.cursors[wk] = next.cursor
