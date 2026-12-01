@@ -10,7 +10,7 @@ import {getDefaultEnvironment, StdioClientTransport} from '@modelcontextprotocol
 import {z} from 'zod';
 import {EventsClientError, EventsClientErrorCode as ErrorCode, limitExceeded} from './errors.js';
 import {clientSettingsSchema, watchOptionsSchema} from './options.js';
-import {canonical} from './protocol.js';
+import {canonical, deliveryMode} from './protocol.js';
 import {WebhookReceiver, webhookOptionsSchema, validateWebhookAddress} from './webhook.js';
 import {createHttpTransport} from './wire.js';
 
@@ -48,6 +48,7 @@ const configSchema = z.strictObject({
   watches: z.array(watchOptionsSchema.omit({cursor: true, webhookIdentity: true}).extend({
     id: z.string().min(1), server: z.string().min(1),
     arguments: z.record(z.string(), z.json()).default({}),
+    mode: deliveryMode.optional(),
     payload: payloadModeSchema.optional(),
   }).strict()).default([]),
 });
@@ -82,7 +83,7 @@ export function parseConfig(input: unknown): EventsConfig {
   for (const watch of config.watches) {
     if (ids.has(watch.id)) invalid('Duplicate configured watch ID', {watch: watch.id});
     if (!Object.hasOwn(config.servers, watch.server)) invalid('Watch refers to an unknown server', {watch: watch.id, server: watch.server});
-    const subscription = canonical([watch.server, watch.name, watch.arguments, watch.mode]);
+    const subscription = canonical([watch.server, watch.name, watch.arguments, watch.mode ?? null]);
     if (subscriptions.has(subscription)) invalid('Duplicate configured subscription', {watch: watch.id});
     if (watch.mode === 'webhook') {
       if (!config.webhook) invalid('Webhook watches require a webhook receiver', {watch: watch.id});
@@ -116,45 +117,64 @@ function environment(input?: Record<string, z.output<typeof environmentValue>>) 
   }));
 }
 export async function readTokenFile(path: string): Promise<string> {
+  let raw: string;
   try {
     const {readFile} = await import('node:fs/promises');
-    const token = (await readFile(path, 'utf8')).trim();
-    if (!token) throw new EventsClientError(ErrorCode.ConfigurationReadFailed, 'MCP Events token file is empty', {details: {path}});
-    return token;
+    raw = await readFile(path, 'utf8');
   } catch (error) {
-    if (error instanceof EventsClientError) throw error;
     throw new EventsClientError(ErrorCode.ConfigurationReadFailed, 'Could not read MCP Events token file', {cause: error, details: {path}});
   }
+  const token = raw.trim();
+  if (!token) throw new EventsClientError(ErrorCode.InvalidConfiguration, 'MCP Events token file is empty', {details: {path}});
+  return token;
 }
 
-export function createTransport(server: ServerConfig, baseDirectory: string, _options?: unknown): Transport {
+export function createTransport(server: ServerConfig, baseDirectory: string): Transport {
   if (server.transport === 'http') {
     const values = environment(server.headers);
-    if (server.tokenFile) {
-      const path = resolve(baseDirectory, server.tokenFile);
-      let token: string;
-      try { token = readFileSync(path, 'utf8').trim(); }
-      catch (error) { throw new EventsClientError(ErrorCode.ConfigurationReadFailed, 'Could not read MCP Events token file', {cause: error, details: {path}}); }
-      if (!token) throw new EventsClientError(ErrorCode.ConfigurationReadFailed, 'MCP Events token file is empty', {details: {path}});
-      values.Authorization = `Bearer ${token}`;
-    }
     let headers: Headers;
     try { headers = new Headers(values); }
     catch { invalid('Invalid HTTP headers in MCP Events configuration'); }
-    return createHttpTransport(new URL(server.url), {requestInit: {headers}});
+    if (server.tokenFile === undefined) {
+      return createHttpTransport(new URL(server.url), {requestInit: {headers}});
+    }
+    const tokenPath = resolve(baseDirectory, server.tokenFile);
+    return createHttpTransport(new URL(server.url), {
+      requestInit: {headers},
+      authProvider: {
+        token: () => readTokenFile(tokenPath),
+        onUnauthorized: async () => {},
+      },
+    });
   }
   return new StdioClientTransport({
-    command: server.command, args: server.args, cwd: resolve(baseDirectory, server.cwd ?? '.'),
-    env: {...getDefaultEnvironment(), ...environment(server.env)}, stderr: 'ignore',
+    command: server.command,
+    ...(server.args === undefined ? {} : {args: server.args}),
+    cwd: resolve(baseDirectory, server.cwd ?? '.'),
+    env: {...getDefaultEnvironment(), ...environment(server.env)},
+    stderr: 'ignore',
   });
 }
-export function createReceiver(config: EventsConfig, configPath: string): WebhookReceiver | undefined {
+export function createReceiver(
+  config: EventsConfig,
+  configPath: string,
+  overrides?: {host?: string; port?: number; tls?: false},
+): WebhookReceiver | undefined {
   const settings = config.webhook;
   if (!settings) return undefined;
   const {keyFile, certFile, ...options} = settings;
-  const tls = keyFile && certFile ? {
-    key: readText(resolve(dirname(configPath), keyFile)),
-    cert: readText(resolve(dirname(configPath), certFile)),
-  } : undefined;
-  return new WebhookReceiver({...options, tls});
+  const tls = overrides?.tls === false
+    ? undefined
+    : keyFile && certFile
+      ? {
+          key: readText(resolve(dirname(configPath), keyFile)),
+          cert: readText(resolve(dirname(configPath), certFile)),
+        }
+      : undefined;
+  return new WebhookReceiver({
+    ...options,
+    ...(overrides?.host === undefined ? {} : {host: overrides.host}),
+    ...(overrides?.port === undefined ? {} : {port: overrides.port}),
+    ...(tls === undefined ? {} : {tls}),
+  });
 }
