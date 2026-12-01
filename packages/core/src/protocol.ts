@@ -70,8 +70,8 @@ export const descriptor = z.object({
 });
 export type EventDescriptor = z.infer<typeof descriptor>;
 export const occurrence = z.object({
-  eventId: z.string(),
-  name: z.string(),
+  eventId: z.string().min(1),
+  name: z.string().min(1),
   timestamp,
   data: record,
   cursor,
@@ -97,7 +97,7 @@ export const subscribeResult = completeResult.extend({
   deliveryStatus: deliveryStatusSchema.optional(),
 });
 export type WebhookDeliveryStatus = z.infer<typeof deliveryStatusSchema>;
-export const remoteError = z.object({code: z.number().int(), message: z.string(), data: record.optional()});
+export const remoteError = z.object({code: z.number().int(), message: z.string(), data: z.json().optional()});
 export const activeNotification = z.object({
   cursor, truncated: z.boolean(), heartbeatMs: z.number().int().positive().max(Number.MAX_SAFE_INTEGER / 3).optional(),
 });

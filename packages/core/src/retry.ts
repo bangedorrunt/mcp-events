@@ -20,6 +20,7 @@ type RetryOptions = {
 
 export function retryable(error: unknown): boolean {
   if (error instanceof EventsClientError) {
+    if (error.retryable !== undefined) return error.retryable;
     return error.code === EventsClientErrorCode.RequestFailed
       || error.code === EventsClientErrorCode.ConsumerRejected
       || error.code === EventsClientErrorCode.CheckpointFailed;
@@ -32,7 +33,6 @@ export function retryable(error: unknown): boolean {
     EventProtocolErrorCode.UnsupportedProtocolVersion,
     EventProtocolErrorCode.NotFound,
     EventProtocolErrorCode.Forbidden,
-    EventProtocolErrorCode.ResourceExhausted,
     EventProtocolErrorCode.Unsupported,
   ] as number[]).includes(error.code);
 }
