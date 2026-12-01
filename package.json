@@ -12,8 +12,8 @@
     "adapters/*"
   ],
   "scripts": {
-    "build": "npm run -ws --if-present build",
-    "test": "npm run -ws --if-present test",
+    "build": "npm run -w @mcp-events/core build && npm run -w @mcp-events/adapter-agy -w @mcp-events/adapter-claude -w @mcp-events/adapter-opencode -w @mcp-events/adapter-pi build && npm run -w @mcp-events/conformance build",
+    "test": "npm run -w @mcp-events/core test && npm run -w @mcp-events/adapter-agy -w @mcp-events/adapter-claude -w @mcp-events/adapter-opencode -w @mcp-events/adapter-pi test && npm run -w @mcp-events/conformance test",
     "typecheck": "npm run -ws --if-present typecheck",
     "check:exact-pins": "node scripts/check-exact-pins.mjs",
     "validate": "npm run check:exact-pins && npm run typecheck && npm run test"

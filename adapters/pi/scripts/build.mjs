@@ -1,3 +1,6 @@
+import {assertCoreFresh} from '../../../scripts/assert-core-fresh.mjs';
+assertCoreFresh();
+
 import {mkdir, readFile} from 'node:fs/promises';
 import {build} from 'esbuild';
 
