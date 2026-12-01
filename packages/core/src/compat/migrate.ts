@@ -1,4 +1,4 @@
-import {existsSync, readdirSync, readFileSync} from 'node:fs';
+import {existsSync, readdirSync, readFileSync, statSync} from 'node:fs';
 import {join} from 'node:path';
 import type { AdapterId, CursorsFileV1, MigrationFileV1, PendingFileV1, PendingItemV1, SeenFileV1, WatchRecordV1, WatchesFileV1, WebhooksFileV1 } from '../state/types.js';
 import {readJsonFile, statePaths, writeJsonFileAtomic, ensureStateDir} from '../state/fs.js';
@@ -190,49 +190,76 @@ export function readClaudeLegacy(stateDir: string): LegacyStateSnapshot | undefi
   return out;
 }
 
-export function readAgyLegacy(stateDir: string): LegacyStateSnapshot | undefined {
-  // agy: .cursors.json with cursors+deliveredIds[]; session-state files
-  const files = existsSync(stateDir) ? readdirSync(stateDir) : [];
-  const detected: string[] = [];
-  let cursors: CursorsFileV1 | undefined;
-  let seen: SeenFileV1 | undefined;
-  let seenIncomplete = false;
-  let watches: WatchesFileV1 | undefined;
-  let pending: PendingFileV1 | undefined;
-  let webhooks: WebhooksFileV1 | undefined;
+function agyCanonical(v: unknown): string {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return '[' + v.map(agyCanonical).join(',') + ']';
+  const o = v as Record<string, unknown>;
+  const keys = Object.keys(o).sort();
+  return '{' + keys.map(k => JSON.stringify(k) + ':' + agyCanonical(o[k])).join(',') + '}';
+}
 
-  const cursorFile = files.find(f => f.endsWith('.cursors.json') || f === 'cursors.json');
-  if (cursorFile) {
-    const raw = asObj(readJson(join(stateDir, cursorFile)));
-    if (raw && (raw.version === 1 || raw.v === 1) && raw.cursors !== undefined) {
-      detected.push(cursorFile);
-      cursors = normalizeCursors(raw.cursors);
-      if (Array.isArray(raw.deliveredIds)) seen = normalizeSeen(raw.deliveredIds);
-      else { seenIncomplete = true; }
+type AgySet = {
+  base: string;
+  files: string[];
+  watches?: WatchesFileV1;
+  cursors?: CursorsFileV1;
+  deliveredIds: string[];
+  hasDeliveredIds: boolean;
+  webhooks?: WebhooksFileV1;
+  pending?: PendingFileV1;
+  subscriptionSig?: string;
+  progress: number;
+  mtimeMs: number;
+};
+
+function scoreAgySet(stateDir: string, baseName: string): AgySet | null {
+  const base = join(stateDir, baseName);
+  const paths = [base, `${base}.watches.json`, `${base}.cursors.json`, `${base}.webhooks.json`];
+  const files: string[] = [];
+  let mtimeMs = 0;
+  for (const p of paths) {
+    try { const st = statSync(p); mtimeMs = Math.max(mtimeMs, st.mtimeMs); files.push(p.split('/').pop()!); } catch {}
+  }
+  if (files.length === 0) return null;
+
+  let watches: WatchesFileV1 | undefined;
+  let subscriptionSig: string | undefined;
+  const watchesPath = `${base}.watches.json`;
+  const wRaw = readJson(watchesPath);
+  const w = normalizeWatches(wRaw);
+  if (w) {
+    watches = w;
+    const ids = w.watches.map(x => agyCanonical([x.server, x.name, x.arguments, x.mode])).sort();
+    subscriptionSig = ids.length ? JSON.stringify(ids) : undefined;
+  }
+
+  let cursors: CursorsFileV1 | undefined;
+  let deliveredIds: string[] = [];
+  let hasDeliveredIds = false;
+  let progress = 0;
+  const cRaw = asObj(readJson(`${base}.cursors.json`));
+  if (cRaw && (cRaw.version === 1 || cRaw.v === 1) && cRaw.cursors !== undefined) {
+    cursors = normalizeCursors(cRaw.cursors);
+    if (Array.isArray(cRaw.deliveredIds)) { deliveredIds = cRaw.deliveredIds.filter((x: any) => typeof x === 'string'); hasDeliveredIds = true; }
+    for (const entry of Object.values(cursors.cursors)) {
+      const n = Number(entry.cursor);
+      if (Number.isFinite(n)) progress = Math.max(progress, n);
     }
   }
-  const watchesFile = files.find(f => f.endsWith('.watches.json') || f === 'watches.json');
-  if (watchesFile) {
-    const raw = readJson(join(stateDir, watchesFile));
-    const w = normalizeWatches(raw);
-    if (w) { detected.push(watchesFile); watches = w; }
+
+  let webhooks: WebhooksFileV1 | undefined;
+  const whRaw = asObj(readJson(`${base}.webhooks.json`));
+  if (whRaw && (whRaw.version === 1 || whRaw.v === 1) && Array.isArray(whRaw.identities)) {
+    webhooks = {v: 1, identities: whRaw.identities.filter((x: any) => x && typeof x.key === 'string' && typeof x.secret === 'string').map((x: any) => ({key: x.key, secret: x.secret}))};
   }
-  const webhooksFile = files.find(f => f.endsWith('.webhooks.json') || f === 'webhooks.json');
-  if (webhooksFile) {
-    const raw = asObj(readJson(join(stateDir, webhooksFile)));
-    if (raw && (raw.version === 1 || raw.v === 1) && Array.isArray(raw.identities)) {
-      detected.push(webhooksFile);
-      webhooks = {v: 1, identities: raw.identities.filter((x: any) => x && typeof x.key === 'string' && typeof x.secret === 'string').map((x: any) => ({key: x.key, secret: x.secret}))};
-    }
-  }
-  // inbox/session-state file: agy uses path as inbox file; detect *.inbox.json or state.json patterns? be conservative
-  const inboxFile = files.find(f => f === 'inbox.json' || f.endsWith('.inbox.json'));
-  if (inboxFile) {
-    const raw = asObj(readJson(join(stateDir, inboxFile)));
-    if (raw && (raw.version === 1 || raw.v === 1) && Array.isArray(raw.items)) {
-      detected.push(inboxFile);
+
+  // agy inbox/main state file: base path itself or *.inbox.json. SessionState uses main file; be conservative.
+  let pending: PendingFileV1 | undefined;
+  for (const inboxName of [baseName, `${baseName}.inbox.json`]) {
+    const iRaw = asObj(readJson(join(stateDir, inboxName)));
+    if (iRaw && (iRaw.version === 1 || iRaw.v === 1) && Array.isArray(iRaw.items)) {
       const items: PendingItemV1[] = [];
-      for (const it of raw.items) {
+      for (const it of iRaw.items) {
         const o = asObj(it); const obs = asObj(o?.observation);
         if (!o || !obs) continue;
         if (obs.type === 'event') {
@@ -240,19 +267,50 @@ export function readAgyLegacy(stateDir: string): LegacyStateSnapshot | undefined
           items.push({id: `event:${ev.eventId}`, watchKey: asString(o.watch) ?? 'unknown', observation: {type:'event', event:{eventId:ev.eventId, name: asString(ev.name)??'unknown', timestamp: asString(ev.timestamp)??new Date(0).toISOString(), data:(asObj(ev.data)??{}) as any, ...(ev.cursor===null||typeof ev.cursor==='string'?{cursor:ev.cursor}:{})}}, enqueuedAt: new Date(0).toISOString()});
         }
       }
-      if (items.length) pending = {v:1, items};
+      if (items.length) { pending = {v:1, items}; files.push(inboxName); }
+      break;
     }
   }
 
-  if (detected.length === 0) return undefined;
-  if (!seen) { seen = normalizeSeen([]); if (cursors) seenIncomplete = true; }
-  const out: LegacyStateSnapshot = {adapter:'agy', detectedFiles: detected, seenIncomplete, notes: []};
-  if (watches) out.watches = watches;
-  if (cursors) out.cursors = cursors;
-  if (seen) out.seen = seen;
-  if (pending) out.pending = pending;
-  if (webhooks) out.webhooks = webhooks;
-  if (seenIncomplete) out.notes.push('agy legacy cursor-only: seen_incomplete=true');
+  if (!subscriptionSig && progress === 0 && !hasDeliveredIds && !watches && !webhooks && !pending) return null;
+  return {base: baseName, files, ...(watches ? {watches} : {}), ...(cursors ? {cursors} : {}), deliveredIds, hasDeliveredIds, ...(webhooks ? {webhooks} : {}), ...(pending ? {pending} : {}), ...(subscriptionSig ? {subscriptionSig} : {}), progress, mtimeMs};
+}
+
+export function readAgyLegacy(stateDir: string): LegacyStateSnapshot | undefined {
+  const files = existsSync(stateDir) ? readdirSync(stateDir) : [];
+  const baseNames = new Set<string>();
+  for (const f of files) {
+    for (const suf of ['.cursors.json', '.watches.json', '.webhooks.json']) {
+      if (f.endsWith(suf)) baseNames.add(f.slice(0, -suf.length));
+    }
+  }
+  if (baseNames.size === 0) return undefined;
+
+  const sets = [...baseNames].map(b => scoreAgySet(stateDir, b)).filter((s): s is AgySet => s !== null);
+  if (sets.length === 0) return undefined;
+
+  // Pick winner by agy scoreStateCandidate rule: matching subscription signature, then most progress, then newest mtime.
+  // If multiple different sigs, no single agy winner; pick best by progress/mtime for cursor conflicts.
+  const sigs = new Set(sets.map(s => s.subscriptionSig).filter(Boolean) as string[]);
+  let candidates = sets;
+  if (sigs.size === 1) candidates = sets.filter(s => s.subscriptionSig === [...sigs][0]);
+  candidates.sort((a, b) => b.progress - a.progress || b.mtimeMs - a.mtimeMs);
+  const winner = candidates[0] ?? sets.slice().sort((a,b)=>b.progress-a.progress||b.mtimeMs-a.mtimeMs)[0]!;
+
+  const detected = [...new Set(sets.flatMap(s => s.files))];
+  const allSeen = new Set<string>();
+  let anyHasDelivered = false;
+  for (const s of sets) { if (s.hasDeliveredIds) { anyHasDelivered = true; for (const id of s.deliveredIds) allSeen.add(id); } }
+  const seenIncomplete = !anyHasDelivered;
+
+  const out: LegacyStateSnapshot = {adapter: 'agy', detectedFiles: detected, seenIncomplete, notes: []};
+  if (winner.watches) out.watches = winner.watches;
+  if (winner.cursors) out.cursors = winner.cursors;
+  out.seen = normalizeSeen([...allSeen]);
+  if (winner.pending) out.pending = winner.pending;
+  if (winner.webhooks) out.webhooks = winner.webhooks;
+  if (seenIncomplete) out.notes.push('agy legacy: no deliveredIds found; seen_incomplete=true');
+  if (sets.length > 1) out.notes.push(`agy legacy: merged ${sets.length} sets; winner=${winner.base}`);
   return out;
 }
 

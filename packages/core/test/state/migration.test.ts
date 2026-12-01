@@ -1,4 +1,4 @@
-import {mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, cpSync} from 'node:fs';
+import {mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, cpSync, utimesSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -114,5 +114,91 @@ describe('migrateLegacyState', () => {
     expect(store.hasDelivered('e-agy-2')).toBe(true);
     expect(store.getCursor('wk_agy_1')).toBe('cur-a');
     expect(store.readWebhooks()?.identities[0]?.key).toBe('wk_agy_1');
+  });
+
+  it('agy: multiple sets - union seen, winner cursor by score (subscription sig, progress, mtime)', async () => {
+    const dir = tempDir();
+    const watch = {version:1,watches:[{id:'w1',server:'s',name:'n',arguments:{a:1},mode:'poll',phase:'active'}],overrides:{}};
+    // old set: lower progress, has e-old
+    writeFileSync(join(dir,'old.cursors.json'), JSON.stringify({version:1,cursors:[['wk','10']],deliveredIds:['e-old']}));
+    writeFileSync(join(dir,'old.watches.json'), JSON.stringify(watch));
+    // new set: higher progress, has e-new, conflicting cursor
+    writeFileSync(join(dir,'new.cursors.json'), JSON.stringify({version:1,cursors:[['wk','20']],deliveredIds:['e-new']}));
+    writeFileSync(join(dir,'new.watches.json'), JSON.stringify(watch));
+    // make new mtime newer too
+    const t = new Date(); const oldT = new Date(t.getTime()-10_000);
+    utimesSync(join(dir,'old.cursors.json'), oldT, oldT); utimesSync(join(dir,'old.watches.json'), oldT, oldT);
+    utimesSync(join(dir,'new.cursors.json'), t, t); utimesSync(join(dir,'new.watches.json'), t, t);
+    const r = await migrateLegacyState({stateDir: dir, adapter: 'agy'});
+    expect(r.migrated).toBe(true);
+    const store = openStateStore({stateDir: dir, adapter: 'agy'});
+    await store.initialize();
+    expect(store.hasDelivered('e-old')).toBe(true); // union
+    expect(store.hasDelivered('e-new')).toBe(true); // union
+    expect(store.getCursor('wk')).toBe('20'); // winner by progress
+  });
+
+  it('agy: legacy files left in place after migration', async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir,'s1.cursors.json'), JSON.stringify({version:1,cursors:[['wk','1']],deliveredIds:['e1']}));
+    writeFileSync(join(dir,'s1.watches.json'), JSON.stringify({version:1,watches:[],overrides:{}}));
+    await migrateLegacyState({stateDir: dir, adapter: 'agy'});
+    expect(existsSync(join(dir,'s1.cursors.json'))).toBe(true);
+    expect(existsSync(join(dir,'s1.watches.json'))).toBe(true);
+  });
+
+  it('agy: crash mid-migration (no layout.json) finishes on next start without rewinding or losing seen', async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir,'s1.cursors.json'), JSON.stringify({version:1,cursors:[['wk','5']],deliveredIds:['e1']}));
+    writeFileSync(join(dir,'s1.watches.json'), JSON.stringify({version:1,watches:[],overrides:{}}));
+    // simulate partial v1 write: seen exists, layout missing
+    writeFileSync(join(dir,'seen.json'), JSON.stringify({v:1,max:8192,ids:['e1']}));
+    writeFileSync(join(dir,'cursors.json'), JSON.stringify({v:1,cursors:{wk:{cursor:'5',seq:0}}}));
+    expect(existsSync(join(dir,'layout.json'))).toBe(false);
+    const r = await migrateLegacyState({stateDir: dir, adapter: 'agy'});
+    expect(r.migrated).toBe(true);
+    const store = openStateStore({stateDir: dir, adapter: 'agy'});
+    await store.initialize();
+    expect(store.hasDelivered('e1')).toBe(true);
+    expect(store.getCursor('wk')).toBe('5');
+  });
+
+  it('agy: running migration twice is a no-op', async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir,'s1.cursors.json'), JSON.stringify({version:1,cursors:[['wk','1']],deliveredIds:['e1']}));
+    writeFileSync(join(dir,'s1.watches.json'), JSON.stringify({version:1,watches:[],overrides:{}}));
+    const r1 = await migrateLegacyState({stateDir: dir, adapter: 'agy'});
+    const r2 = await migrateLegacyState({stateDir: dir, adapter: 'agy'});
+    expect(r1.migrated).toBe(true);
+    expect(r2.migrated).toBe(false);
+  });
+
+  it('opencode: legacy files left in place after migration', async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir,'k1.watch.json'), JSON.stringify({version:1,directory:'/p',definition:{id:'w1',server:'s',name:'n',arguments:{},mode:'poll'},cursor:'c1',pending:[],seen:['e1'],stopped:false,status:'active'}));
+    await migrateLegacyState({stateDir: dir, adapter: 'opencode'});
+    expect(existsSync(join(dir,'k1.watch.json'))).toBe(true);
+  });
+
+  it('opencode: crash mid-migration (no layout.json) finishes on next start without rewinding or losing seen', async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir,'k1.watch.json'), JSON.stringify({version:1,directory:'/p',definition:{id:'w1',server:'s',name:'n',arguments:{},mode:'poll'},cursor:'c1',pending:[],seen:['e1'],stopped:false,status:'active'}));
+    // partial v1 write, no layout
+    writeFileSync(join(dir,'seen.json'), JSON.stringify({v:1,max:8192,ids:['e1']}));
+    const r = await migrateLegacyState({stateDir: dir, adapter: 'opencode'});
+    expect(r.migrated).toBe(true);
+    const store = openStateStore({stateDir: dir, adapter: 'opencode'});
+    await store.initialize();
+    expect(store.hasDelivered('e1')).toBe(true);
+    expect(store.getCursor('k1')).toBe('c1');
+  });
+
+  it('opencode: running migration twice is a no-op', async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir,'k1.watch.json'), JSON.stringify({version:1,directory:'/p',definition:{id:'w1',server:'s',name:'n',arguments:{},mode:'poll'},cursor:'c1',pending:[],seen:['e1'],stopped:false,status:'active'}));
+    const r1 = await migrateLegacyState({stateDir: dir, adapter: 'opencode'});
+    const r2 = await migrateLegacyState({stateDir: dir, adapter: 'opencode'});
+    expect(r1.migrated).toBe(true);
+    expect(r2.migrated).toBe(false);
   });
 });
