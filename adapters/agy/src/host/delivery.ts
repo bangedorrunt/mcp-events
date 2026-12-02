@@ -2,6 +2,7 @@ import {
   EventsInterpreter,
   systemTimers,
   type BatchView,
+  type ClientModel,
   type DeliveryMsg,
   type HostArms,
   type InboxItem,
@@ -32,6 +33,12 @@ export type WatchArms = {
   onClientStop?: (watchId: string) => void | Promise<void>;
   /** Persist a fold phase/status transition for a watch. */
   onPersistPhase?: (watchId: string, phase: WatchPhase, status: WatchStatus) => void | Promise<void>;
+  /** React to a client-fold status transition for a watch. */
+  onNotifyStatus?: (watchId: string, status: ClientModel['status']) => void | Promise<void>;
+  /** Deliver a fold-ordered observation (replaces the client.watch callback). */
+  onDeliverObservation?: (observation: ObservationDescriptor) => void | Promise<void>;
+  /** Persist a stream-position checkpoint for a watch. */
+  onCheckpointWrite?: (watchId: string, cursor: string | null) => void | Promise<void>;
 };
 
 export type DeliveryOptions = {
@@ -189,9 +196,11 @@ export class Delivery {
           if (this.notices.length > MAX_NOTICES) this.notices.splice(0, this.notices.length - MAX_NOTICES);
           this.schedule();
         },
-        // Transport/deliver/checkpoint arms belong to later Phase B steps;
-        // the delivery fold never emits them.
-        notifyStatus: () => {},
+        // Transport arms without an attached runner are no-ops; notifyStatus
+        // without a watch id comes from the delivery fold and stays quiet.
+        notifyStatus: (status, watchId) => {
+          if (watchId !== undefined) void this.watchArms.onNotifyStatus?.(watchId, status);
+        },
         respondBatch: view => {
           this.answer(view);
         },
@@ -203,8 +212,10 @@ export class Delivery {
         clientStop: watchId => this.watchArms.onClientStop?.(watchId),
         transportFetchPage: (_cursor: string | null) => {},
         transportOpenStream: (_cursor: string | null) => {},
-        deliverObservation: (_observation: ObservationDescriptor) => {},
-        checkpointWrite: (_cursor: string | null) => {},
+        deliverObservation: observation => this.watchArms.onDeliverObservation?.(observation),
+        checkpointWrite: (cursor, watchId) => {
+          if (watchId !== undefined) void this.watchArms.onCheckpointWrite?.(watchId, cursor);
+        },
       };
       this.interp = new EventsInterpreter({
         store,
@@ -303,6 +314,9 @@ export class Delivery {
       const handed = model.handedOff.some(batch => batch.batchId === batchId);
       if (!offered && !handed) return false;
       await interp.dispatchDelivery({type: 'batch.acked', batchId});
+      // An ack frees inbox room: wake waiters and let parked redeliveries
+      // retry through onChange.
+      this.schedule();
       return true;
     });
   }

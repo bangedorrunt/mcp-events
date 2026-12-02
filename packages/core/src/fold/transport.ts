@@ -61,6 +61,9 @@ export type RunnerSpec = {
   } | undefined;
 };
 
+/** What adapters pass: tuning comes from the client's settings. */
+export type RunnerPreset = Omit<RunnerSpec, 'heartbeatMs' | 'pollFloorMs' | 'maxPollBytes' | 'resumeMaxAgeMs'>;
+
 export type RunnerDeps = {
   /** Assembled by the client; adapters pass it through without touching it. */
   wire: EventsWire;
@@ -146,6 +149,14 @@ export class TransportRunner {
     return this.cursor;
   }
 
+  /** Display status mirroring the old Watch status. */
+  get status(): 'starting' | 'active' | 'retrying' | 'stopped' {
+    if (this.ended) return 'stopped';
+    return this.phase;
+  }
+
+  private phase: 'starting' | 'active' | 'retrying' = 'starting';
+
   /**
    * Start the loop. The first transport command comes from the fold: poll
    * kicks off with poll.page-requested, push/webhook with stream.requested.
@@ -176,7 +187,8 @@ export class TransportRunner {
       const normalized = normalize(error);
       const retryableFailure = retryable(normalized);
       await this.emit({type: 'failed', error: this.message(error), retryable: retryableFailure, nowMs: this.now(), jitter01: this.jitter()});
-      if (!retryableFailure) this.finishFailed(error);
+      if (retryableFailure) this.phase = 'retrying';
+      else this.finishFailed(error);
     }
   }
 
@@ -192,7 +204,8 @@ export class TransportRunner {
       const normalized = normalize(error);
       const retryableFailure = retryable(normalized);
       await this.emit({type: 'failed', error: this.message(error), retryable: retryableFailure, nowMs: this.now(), jitter01: this.jitter()});
-      if (!retryableFailure) this.finishFailed(error);
+      if (retryableFailure) this.phase = 'retrying';
+      else this.finishFailed(error);
     }
   }
 
@@ -344,6 +357,7 @@ export class TransportRunner {
       complete: this.spec.catchUp !== undefined ? complete : undefined,
       nowMs: this.now(),
     });
+    this.phase = 'active';
     this.cursor = result.cursor ?? this.cursor;
     for (const event of result.events) {
       signal.throwIfAborted();
@@ -384,7 +398,9 @@ export class TransportRunner {
         cursor: event.cursor ?? '',
         watch: this.spec.watchId,
         kind: 'event',
+        name: event.name,
         timestampMs: Date.parse(normalizeTimestampOffset(event.timestamp)),
+        data: event.data,
       },
     });
     return true;
@@ -423,6 +439,7 @@ export class TransportRunner {
           active: async (next, truncated) => {
             this.cursor = next ?? this.cursor;
             await this.emit({type: 'stream.active', next, truncated, nowMs: this.now()});
+            this.phase = 'active';
           },
           event: async event => {
             if (await this.emitEvent(event, signal)) {
@@ -499,7 +516,9 @@ export class TransportRunner {
             cursor: event.cursor ?? '',
             watch: this.spec.watchId,
             kind: 'event',
+            name: event.name,
             timestampMs: Date.parse(normalizeTimestampOffset(event.timestamp)),
+            data: event.data,
           },
         });
       };

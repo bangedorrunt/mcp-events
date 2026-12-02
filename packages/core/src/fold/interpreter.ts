@@ -77,7 +77,7 @@ export function systemTimers(): TimerControl {
 /** Host-side effects. Every arm runs only what a fold returned. */
 export interface HostArms {
   notifyText(text: string): void | Promise<void>;
-  notifyStatus(status: ClientModel['status']): void | Promise<void>;
+  notifyStatus(status: ClientModel['status'], watchId?: string): void | Promise<void>;
   respondBatch(batch: BatchView): void | Promise<void>;
   respondEmpty(reason: string): void | Promise<void>;
   persistPhase(watchId: string, phase: WatchPhase, status: WatchStatus): void | Promise<void>;
@@ -86,7 +86,7 @@ export interface HostArms {
   transportFetchPage(cursor: string | null): void | Promise<void>;
   transportOpenStream(cursor: string | null): void | Promise<void>;
   deliverObservation(observation: ObservationDescriptor): void | Promise<void>;
-  checkpointWrite(cursor: string | null): void | Promise<void>;
+  checkpointWrite(cursor: string | null, watchId?: string): void | Promise<void>;
 }
 
 export type InterpreterOptions = {
@@ -263,6 +263,8 @@ export class EventsInterpreter {
     this.watchWaiters.delete(id);
     for (const waiter of waiters) waiter.resolve(model);
   }
+
+
 
   /** Initialize the store. Rejects on construction failure with nothing armed. */
   async start(): Promise<void> {
@@ -638,7 +640,7 @@ export class EventsInterpreter {
           break;
         }
         case 'notify.status': {
-          await this.callHost(() => this.arms.notifyStatus(cmd.status));
+          await this.callHost(() => this.arms.notifyStatus(cmd.status, slot.kind === 'client' ? slot.id : undefined));
           break;
         }
         case 'respond.batch': {
@@ -664,26 +666,30 @@ export class EventsInterpreter {
           await this.callHost(() => this.arms.clientStop(slot.id));
           break;
         }
+        // Transport commands run detached: streams and long polls outlive the
+        // dispatch that armed them, and the runner reports back through new
+        // dispatches. Awaiting them here would stall the queue behind an
+        // open stream. Failures still land in errors via callHost.
         case 'transport.fetchPage': {
           const runner = slot.kind === 'client' ? this.transports.get(slot.id) : undefined;
-          if (runner) await this.callHost(() => runner.fetchPage(cmd.cursor));
+          if (runner) void this.callHost(() => runner.fetchPage(cmd.cursor));
           else await this.callHost(() => this.arms.transportFetchPage(cmd.cursor));
           break;
         }
         case 'transport.openStream': {
           const runner = slot.kind === 'client' ? this.transports.get(slot.id) : undefined;
-          if (runner) await this.callHost(() => runner.openStream(cmd.cursor));
+          if (runner) void this.callHost(() => runner.openStream(cmd.cursor));
           else await this.callHost(() => this.arms.transportOpenStream(cmd.cursor));
           break;
         }
         case 'transport.relist': {
           const runner = slot.kind === 'client' ? this.transports.get(slot.id) : undefined;
-          if (runner) await this.callHost(() => runner.relist());
+          if (runner) void this.callHost(() => runner.relist());
           break;
         }
         case 'transport.stop': {
           const runner = slot.kind === 'client' ? this.transports.get(slot.id) : undefined;
-          if (runner) await this.callHost(() => runner.stop(cmd.reason, cmd.replayComplete));
+          if (runner) void this.callHost(() => runner.stop(cmd.reason, cmd.replayComplete));
           break;
         }
         case 'deliver.observation': {
@@ -691,7 +697,7 @@ export class EventsInterpreter {
           break;
         }
         case 'checkpoint.write': {
-          await this.callHost(() => this.arms.checkpointWrite(cmd.cursor));
+          await this.callHost(() => this.arms.checkpointWrite(cmd.cursor, slot.kind === 'client' ? slot.id : undefined));
           break;
         }
       }

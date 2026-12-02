@@ -43,7 +43,7 @@ import {listenCatalog} from './catalog.js';
 import {normalizeRequestError} from './request-error.js';
 import {EventContract} from './validation.js';
 import {EventsWire} from './wire.js';
-import {TransportRunner, type RunnerReport, type RunnerSpec} from './fold/transport.js';
+import {TransportRunner, type RunnerPreset, type RunnerReport} from './fold/transport.js';
 
 export type WatchOptions = {
   name: string;
@@ -237,9 +237,19 @@ export class EventsClient {
    * interpreter, drive it through client-slot messages, and never touch
    * the wire themselves.
    */
-  createRunner(spec: RunnerSpec, report: RunnerReport): TransportRunner {
-    const options = {name: spec.name, arguments: spec.args, mode: spec.mode};
-    return new TransportRunner(spec, {
+  createRunner(preset: RunnerPreset, report: RunnerReport): TransportRunner {
+    const options = {name: preset.name, arguments: preset.args, mode: preset.mode};
+    // Constructor-time validation, mirroring what EventsClient.watch used to
+    // enforce: unknown events, bad arguments and unsupported modes fail here,
+    // not mid-stream.
+    this.contract(options);
+    return new TransportRunner({
+      ...preset,
+      heartbeatMs: this.settings.heartbeatMs,
+      pollFloorMs: this.settings.pollFloorMs,
+      maxPollBytes: this.settings.maxPollBytes,
+      resumeMaxAgeMs: this.settings.resumeMaxAgeMs,
+    }, {
       wire: this.wire,
       receiver: this.settings.webhookReceiver,
       refreshMs: this.settings.webhookRefreshMs,

@@ -17,11 +17,13 @@ import {
   retryable,
   selectDeliveryMode,
   statePaths,
+  type ClientModel,
   type DeliveryMode,
   type EventsConfig,
   type Observation,
+  type ObservationDescriptor,
   type PayloadMode,
-  type Watch,
+  type TransportRunner,
   type WatchConfig,
   type WatchLifecycleMsg,
   type WatchPhase,
@@ -91,7 +93,7 @@ type SessionWatch = {
   stopped?: boolean;
   checkpointCursor?: (string | null) | undefined;
   warning?: string | undefined;
-  watch?: Watch;
+  runner?: TransportRunner | undefined;
   start?: () => Promise<void>;
   starting?: Promise<void> | undefined;
   failure?: Failure | undefined;
@@ -228,11 +230,17 @@ export class ConversationWatchManager {
     this.delivery = new Delivery(this.state, {
       scope: `${options.configPath}\0${options.conversationId}`,
       resolvePayload: item => this.payloadModeFor(item.watch),
-      onChange: () => this.options.onChange?.(),
+      onChange: () => {
+        void this.flushAllPending();
+        this.options.onChange?.();
+      },
       watch: {
         onClientStart: id => this.openWatch(id),
         onClientStop: id => this.stopClientWatch(id),
         onPersistPhase: (id, phase, status) => this.persistWatchPhase(id, phase, status),
+        onDeliverObservation: observation => this.deliverObservation(observation),
+        onCheckpointWrite: (watchId, cursor) => this.checkpointWrite(watchId, cursor),
+        onNotifyStatus: (watchId, status) => this.notifyClientStatus(watchId, status),
       },
     });
     if (this.state.warning) {
@@ -366,7 +374,7 @@ export class ConversationWatchManager {
   }
 
   private isRunning(entry: SessionWatch): boolean {
-    return Boolean(entry.starting || (entry.watch && entry.watch.status !== 'stopped'));
+    return Boolean(entry.starting || (entry.runner && entry.runner.status !== 'stopped'));
   }
 
   private duplicate(value: {server: string; name: string; arguments: Record<string, unknown>; mode: DeliveryMode}) {
@@ -426,11 +434,149 @@ export class ConversationWatchManager {
     this.options.onChange?.();
   }
 
-  /** Stop the live client for a fold client.stop command. */
+  /** Stop the live runner for a fold client.stop command. */
   private async stopClientWatch(id: string): Promise<void> {
     const entry = this.watches.get(id);
     if (!entry) return;
-    await entry.watch?.stop().catch(() => {});
+    const runner = entry.runner;
+    entry.runner = undefined;
+    this.pendingRedelivery.delete(id);
+    const interp = await this.supervisor();
+    if (interp) interp.detachTransport(id);
+    if (runner) await runner.close().catch(() => {});
+  }
+
+  /**
+   * Finish a live start when the client fold goes active (replaces handling
+   * plus the watch client.connected). Catch-up completion flows through the
+   * runner's closed handler instead. Fold-level dedupe makes repeats safe.
+   */
+  private async notifyClientStatus(watchId: string, status: ClientModel['status']): Promise<void> {
+    if (status.state !== 'active') return;
+    const entry = this.watches.get(watchId);
+    if (!entry?.definition || this.closed || entry.stopped) return;
+    if (entry.definition.phase === 'catching-up') return;
+    const interp = await this.supervisor();
+    if (!interp || this.closed || entry.stopped) return;
+    if (!this.closed && !entry.stopped && entry.definition?.replaces) {
+      if (this.watches.has(entry.definition.replaces)) await this.stopWatch(entry.definition.replaces, false);
+      delete entry.definition.replaces;
+      await this.save(entry, true);
+    }
+    entry.failure = undefined;
+    entry.diagnostic = undefined;
+    this.options.onChange?.();
+    await interp.dispatchWatch(watchId, {type: 'client.connected', nowMs: Date.now()});
+  }
+
+  /** Deliver without loss on retryable store refusals (full inbox): the fold
+   *  has already ordered deliver-before-checkpoint and moved on, so throwing
+   *  back would drop the event. Park it and redeliver from the parked queue
+   *  instead; the checkpoint arm holds the cursor while anything is parked. */
+  private readonly pendingRedelivery = new Map<string, Observation[]>();
+
+  private async deliverWithRetry(entry: SessionWatch, catchingUp: boolean, observation: Observation): Promise<void> {
+    const pending = this.pendingRedelivery.get(entry.id);
+    if (pending !== undefined && pending.length > 0) {
+      pending.push(observation);
+      await this.flushPending(entry);
+      return;
+    }
+    try {
+      await this.acceptFor(entry, catchingUp)(observation);
+    } catch (error) {
+      if (error instanceof ConsumerError && error.retryable && !this.closed && entry.accepting) {
+        const queue = this.pendingRedelivery.get(entry.id) ?? [];
+        queue.push(observation);
+        this.pendingRedelivery.set(entry.id, queue);
+        await this.flushPending(entry, catchingUp);
+        return;
+      }
+      throw error;
+    }
+  }
+
+  /** Redeliver parked observations in order; keeps what still does not fit.
+   * Delivery activity (drains freeing inbox room) pumps this via onChange,
+   * heartbeats via checkpointWrite; concurrent flushes for one watch collapse
+   * into the in-flight one since the store dedupes by event id. */
+  private readonly flushing = new Set<string>();
+
+  private async flushPending(entry: SessionWatch, catchingUp?: boolean): Promise<void> {
+    if (this.flushing.has(entry.id)) return;
+    this.flushing.add(entry.id);
+    try {
+      const pending = this.pendingRedelivery.get(entry.id);
+      if (!pending || pending.length === 0) return;
+      const resuming = catchingUp ?? entry.definition?.phase === 'catching-up';
+      while (pending.length > 0) {
+        if (this.closed || !entry.accepting) return;
+        try {
+          await this.acceptFor(entry, resuming)(pending[0]!);
+          pending.shift();
+        } catch (error) {
+          if (error instanceof ConsumerError && error.retryable) return;
+          throw error;
+        }
+      }
+    } finally {
+      this.flushing.delete(entry.id);
+    }
+  }
+
+  private async flushAllPending(): Promise<void> {
+    for (const entry of this.watches.values()) {
+      if ((this.pendingRedelivery.get(entry.id)?.length ?? 0) === 0) continue;
+      await this.flushPending(entry);
+    }
+  }
+
+  /** Deliver one fold-ordered observation (replaces the client.watch callback). */
+  private async deliverObservation(obs: ObservationDescriptor): Promise<void> {
+    const entry = this.watches.get(obs.watch);
+    if (!entry?.definition) return;
+    if (this.closed || !entry.accepting) return;
+    const catchingUp = entry.definition.phase === 'catching-up';
+    if (obs.kind === 'status') {
+      const detail = (obs.detail ?? {}) as {status?: string; error?: unknown; deliveryStatus?: unknown};
+      if (detail.status === 'source-error' || detail.status === 'webhook-delivery') {
+        await this.deliverWithRetry(entry, catchingUp, {type: 'status', ...detail} as Observation);
+      }
+      return;
+    }
+    if (obs.kind === 'gap') {
+      await this.deliverWithRetry(entry, catchingUp, {type: 'gap', cursor: obs.cursor ?? null});
+      return;
+    }
+    await this.deliverWithRetry(entry, catchingUp, {
+      type: 'event',
+      event: {
+        eventId: obs.eventId ?? '',
+        name: obs.name ?? entry.name,
+        timestamp: obs.timestampMs !== undefined ? new Date(obs.timestampMs).toISOString() : new Date().toISOString(),
+        data: (obs.data ?? {}) as Record<string, unknown>,
+        cursor: obs.cursor ?? null,
+      },
+    });
+  }
+
+  /** Persist a stream-position checkpoint for a watch. Holds the cursor while
+   *  redeliveries are parked (so a crash still replays them) and flushes the
+   *  parked queue first, since heartbeats keep arriving while the inbox is full. */
+  private async checkpointWrite(watchId: string, cursor: string | null): Promise<void> {
+    const entry = this.watches.get(watchId);
+    if (!entry || this.closed || !entry.accepting) return;
+    await this.flushPending(entry);
+    if ((this.pendingRedelivery.get(watchId)?.length ?? 0) > 0) return;
+    const mode = entry.mode ?? entry.options.mode;
+    const key = this.identity({
+      id: entry.id,
+      server: entry.server,
+      ...(mode !== undefined ? {mode} : {}),
+      name: entry.name,
+      arguments: entry.options.arguments,
+    });
+    await this.checkpointCursor(entry, key, cursor);
   }
 
   private acceptFor(entry: SessionWatch, catchingUp: boolean): (observation: Observation) => void {
@@ -502,8 +648,15 @@ export class ConversationWatchManager {
     // Configured watches register without a saved definition; define one
     // in-memory (active) so the fold has a phase to transition and persist.
     entry.definition = this.define(id, entry);
+    const definition = entry.definition;
     const interp = await this.supervisor();
     if (!interp || this.closed || entry.stopped) return;
+    // A retry starts clean: drop the previous runner (if any) before the
+    // fold routes new transport commands at the replacement.
+    const prev = entry.runner;
+    entry.runner = undefined;
+    interp.detachTransport(id);
+    if (prev) await prev.close().catch(() => {});
     const failed = async (reason: string, failure: 'connection failed' | 'could not start' | 'unsupported schema' | 'failed', retryable: boolean): Promise<void> => {
       entry.failure = failure;
       entry.diagnostic = reason;
@@ -570,71 +723,68 @@ export class ConversationWatchManager {
         ? (supported.includes('poll') ? 'poll' : supported.includes('push') ? 'push' : 'webhook')
         : resolvedMode;
       entry.accepting = true;
-      const replay = catchingUp
-        ? {mode: replayMode, cursor: this.state.getCursor(key)}
-        : {mode: resolvedMode, cursor: this.state.getCursor(key)};
-      const watch = client.watch(
-        {
-          name: entry.name,
-          arguments: entry.options.arguments,
-          mode: replay.mode,
-          webhookIdentity: replay.mode === 'webhook' ? this.state.webhookIdentity(key) : undefined,
-          rotateSecretOnRefresh: replay.mode === 'webhook',
-          onWebhookSecretRotated: replay.mode === 'webhook'
-            ? rotated => { this.state.setWebhookIdentity(key, rotated); }
-            : undefined,
-          cursor: replay.cursor,
-          maxEvents: entry.options.maxEvents ?? 50,
-          maxAgeMs: entry.options.maxAgeMs,
-          ttlMs: this.state.mode !== 'persistent' && entry.options.ttlMs === null ? undefined : entry.options.ttlMs,
-        },
-        this.acceptFor(entry, catchingUp),
-        cursor => this.checkpointCursor(entry, key, cursor),
-        catchingUp && entry.definition.expiresAt !== undefined
-          ? {until: entry.definition.expiresAt, maxPages: CATCH_UP_MAX_PAGES, maxMs: CATCH_UP_MAX_MS}
-          : undefined,
-      );
-      entry.watch = watch;
-      void watch.closed.catch(error => {
-        if (this.closed || entry.watch !== watch) return;
-        const retryable = !(error instanceof EventsClientError && error.code === EventsClientErrorCode.UnsupportedEventSchema);
-        entry.diagnostic = failureDiagnostic(error);
-        entry.failure = retryable ? 'failed' : 'unsupported schema';
-        if (retryable) {
-          this.report(`MCP Events watch "${entry.id}" stopped. ${entry.diagnostic}`);
-        } else {
-          this.report(`MCP Events watch "${entry.id}" stopped because its event schemas are unsupported or invalid. Check the server's event schemas.`);
-        }
-        this.options.onChange?.();
-        void interp.dispatchWatch(id, {type: 'client.failed', reason: entry.diagnostic, retryable, nowMs: Date.now(), jitter01: Math.random()});
-      });
+      if (client.catalogIssues.some(issue => issue.name === entry.name)) {
+        await failed(`MCP Events could not start watch "${entry.id}" because its event schemas are unsupported or invalid. Check the server's event schemas.`, 'unsupported schema', false);
+        return;
+      }
+      const cursor = this.state.getCursor(key);
       if (catchingUp) {
-        await watch.closed;
-        if (this.closed) return;
-        if (resolvedMode === 'webhook' && replay.mode !== 'webhook') {
-          await client.cleanupWebhook(entry.options, this.state.webhookIdentity(key)).catch(() => {});
-        }
-        entry.definition.phase = 'expired';
-        if (!watch.replayComplete) {
-          this.warn(entry, `MCP Events watch "${entry.id}" expired. Bounded catch-up ended; completeness is unknown and events may have been missed.`);
-        } else {
-          await this.save(entry);
-          this.report(`MCP Events watch "${entry.id}" expired. Available polling pages have been drained; accepted events remain queued for delivery.`);
-        }
-        await interp.dispatchWatch(id, {type: 'catchup.done', nowMs: Date.now()});
-        await interp.dispatchWatch(id, {type: 'expiry.fired', nowMs: Date.now()});
-        return;
+        await interp.dispatchClient(id, {type: 'catchup.started', untilMs: entry.definition.expiresAt!, maxPages: CATCH_UP_MAX_PAGES, nowMs: Date.now()});
       }
-      await watch.ready;
-      if (this.closed || entry.stopped) {
-        await watch.stop().catch(() => {});
-        await interp.dispatchWatch(id, {type: 'stop.requested'});
-        return;
-      }
-      entry.failure = undefined;
-      entry.diagnostic = undefined;
-      this.options.onChange?.();
-      await interp.dispatchWatch(id, {type: 'client.connected', nowMs: Date.now()});
+      const runner = client.createRunner(
+        {
+          watchId: id,
+          mode: replayMode,
+          name: entry.name,
+          args: entry.options.arguments,
+          cursor,
+          maxEvents: entry.options.maxEvents ?? 50,
+          ...(entry.options.maxAgeMs === undefined ? {} : {maxAgeMs: entry.options.maxAgeMs}),
+          ...(this.state.mode !== 'persistent' && entry.options.ttlMs === null ? {} : {ttlMs: entry.options.ttlMs}),
+          catchUp: catchingUp && entry.definition.expiresAt !== undefined
+            ? {untilMs: entry.definition.expiresAt, maxPages: CATCH_UP_MAX_PAGES, maxMs: CATCH_UP_MAX_MS}
+            : undefined,
+          webhook: replayMode === 'webhook'
+            ? {
+                identity: this.state.webhookIdentity(key),
+                rotateSecretOnRefresh: true,
+                onSecretRotated: rotated => {
+                  this.state.setWebhookIdentity(key, rotated);
+                },
+              }
+            : undefined,
+        },
+        msg => interp.dispatchClient(id, msg),
+      );
+      entry.runner = runner;
+      interp.attachTransport(id, runner);
+      runner.start();
+      // Continuations run in arms, never by awaiting here: this arm executes
+      // inside the interpreter's dispatch queue, so awaiting fold progress
+      // would deadlock the very dispatches it waits for.
+      void runner.closed.then(
+        async ({replayComplete}) => {
+          if (this.closed || entry.stopped || entry.runner !== runner || !catchingUp) return;
+          if (resolvedMode === 'webhook' && replayMode !== 'webhook') {
+            await client.cleanupWebhook(entry.options, this.state.webhookIdentity(key)).catch(() => {});
+          }
+          definition.phase = 'expired';
+          if (!replayComplete) {
+            this.warn(entry, `MCP Events watch "${entry.id}" expired. Bounded catch-up ended; completeness is unknown and events may have been missed.`);
+          } else {
+            await this.save(entry);
+            this.report(`MCP Events watch "${entry.id}" expired. Available polling pages have been drained; accepted events remain queued for delivery.`);
+          }
+          await interp.dispatchWatch(id, {type: 'catchup.done', nowMs: Date.now()});
+          await interp.dispatchWatch(id, {type: 'expiry.fired', nowMs: Date.now()});
+        },
+        error => {
+          if (this.closed || entry.stopped || entry.runner !== runner) return;
+          const reason = error instanceof Error ? error.message : failureDiagnostic(error);
+          void failed(reason, 'failed', false);
+        },
+      );
+      return;
     } catch (error) {
       if (this.closed || entry.stopped) return;
       const retryable = this.isRetryableStartError(error);
@@ -777,7 +927,7 @@ export class ConversationWatchManager {
       lifetime: this.lifetime(entry),
       expiresAt: entry.definition?.expiresAt,
       phase: entry.definition?.phase,
-      status: entry.starting ? 'starting' : entry.failure ?? entry.watch?.status ?? 'stopped',
+      status: entry.starting ? 'starting' : entry.failure ?? entry.runner?.status ?? 'stopped',
       pending: this.state.snapshot().filter(item => item.watch === id).length,
       warnings,
       diagnostics,
@@ -820,9 +970,16 @@ export class ConversationWatchManager {
     if (def.phase !== 'expired') def.phase = 'stopped';
     const current = this.currentOverride(entry);
     await this.save(entry, persistOverride && (current === undefined || current === id));
-    await entry.watch?.stop();
+    const runner = entry.runner;
+    entry.runner = undefined;
+    this.pendingRedelivery.delete(id);
+    const interp = await this.supervisor();
+    if (interp) interp.detachTransport(id);
+    if (runner) await runner.close().catch(() => {});
     await entry.starting;
-    await entry.watch?.stop();
+    const late = this.watches.get(id)?.runner;
+    entry.runner = undefined;
+    if (late) await late.close().catch(() => {});
     entry.failure = undefined;
     this.options.onChange?.();
   }
@@ -856,7 +1013,7 @@ export class ConversationWatchManager {
 
     entry.start = () => {
       if (entry.starting) return entry.starting;
-      if (entry.watch && entry.watch.status !== 'stopped') return Promise.resolve();
+      if (entry.runner && entry.runner.status !== 'stopped') return Promise.resolve();
       if (entry.definition?.phase === 'stopped' || entry.definition?.phase === 'expired') return Promise.resolve();
       entry.stopped = false;
       entry.starting = (async () => {
@@ -993,13 +1150,13 @@ export class ConversationWatchManager {
           name: old.name,
           arguments: old.options.arguments,
         });
-        const oldCursor = old.watch?.cursor ?? this.state.getCursor(oldKey);
+        const oldCursor = old.runner?.position ?? this.state.getCursor(oldKey);
         await this.state.setCursor(this.identity(this.configuredFrom(definition)), oldCursor);
       }
 
       const entry = this.register(this.configuredFrom(definition), definition);
       await entry.start!();
-      if (entry.failure || entry.watch?.status !== 'active') {
+      if (entry.failure || entry.runner?.status !== 'active') {
         await this.stopWatchInternal(definition.id, false);
         await this.state.removeWatch(definition.id);
         this.watches.delete(definition.id);
@@ -1096,7 +1253,7 @@ export class ConversationWatchManager {
       } else {
         await entry.start!();
         // Finish any interrupted replacement from a prior crash.
-        if (!this.closed && !entry.stopped && entry.watch?.status === 'active' && entry.definition.replaces) {
+        if (!this.closed && !entry.stopped && entry.runner?.status === 'active' && entry.definition.replaces) {
           const oldId = entry.definition.replaces;
           if (this.watches.has(oldId)) await this.stopWatch(oldId, false);
           delete entry.definition.replaces;
@@ -1128,7 +1285,7 @@ export class ConversationWatchManager {
       // Force catalog refresh on restart even if entry was previously stopped cleanly.
       entry.failure = entry.failure ?? 'failed';
       await entry.start!();
-      if (entry.failure || entry.watch?.status !== 'active') {
+      if (entry.failure || entry.runner?.status !== 'active') {
         throw new WatchRequestError(`Watch "${id}" could not restart. ${entry.diagnostic ?? ''}`.trim());
       }
       this.options.onChange?.();

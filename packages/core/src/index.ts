@@ -197,7 +197,16 @@ export {
   type ClientStatus,
   type BoundedSet,
   type ObservationDescriptor,
+  type EventDescriptor as ClientEventDescriptor,
+  type TransportEndpoint,
 } from "./fold/client-protocol.js";
+export {
+  TransportRunner,
+  type RunnerSpec,
+  type RunnerPreset,
+  type RunnerDeps,
+  type RunnerReport,
+} from "./fold/transport.js";
 // NOTE: the fold's EventDescriptor is intentionally not re-exported here;
 // protocol.js already owns that name (SEP-3415 wire type). Import it from
 // the fold module directly if needed.

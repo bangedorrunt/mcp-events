@@ -38,6 +38,9 @@ export type EventDescriptor = {
   kind: 'event' | 'gap' | 'status';
   /** ms since epoch of the occurrence; catch-up until-bounds compare it. */
   timestampMs?: number | undefined;
+  /** Event name and payload ride along for the deliver arm. */
+  name?: string | undefined;
+  data?: unknown;
 };
 
 export type ObservationDescriptor = {
@@ -47,6 +50,10 @@ export type ObservationDescriptor = {
   cursor?: string;
   /** Opaque status payload for kind 'status' (source errors, webhook delivery). */
   detail?: unknown;
+  /** Event name, timestamp and payload for kind 'event'. */
+  name?: string | undefined;
+  timestampMs?: number | undefined;
+  data?: unknown;
 };
 
 export type ClientModel = {
@@ -230,7 +237,7 @@ export function protocolFold(
       } else if (event.kind === 'event' && !boundedHas(model.seenIds, event.eventId)) {
         cmds.push({
           type: 'deliver.observation',
-          observation: {watch: event.watch, kind: 'event', eventId: event.eventId, cursor: event.cursor},
+          observation: {watch: event.watch, kind: 'event', eventId: event.eventId, cursor: event.cursor, name: event.name, timestampMs: event.timestampMs, data: event.data},
         });
         next = {...next, seenIds: boundedAdd(next.seenIds, event.eventId)};
       } else if (event.kind === 'gap') {
