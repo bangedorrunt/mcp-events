@@ -436,3 +436,58 @@ describe('store interpreter', () => {
     interp.close();
   });
 });
+
+describe('watchSettled', () => {
+  it('resolves immediately when the watch never started', async () => {
+    const {interp} = setup();
+    await interp.start();
+    await expect(interp.watchSettled('w1', {timeoutMs: 2000})).resolves.toBeUndefined();
+    expect(interp.errors).toEqual([]);
+    interp.close();
+  });
+
+  it('resolves when the watch leaves starting for running', async () => {
+    const {interp} = setup();
+    await interp.start();
+    await interp.dispatchWatch('w1', {type: 'start.requested', nowMs: 100});
+    expect(interp.watchModel('w1')?.state).toBe('starting');
+    const settled = interp.watchSettled('w1', {timeoutMs: 2000});
+    await interp.dispatchWatch('w1', {type: 'client.connected', nowMs: 200});
+    await expect(settled).resolves.toMatchObject({state: 'running'});
+    expect(interp.errors).toEqual([]);
+    interp.close();
+  });
+
+  it('resolves with the failed model on terminal failure', async () => {
+    const {interp} = setup();
+    await interp.start();
+    await interp.dispatchWatch('w1', {type: 'start.requested', nowMs: 100});
+    const settled = interp.watchSettled('w1', {timeoutMs: 2000});
+    await interp.dispatchWatch('w1', {type: 'client.failed', reason: 'nope', retryable: false, nowMs: 200, jitter01: 0});
+    await expect(settled).resolves.toMatchObject({state: 'failed'});
+    expect(interp.errors).toEqual([]);
+    interp.close();
+  });
+
+  it('resolves with the still-starting model when the caller timeout fires', async () => {
+    const {timers, interp} = setup();
+    await interp.start();
+    await interp.dispatchWatch('w1', {type: 'start.requested', nowMs: 100});
+    const settled = interp.watchSettled('w1', {timeoutMs: 2000});
+    expect(timers.pending.size).toBeGreaterThanOrEqual(1);
+    timers.fireTag('watch.settled');
+    await expect(settled).resolves.toMatchObject({state: 'starting'});
+    expect(interp.errors).toEqual([]);
+    interp.close();
+    expect(timers.pending.size).toBe(0);
+  });
+
+  it('resolves pending waiters on close instead of hanging entry.start', async () => {
+    const {interp} = setup();
+    await interp.start();
+    await interp.dispatchWatch('w1', {type: 'start.requested', nowMs: 100});
+    const settled = interp.watchSettled('w1', {timeoutMs: 2000});
+    interp.close();
+    await expect(settled).resolves.toMatchObject({state: 'starting'});
+  });
+});

@@ -151,6 +151,7 @@ export class EventsInterpreter {
   private notices: NoticeModel;
   private client: ClientModel;
   private readonly watches = new Map<string, WatchRuntimeState>();
+  private readonly watchWaiters = new Map<string, Set<{resolve: (model: WatchRuntimeState | undefined) => void; timer: unknown}>>();
   private readonly timerHandles = new Map<string, unknown>();
   private readonly opTimers = new Set<unknown>();
   private queue: Array<() => Promise<void>> = [];
@@ -192,6 +193,48 @@ export class EventsInterpreter {
     return this.watches.get(id);
   }
 
+  /**
+   * Resolves when the watch fold for id leaves `starting` (running, failed,
+   * stopped or expired) — the shared replacement for per-adapter poll loops.
+   * Resolves immediately when the model is missing or already settled.
+   * The caller timeout fires on interpreter timers (fake-clock friendly) and
+   * resolves with whatever the model is then, matching the old bounded wait.
+   * Close resolves every pending waiter so entry.start can never hang.
+   */
+  async watchSettled(id: string, options?: {timeoutMs?: number}): Promise<WatchRuntimeState | undefined> {
+    const current = this.watches.get(id);
+    if (this.closed || !current || current.state !== 'starting') return current;
+    return new Promise<WatchRuntimeState | undefined>(resolve => {
+      let waiters = this.watchWaiters.get(id);
+      if (!waiters) {
+        waiters = new Set();
+        this.watchWaiters.set(id, waiters);
+      }
+      const waiter = {resolve: (model: WatchRuntimeState | undefined): void => {
+        try {
+          this.timers.cancel(waiter.timer);
+        } catch {}
+        resolve(model);
+      }, timer: undefined as unknown};
+      waiters.add(waiter);
+      waiter.timer = this.timers.schedule('watch.settled', Math.max(0, options?.timeoutMs ?? 2000), () => {
+        waiters.delete(waiter);
+        if (waiters.size === 0) this.watchWaiters.delete(id);
+        resolve(this.watches.get(id));
+      });
+    });
+  }
+
+  /** Wake every waiter whose model just left `starting`. */
+  private settleWatchWaiters(id: string): void {
+    const waiters = this.watchWaiters.get(id);
+    if (!waiters || waiters.size === 0) return;
+    const model = this.watches.get(id);
+    if (model && model.state === 'starting') return;
+    this.watchWaiters.delete(id);
+    for (const waiter of waiters) waiter.resolve(model);
+  }
+
   /** Initialize the store. Rejects on construction failure with nothing armed. */
   async start(): Promise<void> {
     if (this.started) return;
@@ -211,6 +254,11 @@ export class EventsInterpreter {
       }
     }
     this.timerHandles.clear();
+    for (const [id, waiters] of this.watchWaiters) {
+      const model = this.watches.get(id);
+      for (const waiter of waiters) waiter.resolve(model);
+    }
+    this.watchWaiters.clear();
     for (const handle of this.opTimers) {
       try {
         this.timers.cancel(handle);
@@ -243,6 +291,7 @@ export class EventsInterpreter {
       const current = this.watches.get(id) ?? initialWatch();
       const result = watchLifecycleFold(current, msg);
       this.watches.set(id, result.model);
+      this.settleWatchWaiters(id);
       return this.execute({kind: 'watch', id}, result.cmds);
     });
   }
@@ -329,6 +378,7 @@ export class EventsInterpreter {
           const current = this.watches.get(id) ?? initialWatch();
           const result = watchLifecycleFold(current, {type: 'retry.elapsed', nowMs: now});
           this.watches.set(id, result.model);
+          this.settleWatchWaiters(id);
           await this.execute(slot, result.cmds);
         });
       } else if (tag === 'expiry') {
@@ -336,6 +386,7 @@ export class EventsInterpreter {
           const current = this.watches.get(id) ?? initialWatch();
           const result = watchLifecycleFold(current, {type: 'expiry.fired', nowMs: now});
           this.watches.set(id, result.model);
+          this.settleWatchWaiters(id);
           await this.execute(slot, result.cmds);
         });
       }

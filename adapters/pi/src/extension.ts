@@ -420,12 +420,9 @@ export default function mcpEvents(pi: ExtensionAPI) {
               // attempt (or another attempt did while this one queued).
               await interp.dispatchWatch(configured.id, {type: 'start.requested', nowMs: Date.now()});
               armExpiryFold(entry, configured.id);
-              // A concurrent retry may still be opening: wait it out, bounded.
-              for (let i = 0; i < 40; i++) {
-                const model = interp.watchModel(configured.id);
-                if (!model || model.state !== 'starting' || session.closed) break;
-                await new Promise(resolve => setTimeout(resolve, 50));
-              }
+              // A concurrent retry may still be opening: the interpreter
+              // resolves when the fold leaves starting (or on timeout/close).
+              await interp.watchSettled(configured.id, {timeoutMs: 2000});
             } catch (error) {
               // Defects only: openWatch reports its own failures.
               entry.failure = entry.failure ?? 'could not start';

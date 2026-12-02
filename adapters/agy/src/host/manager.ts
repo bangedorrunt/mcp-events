@@ -865,12 +865,9 @@ export class ConversationWatchManager {
           if (!interp || this.closed) return;
           await interp.dispatchWatch(entry.id, {type: 'start.requested', nowMs: Date.now()});
           this.armExpiryFold(entry);
-          // A concurrent retry may still be opening: wait it out, bounded.
-          for (let i = 0; i < 40; i++) {
-            const model = interp.watchModel(entry.id);
-            if (!model || model.state !== 'starting' || this.closed) break;
-            await new Promise(resolve => setTimeout(resolve, 50));
-          }
+          // A concurrent retry may still be opening: the interpreter
+          // resolves when the fold leaves starting (or on timeout/close).
+          await interp.watchSettled(entry.id, {timeoutMs: 2000});
         } catch (error) {
           // Defects only: openWatch reports its own failures.
           entry.failure = entry.failure ?? 'could not start';
