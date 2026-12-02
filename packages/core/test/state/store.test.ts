@@ -63,6 +63,37 @@ describe('state lock', () => {
     h2.release();
   });
 
+  it('a live holder never loses the lock by age', async () => {
+    // C4: a slow fsync or long migration holds the lock past the stale
+    // horizon. Old code treated a live pid as stale by age and handed the
+    // lock to a contender mid-write (two writers); now the contender waits.
+    const dir = tempDir();
+    const lockPath = join(dir, 'locks', 'state.lock');
+    const h = await acquireStateLock(lockPath, {timeoutMs: 200, pollMs: 10, staleAfterMs: 120, heartbeatMs: 0});
+    try {
+      await new Promise(r => setTimeout(r, 300));
+      await expect(acquireStateLock(lockPath, {timeoutMs: 120, pollMs: 10, staleAfterMs: 120})).rejects.toThrow(/StateLockTimeout/);
+    } finally {
+      h.release();
+    }
+    const h2 = await acquireStateLock(lockPath, {timeoutMs: 200, pollMs: 10});
+    h2.release();
+  });
+
+  it('the holder heartbeats its timestamp', async () => {
+    const dir = tempDir();
+    const lockPath = join(dir, 'locks', 'state.lock');
+    const h = await acquireStateLock(lockPath, {timeoutMs: 200, pollMs: 10, heartbeatMs: 20});
+    try {
+      const before = JSON.parse(readFileSync(lockPath, 'utf8')).ts;
+      await new Promise(r => setTimeout(r, 100));
+      const after = JSON.parse(readFileSync(lockPath, 'utf8')).ts;
+      expect(after).toBeGreaterThan(before);
+    } finally {
+      h.release();
+    }
+  });
+
   it('takeover never unlinks a fresh lock published after the stale observation', async () => {
     // C3: the takeover decision is made on one observed record. A lock
     // published between that observation and the rename (simulated here by a

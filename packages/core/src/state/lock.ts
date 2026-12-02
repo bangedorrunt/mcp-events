@@ -15,6 +15,9 @@ export interface LockOptions {
   timeoutMs?: number;    // default 5000
   staleAfterMs?: number; // default 30000
   pollMs?: number;       // default 25
+  /** Refresh the holder's timestamp this often; default staleAfterMs/3 capped
+   * at 5 s. 0 disables. The timer is unref'd and stops on release. */
+  heartbeatMs?: number;
   /** @internal test hook: called before takeover rename */
   _beforeTakeoverRename?: () => void;
 }
@@ -59,9 +62,13 @@ function isStaleRecord(rec: ObservedLock, staleAfterMs: number, now: number): bo
   // Empty file: kill after create/link. Atomic creation means no live holder
   // ever presents this state, so take over at once instead of stalling.
   if (rec.size === 0) return true;
-  if (rec.info?.pid !== undefined && !pidAlive(rec.info.pid)) return true;
-  // Otherwise the record's own timestamp (a live holder's heartbeat) decides;
-  // fall back to mtime when the record is unreadable.
+  // A live local holder never goes stale by age: a slow fsync or a long
+  // migration holds the lock past any horizon, and taking it mid-write would
+  // leave two writers. The holder heartbeats its timestamp instead, so the
+  // record always shows recent life; only a dead pid (or a pid-less legacy
+  // record past the horizon) is taken over.
+  if (rec.info?.pid !== undefined) return !pidAlive(rec.info.pid);
+  // No pid to check: fall back to the record timestamp, then mtime.
   const ageRef = typeof rec.info?.ts === 'number' ? rec.info.ts : rec.mtimeMs;
   if (ageRef === undefined) return true;
   return now - ageRef > staleAfterMs;
@@ -90,11 +97,32 @@ function tryTakeover(path: string, staleAfterMs: number, beforeRename?: () => vo
   return true;
 }
 
-/** Acquire O_EXCL state lock with stale takeover by dead pid or age. Async to avoid blocking event loop. */
+/** Refresh the holder timestamp so the record always shows recent life.
+ * Skips when the lock is gone or belongs to someone else: a heartbeat must
+ * never clobber a successor. Safe against takeovers racing it: a contender
+ * only takes over a dead pid (or pid-less record), and a dead process does
+ * not heartbeat. */
+function heartbeatLock(path: string, token: string, now: number): void {
+  try {
+    const cur = readLock(path);
+    if (!cur || cur.token !== token || cur.pid !== process.pid) return;
+    const tmp = `${path}.${process.pid}.${token}.beat`;
+    const payload = JSON.stringify({pid: process.pid, ts: now, token, purpose: 'state-mutation'}) + '\n';
+    const fd = openSync(tmp, 'w', 0o644);
+    try { writeSync(fd, payload, null, 'utf8'); fsyncSync(fd); } finally { closeSync(fd); }
+    try { renameSync(tmp, path); }
+    finally { try { unlinkSync(tmp); } catch {} }
+  } catch {}
+}
+
+/** Acquire O_EXCL state lock; a stale lock (dead pid, empty, or pid-less past
+ * the horizon) is taken over. A live holder never loses the lock by age.
+ * Async to avoid blocking event loop. */
 export async function acquireStateLock(lockPath: string, options: LockOptions = {}): Promise<LockHandle> {
   const timeoutMs = options.timeoutMs ?? 5000;
   const staleAfterMs = options.staleAfterMs ?? 30000;
   const pollMs = options.pollMs ?? 25;
+  const heartbeatMs = options.heartbeatMs ?? Math.min(Math.floor(staleAfterMs / 3), 5000);
   mkdirSync(dirname(lockPath), {recursive: true, mode: 0o755});
   const deadline = Date.now() + timeoutMs;
   while (true) {
@@ -114,11 +142,18 @@ export async function acquireStateLock(lockPath: string, options: LockOptions = 
         try { unlinkSync(tmp); } catch {}
       }
       let released = false;
+      let beat: ReturnType<typeof setInterval> | undefined;
+      const stopBeat = () => { if (beat !== undefined) { clearInterval(beat); beat = undefined; } };
+      if (heartbeatMs > 0) {
+        beat = setInterval(() => heartbeatLock(lockPath, token, Date.now()), heartbeatMs);
+        beat.unref?.();
+      }
       return {
         path: lockPath, pid: process.pid, token, acquiredAt,
         release() {
           if (released) return;
           released = true;
+          stopBeat();
           try {
             const cur = readLock(lockPath);
             if (cur?.token === token && cur?.pid === process.pid) unlinkSync(lockPath);
