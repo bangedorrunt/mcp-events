@@ -1051,7 +1051,22 @@ export class ConversationWatchManager {
   }
 
   /** Registers configured defaults and saved watches, then starts every active one. */
-  async start(): Promise<void> {
+  private prepared = false;
+
+  /**
+   * Register configured defaults and restored watches without starting anything.
+   * Awaited by openRecord before the manager is published, so list_watches sees
+   * restored watches immediately after a restart.
+   */
+  async prepare(): Promise<void> {
+    if (this.prepared) return;
+    this.prepared = true;
+    // StateStore initializes asynchronously; sync reads (watches/overrides) below
+    // would see an empty store if we did not wait for it here.
+    await this.state.initialize();
+    if (this.state.warning) {
+      this.delivery.notice(`${this.state.warning.message} Event state: ${this.stateDir}`);
+    }
     const overrides = this.state.configuredOverrides;
     const defaults = this.config.watches.filter(watch => !Object.hasOwn(overrides, watch.id));
     for (const configured of defaults) this.register(configured);
@@ -1062,8 +1077,13 @@ export class ConversationWatchManager {
       }
       this.register(this.configuredFrom(saved), saved);
     }
+  }
+
+  async start(): Promise<void> {
+    await this.prepare();
     await this.retainKeys();
 
+    const defaults = this.config.watches.filter(watch => !Object.hasOwn(this.state.configuredOverrides, watch.id));
     await Promise.all(defaults.map(({id}) => this.watches.get(id)!.start!()));
     await Promise.all([...this.watches].map(async ([id, entry]) => {
       if (!entry.definition || entry.definition.phase === 'stopped' || entry.definition.phase === 'expired') return;
@@ -1311,6 +1331,16 @@ export class BridgeManager {
     if (this.closed) {
       await manager.close();
       return;
+    }
+
+    try {
+      // Register saved watches before publishing so the first list_watches
+      // after a restart already shows them; launching continues in start().
+      await manager.prepare();
+    } catch (error) {
+      record.failure = `MCP Events could not restore saved watches. ${failureDiagnostic(error)}`;
+      this.options.log?.(record.failure);
+      this.notifyChange();
     }
 
     record.manager = manager;

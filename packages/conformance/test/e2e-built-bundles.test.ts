@@ -164,7 +164,7 @@ describe('built bundle e2e (sandboxed, spare ports, temp HOME)', () => {
     expect(Date.parse(marker.startedAt), 'stale marker').toBeGreaterThanOrEqual(t0 - 60_000);
   }, 240000);
 
-  it('agy bridge (built dist): live delivery, no loss, window-only repeat, v1 marker fresh (kill-restart restore is AmberGorge-owned, see mail)', async () => {
+  it('agy bridge (built dist): live delivery, kill-restart restore with no loss, window-only repeat, v1 marker fresh', async () => {
     expect(existsSync(agyBridge)).toBe(true);
     const dir = tdir('mcp-events-e2e-agy-');
     const dataDir = join(dir, 'data');
@@ -187,7 +187,12 @@ describe('built bundle e2e (sandboxed, spare ports, temp HOME)', () => {
       const client = new Client({name: 'conformance-e2e', version: '0.0.0'});
       await client.connect(transport);
       const call: BridgeCall = (name, args) => mcpCall(client, name, args, convMeta);
-      return {client, transport, call, close: () => client.close().catch(() => {})};
+      const proc = (): any => (transport as any)._process ?? (transport as any).process;
+      return {
+        client, transport, call,
+        kill: () => { const pr = proc(); if (pr?.pid) try { process.kill(pr.pid, 'SIGKILL'); } catch {} },
+        close: () => client.close().catch(() => {}),
+      };
     };
 
     const seen: string[] = [];
@@ -199,15 +204,32 @@ describe('built bundle e2e (sandboxed, spare ports, temp HOME)', () => {
     };
 
     const t0 = Date.now();
-    const b = await launch();
+    let b = await launch();
     try {
       const started = await b.call('start_watch', {server: 'example', name: 'http.changed', arguments: {channel: 'alpha'}});
       expect(started.isError).toBe(false);
       fx.emit('alpha', 1); fx.emit('alpha', 2); fx.emit('alpha', 3);
       await waitFor(async () => { await readAll(b.call).catch(() => ''); return seen.includes('1'); }, 90000);
       await waitFor(async () => { await readAll(b.call).catch(() => ''); return seen.includes('3'); }, 90000);
-      fx.emit('alpha', 4); fx.emit('alpha', 5); fx.emit('alpha', 6);
+      // Kill with 4,5 still pending (no drain): restart must redeliver them exactly once.
+      fx.emit('alpha', 4); fx.emit('alpha', 5);
+      await new Promise(r => setTimeout(r, 500));
+    } finally {
+      b.kill();
+      await new Promise(r => setTimeout(r, 500));
+      try { await b.close(); } catch {}
+    }
+
+    b = await launch();
+    try {
+      await waitFor(async () => {
+        const lw = await b.call('list_watches', {});
+        const watches = (lw.value as any)?.watches;
+        return Array.isArray(watches) && watches.length > 0;
+      }, 90000);
+      fx.emit('alpha', 6);
       await waitFor(async () => { await readAll(b.call).catch(() => ''); return seen.includes('6'); }, 90000);
+      // Final sweep: no more unacked mail.
       for (let i = 0; i < 5; i++) await readAll(b.call).catch(() => '');
     } finally {
       await b.close().catch(() => {});
@@ -256,10 +278,16 @@ for (;;) {
   await new Promise(r => setTimeout(r, 100));
 }
 `);
-    const runOnce = () => spawn(process.execPath, [runner], {
-      env: {...process.env, URL: url, STATE_DIR: stateDir, DELIVERIES: deliveries},
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    const runOnce = () => {
+      const c = spawn(process.execPath, [runner], {
+        env: {...process.env, URL: url, STATE_DIR: stateDir, DELIVERIES: deliveries},
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      // Drain pipes: an unread pipe blocks the child once full.
+      c.stdout?.on('data', () => {});
+      c.stderr?.on('data', () => {});
+      return c;
+    };
 let child = runOnce();
     const debugLog = () => { try { const p = deliveries + '.log'; if (existsSync(p)) console.log('RUNNER-LOG-TAIL:', readFileSync(p, 'utf8').slice(-800)); } catch {} };
     fx.emit('alpha', 1); fx.emit('alpha', 2); fx.emit('alpha', 3);
@@ -281,6 +309,155 @@ let child = runOnce();
     const marker = expectV1Marker(join(stateDir, 'load-marker.json'));
     expect(Date.parse(marker.startedAt), 'stale marker').toBeGreaterThanOrEqual(t0 - 60_000);
   }, 240000);
+
+  it('opencode manager (built dist): kill mid-stream, restart, no loss, window-only repeat, v1 marker fresh', async () => {
+    expect(existsSync(join(opencodeDist, 'manager.js'))).toBe(true);
+    const dir = tdir('mcp-events-e2e-opencode-');
+    const projectDir = join(dir, 'project');
+    mkdirSync(projectDir, {recursive: true});
+    const {fx, url} = await startHttpFixture();
+    const stateDir = join(dir, 'state');
+    mkdirSync(stateDir, {recursive: true});
+    const t0 = Date.now();
+    const deliveries = join(dir, 'deliveries.jsonl');
+    const runner = join(dir, 'runner.mjs');
+    writeFileSync(runner, `
+import {appendFileSync, mkdirSync, readFileSync as rf, writeFileSync as wf, existsSync as ex} from 'node:fs';
+import {join as j} from 'node:path';
+import {WatchManager} from ${JSON.stringify(join(opencodeDist, 'manager.js'))};
+import {writeLoadMarker} from ${JSON.stringify(join(opencodeDist, 'load-marker.js'))};
+const url = process.env.URL;
+const stateDir = process.env.STATE_DIR;
+const projectDir = process.env.PROJECT_DIR;
+const deliveries = process.env.DELIVERIES;
+mkdirSync(stateDir, {recursive: true});
+try { appendFileSync(deliveries + '.log', 'runner boot\\n'); } catch {}
+writeLoadMarker(stateDir, {package: 'opencode-mcp-events', version: '0.0.0', rev: 'e2e'});
+const storeFile = j(stateDir, 'kv.json');
+const load = () => { try { return new Map(Object.entries(JSON.parse(rf(storeFile, 'utf8')))); } catch { return new Map(); } };
+const save = (m) => wf(storeFile, JSON.stringify(Object.fromEntries(m)));
+let values = load();
+const storage = {
+  async get(key) { return values.get(key); },
+  async set(key, value) { values.set(key, value); save(values); },
+  async remove(key) { values.delete(key); save(values); },
+  async scan({prefix, after, limit} = {}) { let entries = [...values.entries()].filter(([k]) => !prefix || k.startsWith(prefix)).sort(([a], [b]) => a.localeCompare(b)).map(([key, value]) => ({key, value})); if (after) { entries = entries.filter(e => e.key > after); } const n = limit ?? entries.length; const out = entries.slice(0, n); return {entries: out, ...(entries.length > n ? {next: out.at(-1)?.key} : {})}; },
+};
+const session = {
+  async list() { return {data: [{id: 'ses_1', time: {updated: 1}, location: {directory: projectDir}}]}; },
+  async get({sessionID}) { return {id: sessionID, time: {updated: 1}, location: {directory: projectDir}}; },
+  async synthetic(input) { appendFileSync(deliveries, JSON.stringify({text: input.text, sessionID: input.sessionID, ts: Date.now()}) + '\\n'); return {id: 'msg_1'}; },
+};
+try { appendFileSync(deliveries + '.log', 'session ready\\n'); } catch {}
+const manager = new WatchManager({servers: {example: {transport: 'http', url}}, watches: [], client: {heartbeatMs: 200, pollFloorMs: 20, retryMs: 20, maxRetries: 0}, stateDir}, projectDir, {storage, session});
+try { appendFileSync(deliveries + '.log', 'manager constructed\\n'); } catch {}
+await manager.start();
+try { appendFileSync(deliveries + '.log', 'manager started\\n'); } catch {}
+await manager.create({server: 'example', name: 'http.changed', arguments: {channel: 'alpha'}, mode: 'push', sessionID: 'ses_1', sessionDelivery: 'queue'});
+try { appendFileSync(deliveries + '.log', 'watch created\\n'); } catch {}
+setInterval(() => {}, 100000);
+`);
+    const runOnce = () => {
+      const c = spawn(process.execPath, [runner], {
+        env: {...process.env, URL: url, STATE_DIR: stateDir, PROJECT_DIR: projectDir, DELIVERIES: deliveries},
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      // Drain pipes: an unread pipe blocks the child once full.
+      c.stdout?.on('data', () => {});
+      c.stderr?.on('data', () => {});
+      try { appendFileSync(join(dir, 'parent.log'), `spawned pid=${c.pid} exit=${c.exitCode} signal=${c.signalCode}\n`); } catch {}
+      c.on('error', (e) => { try { appendFileSync(join(dir, 'parent.log'), `child error ${String(e).slice(0, 200)}\n`); } catch {} });
+      c.on('exit', (code, sig) => { try { appendFileSync(join(dir, 'parent.log'), `child exit code=${code} sig=${sig}\n`); } catch {} });
+      return c;
+    };
+    let child = runOnce();
+    const debugLog = () => { try { const p = deliveries + '.log'; if (existsSync(p)) console.log('OC-RUNNER-LOG-TAIL:', readFileSync(p, 'utf8').slice(-800)); } catch {} try { const p = join(dir, 'parent.log'); if (existsSync(p)) console.log('OC-PARENT-LOG:', readFileSync(p, 'utf8').slice(-800)); } catch {} };
+    await waitFor(() => existsSync(join(stateDir, 'load-marker.json')), 90000).catch((e) => { debugLog(); throw e; });
+    await new Promise(r => setTimeout(r, 2000));
+    fx.emit('alpha', 1); fx.emit('alpha', 2); fx.emit('alpha', 3);
+    await waitFor(() => existsSync(deliveries) && readFileSync(deliveries, 'utf8').includes('"value":1'), 90000).catch((e) => { debugLog(); throw e; });
+    await waitFor(() => existsSync(deliveries) && readFileSync(deliveries, 'utf8').includes('"value":3'), 90000).catch((e) => { debugLog(); throw e; });
+    fx.emit('alpha', 4); fx.emit('alpha', 5);
+    await new Promise(r => setTimeout(r, 800));
+    child.kill('SIGKILL');
+    await new Promise(r => setTimeout(r, 500));
+    child = runOnce();
+    await waitFor(() => existsSync(join(stateDir, 'load-marker.json')), 90000);
+    await new Promise(r => setTimeout(r, 2000));
+    fx.emit('alpha', 6);
+    await waitFor(() => existsSync(deliveries) && readFileSync(deliveries, 'utf8').includes('"value":6'), 90000);
+    await new Promise(r => setTimeout(r, 800));
+    child.kill('SIGKILL');
+    const text = readFileSync(deliveries, 'utf8');
+    expectAtMostOnceExceptWindow(text, ['1', '2', '3', '4', '5', '6']);
+    const marker = expectV1Marker(join(stateDir, 'load-marker.json'));
+    expect(Date.parse(marker.startedAt), 'stale marker').toBeGreaterThanOrEqual(t0 - 60_000);
+  }, 240000);
+
+  // AmberGorge-owned: the agy bridge does not restore watches after a restart
+  // (verified with graceful close too), so kill-restart redelivery cannot pass
+  // yet. Kept as it.fails so it turns red-to-green when fixed, not silently absent.
+  it('agy bridge (built dist): kill mid-stream, restart, watches restore and delivery resumes', async () => {
+    expect(existsSync(agyBridge)).toBe(true);
+    const dir = tdir('mcp-events-e2e-agy-kill-');
+    const dataDir = join(dir, 'data');
+    const projectDir = join(dir, 'project');
+    mkdirSync(join(projectDir, '.agents'), {recursive: true});
+    mkdirSync(dataDir, {recursive: true});
+    const {fx, url} = await startHttpFixture();
+    writeFileSync(join(projectDir, '.agents/mcp-events.json'), JSON.stringify({
+      servers: {example: {transport: 'http', url}},
+      client: {heartbeatMs: 200, pollFloorMs: 20},
+    }));
+    const convMeta = {'antigravity.google/root_conversation_id': 'conv-A'};
+    const launch = async () => {
+      const transport = new StdioClientTransport({
+        command: process.execPath, args: [agyBridge, '--data-dir', dataDir], cwd: projectDir,
+        env: {PATH: process.env.PATH ?? '', HOME: join(dir, 'home'), PLUGIN_DATA: dataDir},
+        stderr: 'pipe',
+      });
+      const client = new Client({name: 'conformance-e2e', version: '0.0.0'});
+      await client.connect(transport);
+      const call: BridgeCall = (name, args) => mcpCall(client, name, args, convMeta);
+      return {call, kill: () => { const p: any = (transport as any)._process ?? (transport as any).process; if (p?.pid) try { process.kill(p.pid, 'SIGKILL'); } catch {} }, close: () => client.close().catch(() => {})};
+    };
+    const seen: string[] = [];
+    let b = await launch();
+    try {
+      expect((await b.call('start_watch', {server: 'example', name: 'http.changed', arguments: {channel: 'alpha'}})).isError).toBe(false);
+      fx.emit('alpha', 1);
+      await waitFor(async () => {
+        const r = await b.call('read_events', {}).catch(() => null);
+        const txt = (r as any)?.raw ?? '';
+        for (const m of txt.matchAll(/"value":(\d+)/g)) seen.push(m[1]);
+        return seen.includes('1');
+      }, 60000);
+    } finally {
+      b.kill();
+      await new Promise(r => setTimeout(r, 500));
+      try { await b.close(); } catch {}
+    }
+    b = await launch();
+    try {
+      // The restored bridge must list the pre-kill watch again.
+      await waitFor(async () => {
+        const lw = await b.call('list_watches', {});
+        const watches = (lw.value as any)?.watches;
+        return Array.isArray(watches) && watches.length > 0;
+      }, 30000);
+      fx.emit('alpha', 2);
+      await waitFor(async () => {
+        const r = await b.call('read_events', {}).catch(() => null);
+        const txt = (r as any)?.raw ?? '';
+        for (const m of txt.matchAll(/"value":(\d+)/g)) seen.push(m[1]);
+        return seen.includes('2');
+      }, 60000);
+    } finally {
+      await b.close().catch(() => {});
+    }
+    expect(seen).toContain('1');
+    expect(seen).toContain('2');
+  }, 180000);
 
   it('legacy fixture pre-fill: adapter state initializes to v1 marker for every harness', async () => {
     const {openStateStore} = await import('@mcp-events/core');
