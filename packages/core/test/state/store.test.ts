@@ -414,17 +414,20 @@ describe('StateStore', () => {
     writeFileSync(paths.pending, JSON.stringify(pending)+'\n');
     const store2 = openStateStore({seatDir: dir, adapter: 'pi'});
     await store2.initialize();
-    await store2.renewClaim('A');
+    const liveId = store2.readPending().inflight![0]!.id;
+    await store2.renewClaim('A', liveId);
     // A fresh claim cannot take items of a live renewed claim.
     const other = await store2.claimPending({owner:'B', max:1, ceilingMs:10*60_000});
     expect(other).toEqual([]);
-    // Renewing a lapsed claim is a no-op: the items become reclaimable.
+    // Renewing a lapsed claim throws instead of silently extending it; the
+    // items stay reclaimable.
     const pending2 = JSON.parse(readFileSync(paths.pending, 'utf8'));
     pending2.inflight[0]!.claimedAt = new Date(Date.now() - 11*60_000).toISOString();
     writeFileSync(paths.pending, JSON.stringify(pending2)+'\n');
     const store3 = openStateStore({seatDir: dir, adapter: 'pi'});
     await store3.initialize();
-    await store3.renewClaim('A');
+    const lapsedId = store3.readPending().inflight![0]!.id;
+    await expect(store3.renewClaim('A', lapsedId)).rejects.toMatchObject({code: 'INVALID_OPTIONS'});
     expect(await store3.claimPending({owner:'B', max:1, ceilingMs:10*60_000})).toHaveLength(1);
   });
 });
@@ -477,7 +480,7 @@ describe('corrupt checkpoints fail loudly and stay byte-identical', () => {
             observation: {type: 'event', event: {eventId: 'e9', name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}},
           }),
           () => store.claimPending({owner: 'A', max: 1}),
-          () => store.renewClaim('A'),
+          () => store.renewClaim('A', 'claim-nope'),
           () => store.acknowledgePending(['event:["w1","e1"]']),
           () => store.reloadCheckpoints(),
           () => store.retainCursors(['w1']),

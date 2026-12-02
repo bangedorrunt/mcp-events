@@ -55,11 +55,10 @@ export interface StateStore {
   markDelivered(eventId: string, watchKey?: string): Promise<void>;
   storeBeforeAck(input: StoreBeforeAckInput): Promise<StoreBeforeAckResult>;
   claimPending(options: {owner: string; max: number; ceilingMs?: number; watchKey?: string}): Promise<PendingItemV1[]>;
-  /**
-   * @deprecated Prefer releaseClaim / acknowledgeClaim with an explicit
-   * claim id. The owner string alone cannot fence a successor claim.
-   */
-  renewClaim(owner: string, claimId?: string, ceilingMs?: number): Promise<void>;
+  /** Renew one live, owned claim by id (crash-resume adopts the caller pid).
+   * Throws InvalidOptions when the claim is unknown, foreign-owned, or
+   * expired; renew the survivor instead of reusing a dead lease. */
+  renewClaim(owner: string, claimId: string, ceilingMs?: number): Promise<void>;
   /**
    * @deprecated Prefer acknowledgeClaim with an explicit claim id so a stale
    * bridge cannot ack items a successor claimed. Without a claim id this
@@ -465,35 +464,20 @@ class StateStoreImpl implements StateStore {
     });
   }
 
-  async renewClaim(owner: string, claimId?: string, ceilingMs?: number): Promise<void> {
+  async renewClaim(owner: string, claimId: string, ceilingMs?: number): Promise<void> {
     await this.withLock(() => {
       this.validateCheckpointsLocked();
       this.pending = readJsonFile(this.paths.pending, {parse: parsePending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
       this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
       const inflight = this.pending.inflight ?? [];
       const now = nowIso(this.now);
-      if (claimId !== undefined) {
-        // Fenced renew: the named claim must exist, belong to the caller, and
-        // still be live. The pid is adopted so a resumed claim is not stuck
-        // behind a dead pid.
-        const claim = this.liveClaim(inflight, claimId, owner);
-        const next = inflight.map(c => c.id === claim.id ? {...c, claimedAt: now, pid: process.pid} : c);
-        this.pending = {...this.pending, inflight: next};
-        this.writePending();
-        return;
-      }
-      let changed = false;
-      const next = inflight.map(c => {
-        // Renew what has not expired; a dead pid is adopted, not a reason to
-        // skip (crash-resume keeps the lease alive under the new pid).
-        if (c.owner !== owner || this.claimAgeStale(c, ceilingMs)) return c;
-        changed = true;
-        return {...c, claimedAt: now, pid: process.pid};
-      });
-      if (changed) {
-        this.pending = {...this.pending, inflight: next};
-        this.writePending();
-      }
+      // Fenced renew: the named claim must exist, belong to the caller, and
+      // still be live. The pid is adopted so a resumed claim is not stuck
+      // behind a dead pid.
+      const claim = this.liveClaim(inflight, claimId, owner);
+      const next = inflight.map(c => c.id === claim.id ? {...c, claimedAt: now, pid: process.pid} : c);
+      this.pending = {...this.pending, inflight: next};
+      this.writePending();
     });
   }
 
