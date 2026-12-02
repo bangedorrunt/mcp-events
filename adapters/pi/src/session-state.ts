@@ -2,7 +2,7 @@ import {mkdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {
   EventsClientError, EventsClientErrorCode as ErrorCode,
-  WebhookIdentities, openStateStore, pluginLoadMarker, statePaths, writeJsonFileAtomic,
+  WebhookIdentities, openStateStore, pluginLoadMarker, scopedEventSeenKey, statePaths, writeJsonFileAtomic,
   type Observation, type StateStore, type PendingItemV1, type WatchRecordV1,
 } from '@mcp-events/core';
 
@@ -139,14 +139,17 @@ export class SessionState {
     await this.initialize();
     const obs: any = item.observation;
     const eventId = obs?.type === 'event' ? obs.event?.eventId as string | undefined : undefined;
-    if (eventId && this.memSeen.has(eventId)) {
-      const pendingHas = this.memPending.some(p => (p.observation as any)?.event?.eventId === eventId);
-      if (pendingHas) return;
-      return; // already delivered/seen
+    // SEP-3415 dedupe is per subscription: scope the seen key by watch. A bare
+    // legacy id still suppresses any watch until it ages out (core store
+    // semantics for the upgrade window).
+    const markSeen = (id: string | undefined) => { if (id !== undefined) this.memSeen.add(scopedEventSeenKey(item.watch, id)); };
+    if (eventId !== undefined) {
+      const seenKey = scopedEventSeenKey(item.watch, eventId);
+      if (this.memSeen.has(seenKey) || this.memSeen.has(eventId)) return; // already delivered/seen
     }
     if (this.memPending.length >= this.maxItems) throw new EventsClientError(ErrorCode.LimitExceeded, `Limit exceeded: maxItems ${this.maxItems}`);
     if (!this.store || this.persistence === 'degraded') {
-      if (eventId) this.memSeen.add(eventId);
+      markSeen(eventId);
       this.memPending.push({server: item.server, watch: item.watch, observation: item.observation});
       return;
     }
@@ -157,15 +160,15 @@ export class SessionState {
         seenEventId: eventId,
       });
       if (result.duplicate) {
-        if (eventId) this.memSeen.add(eventId);
-        const pendingHas = this.memPending.some(p => (p.observation as any)?.event?.eventId === eventId);
+        markSeen(eventId);
+        const pendingHas = this.memPending.some(p => p.watch === item.watch && (p.observation as any)?.event?.eventId === eventId);
         if (eventId && !pendingHas) {
           this.memPending.push({server: item.server, watch: item.watch, observation: item.observation});
           await this.persistPending();
         }
         return;
       }
-      if (eventId) this.memSeen.add(eventId);
+      markSeen(eventId);
       this.memPending.push({server: item.server, watch: item.watch, observation: item.observation});
       await this.stamp();
     } catch (error) { this.handleWrite(error); }
