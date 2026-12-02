@@ -2,6 +2,7 @@ import {closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unl
 import {dirname, join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import type { JsonValue, StatePaths } from './types.js';
+import {EventsClientError, EventsClientErrorCode} from '../errors.js';
 
 export interface AtomicWriteOptions {
   mode?: number;
@@ -47,10 +48,10 @@ function fsyncDirBestEffort(dir: string) {
 
 function checkVersion(raw: unknown, path: string) {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    throw new Error(`InvalidState: ${path} is not a JSON object`);
+    throw new EventsClientError(EventsClientErrorCode.InvalidState, `InvalidState: ${path} is not a JSON object`);
   }
   const v = (raw as any).v;
-  if (v !== 1) throw new Error(`InvalidState: unsupported version ${String(v)} in ${path}`);
+  if (v !== 1) throw new EventsClientError(EventsClientErrorCode.InvalidState, `InvalidState: unsupported version ${String(v)} in ${path}`);
 }
 
 /** Read and parse a JSON file. Missing file returns undefined. Unknown v / invalid schema throws. */
@@ -63,11 +64,11 @@ export function readJsonFile<T>(path: string, options: AtomicReadOptions<T>): T 
     throw error;
   }
   if (options.maxBytes !== undefined && Buffer.byteLength(text, 'utf8') > options.maxBytes) {
-    throw new Error(`InvalidState: ${path} exceeds maxBytes`);
+    throw new EventsClientError(EventsClientErrorCode.InvalidState, `InvalidState: ${path} exceeds maxBytes`);
   }
   let raw: unknown;
   try { raw = JSON.parse(text); }
-  catch (error) { throw new Error(`InvalidState: invalid JSON in ${path}`, {cause: error}); }
+  catch (error) { throw new EventsClientError(EventsClientErrorCode.InvalidState, `InvalidState: invalid JSON in ${path}`, {cause: error}); }
   checkVersion(raw, path);
   return options.parse(raw);
 }

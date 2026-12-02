@@ -21,6 +21,7 @@ export const EventsClientErrorCode = {
   Closed: 'CLOSED',
   Stopped: 'STOPPED',
   LimitExceeded: 'LIMIT_EXCEEDED',
+  StateLockTimeout: 'STATE_LOCK_TIMEOUT',
   ConnectionFailed: 'CONNECTION_FAILED',
   RequestFailed: 'REQUEST_FAILED',
   InvalidResponse: 'INVALID_RESPONSE',
@@ -54,6 +55,6 @@ export class ConsumerError extends Error {
   }
 }
 
-export function limitExceeded(limit: string, max: number) {
-  return new EventsClientError(EventsClientErrorCode.LimitExceeded, `MCP Events client limit exceeded: ${limit} (${max})`, {details: {limit, max}});
+export function limitExceeded(limit: string, max: number, options?: {retryable?: boolean}) {
+  return new EventsClientError(EventsClientErrorCode.LimitExceeded, `MCP Events client limit exceeded: ${limit} (${max})`, {details: {limit, max}, ...(options?.retryable === undefined ? {} : {retryable: options.retryable})});
 }

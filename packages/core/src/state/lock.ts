@@ -1,6 +1,7 @@
 import {closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync} from 'node:fs';
 import {dirname} from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {EventsClientError, EventsClientErrorCode} from '../errors.js';
 
 export interface LockHandle {
   path: string;
@@ -108,7 +109,7 @@ export async function acquireStateLock(lockPath: string, options: LockOptions = 
       if (error?.code !== 'EEXIST') throw error;
       if (tryTakeover(lockPath, staleAfterMs, options._beforeTakeoverRename)) continue;
       if (Date.now() >= deadline) {
-        throw new Error(`StateLockTimeout: could not acquire ${lockPath} within ${timeoutMs}ms`);
+        throw new EventsClientError(EventsClientErrorCode.StateLockTimeout, `StateLockTimeout: could not acquire ${lockPath} within ${timeoutMs}ms`, {details: {path: lockPath, timeoutMs}});
       }
       await sleep(pollMs);
     }

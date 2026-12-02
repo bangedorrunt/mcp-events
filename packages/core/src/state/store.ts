@@ -10,6 +10,7 @@ import {ensureStateDir, readJsonFile, statePaths, storeDirForSeat, writeJsonFile
 import {acquireStateLock, pidAlive, type LockOptions} from './lock.js';
 import {createSeenSet, type SeenSet} from './seen.js';
 import {migrateLegacyState} from '../compat/migrate.js';
+import {EventsClientError, EventsClientErrorCode, limitExceeded} from '../errors.js';
 
 export interface OpenStateStoreOptions {
   /** Seat dir. Core places the store itself at <seatDir>/state/ (storeDirForSeat). */
@@ -49,8 +50,34 @@ export interface StateStore {
   markDelivered(eventId: string, watchKey?: string): Promise<void>;
   storeBeforeAck(input: StoreBeforeAckInput): Promise<StoreBeforeAckResult>;
   claimPending(options: {owner: string; max: number; ceilingMs?: number; watchKey?: string}): Promise<PendingItemV1[]>;
-  renewClaim(owner: string): Promise<void>;
-  acknowledgePending(itemIds: readonly string[]): Promise<void>;
+  /**
+   * @deprecated Prefer releaseClaim / acknowledgeClaim with an explicit
+   * claim id. The owner string alone cannot fence a successor claim.
+   */
+  renewClaim(owner: string, claimId?: string, ceilingMs?: number): Promise<void>;
+  /**
+   * @deprecated Prefer acknowledgeClaim with an explicit claim id so a stale
+   * bridge cannot ack items a successor claimed. Without a claim id this
+   * prunes the ids from every claim, as before.
+   */
+  acknowledgePending(itemIds: readonly string[], options?: {claimId?: string; owner?: string}): Promise<void>;
+  /** Release a claim early (e.g. failed host send) without dropping its items;
+   * they stay pending and become claimable again. Returns false when the claim
+   * id is unknown (already released or never existed). */
+  releaseClaim(claimId: string): Promise<boolean>;
+  /** Acknowledge exactly the items of one live, owned claim. Throws when the
+   * claim is unknown, stale, foreign-owned, or does not cover an item. */
+  acknowledgeClaim(claimId: string, options?: {itemIds?: readonly string[]; owner?: string}): Promise<void>;
+  /** Bind a session id to a claim exactly once (compare-and-set). Returns true
+   * when bound now or already bound to the same session, false when bound to
+   * another. Throws when the claim id is unknown. */
+  bindClaimSession(claimId: string, sessionId: string): Promise<boolean>;
+  /** Replace the whole pending list under lock (one-time adoption/repair).
+   * Fails when a live claim exists: release or ack first. Seq numbers are
+   * kept when present and valid, otherwise allocated; nextSeq is recomputed. */
+  replacePendingItems(items: PendingItemV1[]): Promise<void>;
+  /** Replace the watches.json overrides map under lock. */
+  saveWatchOverrides(overrides: Record<string, string>): Promise<void>;
   reloadCheckpoints(): Promise<void>;
   lockCheckpoints(): Promise<() => void>;
   flushCheckpoints(): Promise<void>;
@@ -93,12 +120,12 @@ function seenMatchesEventId(id: string, eventId: string): boolean {
 
 function asLayout(raw: unknown): LayoutV1 {
   const o = raw as any;
-  if (!o || o.v !== 1 || typeof o.adapter !== 'string' || typeof o.stateDir !== 'string') throw new Error('InvalidState: layout.json');
+  if (!o || o.v !== 1 || typeof o.adapter !== 'string' || typeof o.stateDir !== 'string') throw new EventsClientError(EventsClientErrorCode.InvalidState, 'InvalidState: layout.json');
   return o as LayoutV1;
 }
 function asWatches(raw: unknown): WatchesFileV1 {
   const o = raw as any;
-  if (!o || o.v !== 1 || !Array.isArray(o.watches)) throw new Error('InvalidState: watches.json');
+  if (!o || o.v !== 1 || !Array.isArray(o.watches)) throw new EventsClientError(EventsClientErrorCode.InvalidState, 'InvalidState: watches.json');
   return o as WatchesFileV1;
 }
 function normalizeCursorEntry(v: unknown): CursorEntryV1 {
@@ -113,7 +140,7 @@ function normalizeCursorEntry(v: unknown): CursorEntryV1 {
 }
 function asCursors(raw: unknown): CursorsFileV1 {
   const o = raw as any;
-  if (!o || o.v !== 1 || typeof o.cursors !== 'object' || !o.cursors || Array.isArray(o.cursors)) throw new Error('InvalidState: cursors.json');
+  if (!o || o.v !== 1 || typeof o.cursors !== 'object' || !o.cursors || Array.isArray(o.cursors)) throw new EventsClientError(EventsClientErrorCode.InvalidState, 'InvalidState: cursors.json');
   const cursors: Record<string, CursorEntryV1> = {};
   for (const [k, v] of Object.entries(o.cursors)) cursors[k] = normalizeCursorEntry(v);
   return {v: 1, cursors};
@@ -131,6 +158,7 @@ function normalizeInflight(raw: unknown): InflightBatchV1[] {
       pid: typeof o.pid === 'number' ? o.pid : -1,
       itemIds: o.itemIds.filter((i: any) => typeof i === 'string'),
       claimedAt: typeof o.claimedAt === 'string' ? o.claimedAt : new Date(0).toISOString(),
+      ...(typeof o.ceilingMs === 'number' && Number.isFinite(o.ceilingMs) && o.ceilingMs > 0 ? {ceilingMs: o.ceilingMs} : {}),
       ...(typeof o.watchKey === 'string' ? {watchKey: o.watchKey} : {}),
       ...(o.cursor === null || typeof o.cursor === 'string' ? {cursor: o.cursor} : {}),
       ...(typeof o.sessionID === 'string' ? {sessionID: o.sessionID} : {}),
@@ -141,26 +169,26 @@ function normalizeInflight(raw: unknown): InflightBatchV1[] {
 }
 function asPending(raw: unknown): PendingFileV1 {
   const o = raw as any;
-  if (!o || o.v !== 1 || !Array.isArray(o.items)) throw new Error('InvalidState: pending.json');
+  if (!o || o.v !== 1 || !Array.isArray(o.items)) throw new EventsClientError(EventsClientErrorCode.InvalidState, 'InvalidState: pending.json');
   const nextSeq = typeof o.nextSeq === 'number' && Number.isFinite(o.nextSeq) ? o.nextSeq : 0;
   const inflight = normalizeInflight(o.inflight);
   return {...o, nextSeq, ...(inflight.length ? {inflight} : {})} as PendingFileV1;
 }
 function asWebhooks(raw: unknown): WebhooksFileV1 {
   const o = raw as any;
-  if (!o || o.v !== 1 || !Array.isArray(o.identities)) throw new Error('InvalidState: webhooks.json');
+  if (!o || o.v !== 1 || !Array.isArray(o.identities)) throw new EventsClientError(EventsClientErrorCode.InvalidState, 'InvalidState: webhooks.json');
   return o as WebhooksFileV1;
 }
 function asLoadMarker(raw: unknown): LoadMarkerV1 {
   const o = raw as any;
-  if (!o || o.v !== 1 || typeof o.adapter !== 'string') throw new Error('InvalidState: load-marker.json');
+  if (!o || o.v !== 1 || typeof o.adapter !== 'string') throw new EventsClientError(EventsClientErrorCode.InvalidState, 'InvalidState: load-marker.json');
   return o as LoadMarkerV1;
 }
 
 function asSeenFile(limits: StateLimits) {
   return (r: unknown): SeenFileV1 => {
     const o = r as any;
-    if (!o || o.v !== 1 || !Array.isArray(o.ids)) throw new Error('InvalidState: seen.json');
+    if (!o || o.v !== 1 || !Array.isArray(o.ids)) throw new EventsClientError(EventsClientErrorCode.InvalidState, 'InvalidState: seen.json');
     const max = typeof o.max === 'number' ? o.max : limits.maxSeenIds;
     return {v: 1, max, ids: o.ids.filter((x: any) => typeof x === 'string')} as SeenFileV1;
   };
@@ -189,7 +217,7 @@ class StateStoreImpl implements StateStore {
 
   constructor(opts: OpenStateStoreOptions) {
     const seat = opts.seatDir ?? opts.stateDir;
-    if (!seat) throw new Error('InvalidState: openStateStore requires seatDir (stateDir is deprecated)');
+    if (!seat) throw new EventsClientError(EventsClientErrorCode.InvalidState, 'InvalidState: openStateStore requires seatDir (stateDir is deprecated)');
     this.seatDir = seat;
     this.stateDir = storeDirForSeat(seat);
     this.adapter = opts.adapter;
@@ -220,7 +248,7 @@ class StateStoreImpl implements StateStore {
     this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
     const seenFile = readJsonFile(this.paths.seen, {parse: (r) => {
       const o = r as any;
-      if (!o || o.v !== 1 || !Array.isArray(o.ids)) throw new Error('InvalidState: seen.json');
+      if (!o || o.v !== 1 || !Array.isArray(o.ids)) throw new EventsClientError(EventsClientErrorCode.InvalidState, 'InvalidState: seen.json');
       const max = typeof o.max === 'number' ? o.max : this.limits.maxSeenIds;
       return {v: 1, max, ids: o.ids.filter((x: any) => typeof x === 'string')} as SeenFileV1;
     }});
@@ -383,8 +411,8 @@ class StateStoreImpl implements StateStore {
         ...(input.cursor !== undefined ? {seq, cursor: input.cursor} : {seq}),
       };
       const nextItems = [...this.pending.items, item];
-      if (nextItems.length > this.limits.maxPendingItems) throw new Error(`LimitExceeded: maxPendingItems ${this.limits.maxPendingItems}`);
-      if (pendingSizeBytes(nextItems) > this.limits.maxPendingBytes) throw new Error(`LimitExceeded: maxPendingBytes ${this.limits.maxPendingBytes}`);
+      if (nextItems.length > this.limits.maxPendingItems) throw limitExceeded('maxPendingItems', this.limits.maxPendingItems, {retryable: true});
+      if (pendingSizeBytes(nextItems) > this.limits.maxPendingBytes) throw limitExceeded('maxPendingBytes', this.limits.maxPendingBytes, {retryable: true});
       // Store-before-ack: persist seen+pending before cursor advance/ack.
       // Seen is scoped per subscription; legacy bare ids are never written here.
       if (input.seenEventId) this.seen.mark(scopedEventSeenKey(input.watchKey, input.seenEventId));
@@ -402,24 +430,56 @@ class StateStoreImpl implements StateStore {
     });
   }
 
-  private inflightIsStale(inflight: InflightBatchV1, ceilingMs: number): boolean {
-    if (!pidAlive(inflight.pid)) return true;
-    const claimedAt = Date.parse(inflight.claimedAt);
-    const ageMs = Number.isFinite(claimedAt) ? Date.now() - claimedAt : Infinity;
-    return ageMs > ceilingMs;
+  private static readonly DEFAULT_CLAIM_CEILING_MS = 10 * 60_000;
+
+  private claimCeilingMs(claim: InflightBatchV1, fallback?: number): number {
+    return fallback ?? claim.ceilingMs ?? StateStoreImpl.DEFAULT_CLAIM_CEILING_MS;
   }
 
-  private liveInflight(inflight: InflightBatchV1[] | undefined, ceilingMs: number): InflightBatchV1[] {
+  private inflightIsStale(inflight: InflightBatchV1, ceilingMs?: number): boolean {
+    if (!pidAlive(inflight.pid)) return true;
+    return this.claimAgeMs(inflight) > this.claimCeilingMs(inflight, ceilingMs);
+  }
+
+  /** A claim whose owner may be gone but whose lease has not expired can be
+   * renewed or acked by its owner string (crash-resume, host-ack window); only
+   * age decides here. The redelivery path (claimPending) additionally treats a
+   * dead pid as stale so another bridge picks the items up. */
+  private claimAgeStale(inflight: InflightBatchV1, ceilingMs?: number): boolean {
+    return this.claimAgeMs(inflight) > this.claimCeilingMs(inflight, ceilingMs);
+  }
+
+  private claimAgeMs(inflight: InflightBatchV1): number {
+    const claimedAt = Date.parse(inflight.claimedAt);
+    return Number.isFinite(claimedAt) ? Date.now() - claimedAt : Infinity;
+  }
+
+  private liveInflight(inflight: InflightBatchV1[] | undefined, ceilingMs?: number): InflightBatchV1[] {
     return (inflight ?? []).filter(c => !this.inflightIsStale(c, ceilingMs));
   }
 
+  /** Find a claim by id, verifying it has not expired and (optionally) is owned
+   * by the given owner. A dead pid alone does not disqualify: the owner may
+   * have crashed and resumed. Throws InvalidOptions otherwise. */
+  private liveClaim(inflight: InflightBatchV1[] | undefined, claimId: string, owner?: string): InflightBatchV1 {
+    const claim = (inflight ?? []).find(c => c.id === claimId);
+    if (!claim) throw new EventsClientError(EventsClientErrorCode.InvalidOptions, `InvalidOptions: unknown claim ${claimId}`);
+    if (owner !== undefined && claim.owner !== owner) {
+      throw new EventsClientError(EventsClientErrorCode.InvalidOptions, `InvalidOptions: claim ${claimId} owned by ${claim.owner}, not ${owner}`);
+    }
+    if (this.claimAgeStale(claim)) {
+      throw new EventsClientError(EventsClientErrorCode.InvalidOptions, `InvalidOptions: claim ${claimId} expired; re-claim`);
+    }
+    return claim;
+  }
+
   async claimPending(options: {owner: string; max: number; ceilingMs?: number; watchKey?: string}): Promise<PendingItemV1[]> {
-    const ceilingMs = options.ceilingMs ?? 10 * 60_000;
+    const ceilingMs = options.ceilingMs ?? StateStoreImpl.DEFAULT_CLAIM_CEILING_MS;
     return this.withLock(() => {
       this.validateCheckpointsLocked();
       this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
       this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
-      const live = this.liveInflight(this.pending.inflight, ceilingMs);
+      const live = this.liveInflight(this.pending.inflight);
       const claimed = new Set(live.flatMap(c => c.itemIds));
       const items = this.pending.items
         .filter(i => !claimed.has(i.id) && (options.watchKey === undefined || i.watchKey === options.watchKey))
@@ -435,6 +495,7 @@ class StateStoreImpl implements StateStore {
         pid: process.pid,
         itemIds: items.map(i => i.id),
         claimedAt: nowIso(this.now),
+        ceilingMs,
       };
       this.pending = {...this.pending, inflight: [...live, claim]};
       this.writePending();
@@ -442,16 +503,44 @@ class StateStoreImpl implements StateStore {
     });
   }
 
-  async renewClaim(owner: string): Promise<void> {
+  async releaseClaim(claimId: string): Promise<boolean> {
+    return this.withLock(() => {
+      this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
+      this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
+      const inflight = this.pending.inflight ?? [];
+      if (!inflight.some(c => c.id === claimId)) return false;
+      const next = inflight.filter(c => c.id !== claimId);
+      this.pending = next.length ? {...this.pending, inflight: next} : (({inflight: _i, ...rest}: any) => rest)(this.pending);
+      this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
+      this.writePending();
+      return true;
+    });
+  }
+
+  async renewClaim(owner: string, claimId?: string, ceilingMs?: number): Promise<void> {
     await this.withLock(() => {
       this.validateCheckpointsLocked();
       this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
+      this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
       const inflight = this.pending.inflight ?? [];
+      const now = nowIso(this.now);
+      if (claimId !== undefined) {
+        // Fenced renew: the named claim must exist, belong to the caller, and
+        // still be live. The pid is adopted so a resumed claim is not stuck
+        // behind a dead pid.
+        const claim = this.liveClaim(inflight, claimId, owner);
+        const next = inflight.map(c => c.id === claim.id ? {...c, claimedAt: now, pid: process.pid} : c);
+        this.pending = {...this.pending, inflight: next};
+        this.writePending();
+        return;
+      }
       let changed = false;
       const next = inflight.map(c => {
-        if (c.owner !== owner) return c;
+        // Renew what has not expired; a dead pid is adopted, not a reason to
+        // skip (crash-resume keeps the lease alive under the new pid).
+        if (c.owner !== owner || this.claimAgeStale(c, ceilingMs)) return c;
         changed = true;
-        return {...c, claimedAt: nowIso(this.now)};
+        return {...c, claimedAt: now, pid: process.pid};
       });
       if (changed) {
         this.pending = {...this.pending, inflight: next};
@@ -460,38 +549,132 @@ class StateStoreImpl implements StateStore {
     });
   }
 
-  async acknowledgePending(itemIds: readonly string[]): Promise<void> {
+  async acknowledgePending(itemIds: readonly string[], options?: {claimId?: string; owner?: string}): Promise<void> {
     const drop = new Set(itemIds);
     await this.withLock(() => {
       this.validateCheckpointsLocked();
       this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
-      this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
-      this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
-      let cursorChanged = false;
-      for (const item of this.pending.items) {
-        if (!drop.has(item.id)) continue;
-        if (item.cursor === undefined) continue;
-        const seq = typeof item.seq === 'number' ? item.seq : 0;
-        const curSeq = this.cursors.cursors[item.watchKey]?.seq ?? -1;
-        if (seq > curSeq) {
-          this.cursors.cursors[item.watchKey] = {cursor: item.cursor ?? null, seq};
-          cursorChanged = true;
+      if (options?.claimId !== undefined) {
+        const claim = this.liveClaim(this.pending.inflight, options.claimId, options.owner);
+        for (const id of drop) {
+          if (!claim.itemIds.includes(id)) {
+            throw new EventsClientError(EventsClientErrorCode.InvalidOptions, `InvalidOptions: item ${id} is not covered by claim ${claim.id}`);
+          }
         }
       }
-      if (cursorChanged) this.writeCursors();
-      this.pending.items = this.pending.items.filter(i => !drop.has(i.id));
-      if (this.pending.inflight?.length) {
-        const nextInflight = this.pending.inflight
-          .map(c => ({...c, itemIds: c.itemIds.filter(id => !drop.has(id))}))
-          .filter(c => c.itemIds.length > 0);
-        if (nextInflight.length) this.pending = {...this.pending, inflight: nextInflight};
-        else delete (this.pending as any).inflight;
+      this.dropItemsLocked(drop);
+    });
+  }
+
+  async acknowledgeClaim(claimId: string, options?: {itemIds?: readonly string[]; owner?: string}): Promise<void> {
+    await this.withLock(() => {
+      this.validateCheckpointsLocked();
+      this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
+      const claim = this.liveClaim(this.pending.inflight, claimId, options?.owner);
+      const drop = new Set(options?.itemIds ?? claim.itemIds);
+      for (const id of drop) {
+        if (!claim.itemIds.includes(id)) {
+          throw new EventsClientError(EventsClientErrorCode.InvalidOptions, `InvalidOptions: item ${id} is not covered by claim ${claim.id}`);
+        }
       }
-      this.pending.nextSeq = this.nextSeq;
+      this.dropItemsLocked(drop);
+    });
+  }
+
+  /** Remove acked items, roll cursors forward by seq, and prune them from every claim. Caller holds the lock. */
+  private dropItemsLocked(drop: Set<string>): void {
+    this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
+    this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
+    let cursorChanged = false;
+    for (const item of this.pending.items) {
+      if (!drop.has(item.id)) continue;
+      if (item.cursor === undefined) continue;
+      const seq = typeof item.seq === 'number' ? item.seq : 0;
+      const curSeq = this.cursors.cursors[item.watchKey]?.seq ?? -1;
+      if (seq > curSeq) {
+        this.cursors.cursors[item.watchKey] = {cursor: item.cursor ?? null, seq};
+        cursorChanged = true;
+      }
+    }
+    if (cursorChanged) this.writeCursors();
+    this.pending.items = this.pending.items.filter(i => !drop.has(i.id));
+    if (this.pending.inflight?.length) {
+      const nextInflight = this.pending.inflight
+        .map(c => ({...c, itemIds: c.itemIds.filter(id => !drop.has(id))}))
+        .filter(c => c.itemIds.length > 0);
+      if (nextInflight.length) this.pending = {...this.pending, inflight: nextInflight};
+      else delete (this.pending as any).inflight;
+    }
+    this.pending.nextSeq = this.nextSeq;
+    this.writePending();
+  }
+
+  /**
+   * Compare-and-set a session id onto a claim (delivery session binding).
+   * Returns true when bound now or already bound to the same session, false
+   * when the claim is bound to another one. Throws on an unknown claim id.
+   */
+  async bindClaimSession(claimId: string, sessionId: string): Promise<boolean> {
+    return this.withLock(() => {
+      this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
+      const inflight = this.pending.inflight ?? [];
+      const idx = inflight.findIndex(c => c.id === claimId);
+      if (idx < 0) {
+        throw new EventsClientError(EventsClientErrorCode.InvalidOptions, `InvalidOptions: unknown claim ${claimId}`);
+      }
+      const claim = inflight[idx]!;
+      if (claim.sessionID !== undefined) return claim.sessionID === sessionId;
+      const next = inflight.slice();
+      next[idx] = {...claim, sessionID: sessionId};
+      this.pending = {...this.pending, inflight: next};
+      this.writePending();
+      return true;
+    });
+  }
+
+  /**
+   * Replace the whole pending list under the store lock (one-time adoption or
+   * repair; steady-state delivery must use storeBeforeAck/acknowledgePending
+   * so seen/cursor/claim invariants hold). Refuses while any live claim
+   * exists: release or ack first. Kept numeric seqs are honored, others are
+   * allocated; nextSeq is recomputed so it stays monotonic.
+   */
+  async replacePendingItems(items: PendingItemV1[]): Promise<void> {
+    await this.withLock(() => {
+      this.validateCheckpointsLocked();
+      const parsed = asPending({v: 1, items});
+      const current = readJsonFile(this.paths.pending, {parse: asPending});
+      const live = this.liveInflight(current?.inflight);
+      if (live.length > 0) {
+        throw new EventsClientError(EventsClientErrorCode.InvalidOptions, 'InvalidOptions: cannot replace pending items while a claim is live');
+      }
+      const maxSeen = Math.max(-1, ...parsed.items.map(i => typeof i.seq === 'number' && Number.isFinite(i.seq) ? i.seq : -1));
+      const base = Math.max(this.nextSeq, this.computeNextSeq(current ?? {v: 1, items: []}), maxSeen + 1);
+      let next = base;
+      const withSeq = parsed.items.map(item => {
+        if (typeof item.seq === 'number' && Number.isFinite(item.seq) && item.seq >= 0) return item;
+        return {...item, seq: next++};
+      });
+      if (withSeq.length > this.limits.maxPendingItems) {
+        throw limitExceeded('maxPendingItems', this.limits.maxPendingItems, {retryable: true});
+      }
+      if (pendingSizeBytes(withSeq) > this.limits.maxPendingBytes) {
+        throw limitExceeded('maxPendingBytes', this.limits.maxPendingBytes, {retryable: true});
+      }
+      this.nextSeq = Math.max(next, this.computeNextSeq({v: 1, items: withSeq}));
+      this.pending = {v: 1, items: withSeq, nextSeq: this.nextSeq};
       this.writePending();
     });
   }
 
+  /** Replace the watches.json overrides map under the store lock. */
+  async saveWatchOverrides(overrides: Record<string, string>): Promise<void> {
+    await this.withLock(() => {
+      this.watches = readJsonFile(this.paths.watches, {parse: asWatches}) ?? {v: 1, watches: []};
+      this.watches = {v: 1, watches: this.watches.watches, overrides: {...overrides}};
+      this.writeWatches();
+    });
+  }
   async reloadCheckpoints(): Promise<void> { await this.withLock(() => { this.reloadCheckpointsLocked(); }); }
   async lockCheckpoints(): Promise<() => void> { const h = await acquireStateLock(this.paths.lock, this.lockOpts); return () => h.release(); }
   async flushCheckpoints(): Promise<void> {

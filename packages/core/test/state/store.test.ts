@@ -334,25 +334,32 @@ describe('StateStore', () => {
     expect(d).toEqual([]);
   });
 
-  it('renewClaim keeps long-lived claim from ceiling expiry', async () => {
+  it('renewClaim keeps a long-lived claim from ceiling expiry, but not after it lapses', async () => {
     const dir = tempDir();
     const store = openStateStore({seatDir: dir, adapter: 'pi'});
     await store.initialize();
     await store.storeBeforeAck({watchKey:'w1',seenEventId:'e1',cursor:'c1',observation:{type:'event',event:{eventId:'e1',name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}}});
     const claimed = await store.claimPending({owner:'A', max:1, ceilingMs:10*60_000});
     expect(claimed.map(i=>i.id)).toEqual(['event:["w1","e1"]']);
-    // age it past ceiling but pid still alive
+    // Age it near but inside the ceiling, then renew: the lease extends.
     const paths = statePaths(storeDirForSeat(dir));
     const pending = JSON.parse(readFileSync(paths.pending, 'utf8'));
-    pending.inflight[0].claimedAt = new Date(Date.now() - 11*60_000).toISOString();
+    pending.inflight[0].claimedAt = new Date(Date.now() - 9*60_000).toISOString();
     writeFileSync(paths.pending, JSON.stringify(pending)+'\n');
-    // without renew, another claimer could take it because of ceiling - but renew first
     const store2 = openStateStore({seatDir: dir, adapter: 'pi'});
     await store2.initialize();
-    // simulate renew by owner A (same pid in this process) by rewriting claimedAt
     await store2.renewClaim('A');
+    // A fresh claim cannot take items of a live renewed claim.
     const other = await store2.claimPending({owner:'B', max:1, ceilingMs:10*60_000});
     expect(other).toEqual([]);
+    // Renewing a lapsed claim is a no-op: the items become reclaimable.
+    const pending2 = JSON.parse(readFileSync(paths.pending, 'utf8'));
+    pending2.inflight[0].claimedAt = new Date(Date.now() - 11*60_000).toISOString();
+    writeFileSync(paths.pending, JSON.stringify(pending2)+'\n');
+    const store3 = openStateStore({seatDir: dir, adapter: 'pi'});
+    await store3.initialize();
+    await store3.renewClaim('A');
+    expect(await store3.claimPending({owner:'B', max:1, ceilingMs:10*60_000})).toHaveLength(1);
   });
 });
 
@@ -480,5 +487,160 @@ describe('per-subscription eventId dedupe (bd-k6cfk item 1)', () => {
     const raw = JSON.parse(readFileSync(statePaths(storeDirForSeat(dir)).seen, 'utf8'));
     expect(raw.ids).toContain('["w1","e-new"]');
     expect(raw.ids).not.toContain('e-new');
+  });
+});
+
+describe('claim fencing and release (core review C1/C2)', () => {
+  const evt = (id: string) => ({type: 'event' as const, event: {eventId: id, name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}});
+  async function seeded(dir: string, ids: string[]) {
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
+    await store.initialize();
+    for (const [i, id] of ids.entries()) {
+      await store.storeBeforeAck({watchKey: 'w1', seenEventId: id, cursor: `c${i}`, observation: evt(id)});
+    }
+    return store;
+  }
+
+  it('releaseClaim frees claimed items without dropping them', async () => {
+    const dir = tempDir();
+    const store = await seeded(dir, ['e1']);
+    const claimed = await store.claimPending({owner: 'A', max: 10});
+    expect(claimed).toHaveLength(1);
+    expect(await store.claimPending({owner: 'B', max: 10})).toHaveLength(0);
+    expect(await store.releaseClaim('no-such-claim')).toBe(false);
+    const claimId = store.readPending().inflight![0]!.id;
+    expect(await store.releaseClaim(claimId)).toBe(true);
+    expect(await store.releaseClaim(claimId)).toBe(false);
+    // Items are still pending and claimable again: nothing was lost.
+    expect(store.readPending().items).toHaveLength(1);
+    expect(await store.claimPending({owner: 'B', max: 10})).toHaveLength(1);
+  });
+
+  it('acknowledgeClaim requires a live claim covering the items', async () => {
+    const dir = tempDir();
+    const store = await seeded(dir, ['e1', 'e2']);
+    await expect(store.acknowledgeClaim('claim-missing')).rejects.toMatchObject({code: 'INVALID_OPTIONS'});
+    const [a] = await store.claimPending({owner: 'A', max: 1});
+    const claimId = store.readPending().inflight!.find(c => c.owner === 'A')!.id;
+    // Wrong owner is rejected.
+    await expect(store.acknowledgeClaim(claimId, {owner: 'B'})).rejects.toMatchObject({code: 'INVALID_OPTIONS'});
+    // Item outside the claim is rejected; nothing is dropped.
+    await expect(store.acknowledgeClaim(claimId, {owner: 'A', itemIds: ['event:["w1","e2"]']})).rejects.toMatchObject({code: 'INVALID_OPTIONS'});
+    expect(store.readPending().items).toHaveLength(2);
+    // The covered item acks and clears a fully-consumed claim.
+    await store.acknowledgeClaim(claimId, {owner: 'A', itemIds: [a!.id]});
+    expect(store.readPending().items.map(i => i.id)).toEqual(['event:["w1","e2"]']);
+    expect(store.readPending().inflight ?? []).toEqual([]);
+  });
+
+  it('stale claims cannot be renewed or acked: re-claim instead', async () => {
+    const dir = tempDir();
+    const store = await seeded(dir, ['e1']);
+    await store.claimPending({owner: 'A', max: 1, ceilingMs: 50});
+    const claimId = store.readPending().inflight![0]!.id;
+    await new Promise(r => setTimeout(r, 80));
+    await expect(store.renewClaim('A', claimId)).rejects.toMatchObject({code: 'INVALID_OPTIONS'});
+    await expect(store.acknowledgeClaim(claimId, {owner: 'A'})).rejects.toMatchObject({code: 'INVALID_OPTIONS'});
+    // The items are still pending and claimable under a fresh claim.
+    expect(store.readPending().items).toHaveLength(1);
+    expect(await store.claimPending({owner: 'B', max: 10})).toHaveLength(1);
+  });
+
+  it('renewClaim adopts the caller pid (crashed owner resumes live)', async () => {
+    const dir = tempDir();
+    const store = await seeded(dir, ['e1']);
+    await store.claimPending({owner: 'A', max: 1});
+    const paths = statePaths(storeDirForSeat(dir));
+    const pending = JSON.parse(readFileSync(paths.pending, 'utf8'));
+    pending.inflight[0].pid = 99999999; // owner died, claim still within ceiling
+    pending.inflight[0].claimedAt = new Date().toISOString();
+    writeFileSync(paths.pending, JSON.stringify(pending) + '\n');
+    const claimId = pending.inflight[0].id;
+    await store.renewClaim('A', claimId);
+    const after = store.readPending().inflight!.find(c => c.id === claimId)!;
+    expect(after.pid).toBe(process.pid);
+  });
+});
+
+describe('typed store errors (core review C5)', () => {
+  it('lock timeout carries a STATE_LOCK_TIMEOUT code (message preserved)', async () => {
+    const dir = tempDir();
+    const lockPath = join(dir, 'locks', 'state.lock');
+    const h = await acquireStateLock(lockPath, {timeoutMs: 200, pollMs: 10});
+    try {
+      await expect(acquireStateLock(lockPath, {timeoutMs: 50, pollMs: 10})).rejects.toMatchObject({
+        code: 'STATE_LOCK_TIMEOUT',
+        message: expect.stringContaining('StateLockTimeout'),
+      });
+    } finally { h.release(); }
+  });
+
+  it('pending bounds carry retryable LIMIT_EXCEEDED', async () => {
+    const dir = tempDir();
+    const store = openStateStore({seatDir: dir, adapter: 'pi', limits: {maxPendingItems: 1}});
+    await store.initialize();
+    const obs = (id: string) => ({type: 'event' as const, event: {eventId: id, name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}});
+    await store.storeBeforeAck({watchKey: 'w1', seenEventId: 'e1', observation: obs('e1')});
+    await expect(store.storeBeforeAck({watchKey: 'w1', seenEventId: 'e2', observation: obs('e2')})).rejects.toMatchObject({
+      code: 'LIMIT_EXCEEDED',
+      retryable: true,
+    });
+  });
+
+  it('corrupt v1 files carry INVALID_STATE', async () => {
+    const dir = tempDir();
+    mkdirSync(storeDirForSeat(dir), {recursive: true});
+    writeFileSync(join(storeDirForSeat(dir), 'seen.json'), '{ corrupt\n');
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
+    await expect(store.initialize()).rejects.toMatchObject({code: 'INVALID_STATE'});
+  });
+});
+
+describe('core pending rewrite and claim session binding (core review C9)', () => {
+  const evt = (id: string) => ({type: 'event' as const, event: {eventId: id, name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}});
+
+  it('bindClaimSession compare-and-sets the session id', async () => {
+    const dir = tempDir();
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
+    await store.initialize();
+    await store.storeBeforeAck({watchKey: 'w1', seenEventId: 'e1', observation: evt('e1')});
+    await expect(store.bindClaimSession('claim-missing', 's1')).rejects.toMatchObject({code: 'INVALID_OPTIONS'});
+    const [item] = await store.claimPending({owner: 'A', max: 1});
+    const claimId = store.readPending().inflight![0]!.id;
+    expect(await store.bindClaimSession(claimId, 's1')).toBe(true);
+    expect(await store.bindClaimSession(claimId, 's1')).toBe(true);
+    expect(await store.bindClaimSession(claimId, 's2')).toBe(false);
+    expect(item).toBeDefined();
+  });
+
+  it('replacePendingItems swaps the queue and refuses live claims', async () => {
+    const dir = tempDir();
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
+    await store.initialize();
+    await store.storeBeforeAck({watchKey: 'w1', seenEventId: 'e1', observation: evt('e1')});
+    await store.claimPending({owner: 'A', max: 10});
+    await expect(store.replacePendingItems([])).rejects.toMatchObject({code: 'INVALID_OPTIONS'});
+    await store.acknowledgePending(['event:["w1","e1"]']);
+    await store.replacePendingItems([{
+      id: 'event:["w1","e9"]', watchKey: 'w1',
+      observation: evt('e9'), enqueuedAt: new Date().toISOString(),
+    }]);
+    expect(store.readPending().items.map(i => i.id)).toEqual(['event:["w1","e9"]']);
+    // Delivered through the normal path afterwards.
+    const claimed = await store.claimPending({owner: 'B', max: 10});
+    expect(claimed.map(i => i.id)).toEqual(['event:["w1","e9"]']);
+    await store.acknowledgePending(claimed.map(i => i.id));
+    expect(store.readPending().items).toHaveLength(0);
+  });
+
+  it('saveWatchOverrides replaces the overrides map', async () => {
+    const dir = tempDir();
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
+    await store.initialize();
+    await store.saveWatch({id: 'w1', server: 's', name: 'n', arguments: {}, mode: 'poll', phase: 'active', status: 'active'} as any);
+    await store.saveWatchOverrides({cfg1: 'w1'});
+    expect(store.readWatches().overrides).toEqual({cfg1: 'w1'});
+    await store.saveWatchOverrides({cfg2: 'w1'});
+    expect(store.readWatches().overrides).toEqual({cfg2: 'w1'});
   });
 });

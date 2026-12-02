@@ -119,6 +119,9 @@ export interface InflightBatchV1 {
   owner: string;
   pid: number;
   claimedAt: string;
+  /** Staleness ceiling for this claim in ms (default 10 min). Stored per claim
+   * so renew/ack judge liveness by the same ceiling the claim was taken with. */
+  ceilingMs?: number;
   watchKey?: string;
   cursor?: string | null;
   sessionID?: string;
