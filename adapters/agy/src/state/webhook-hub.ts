@@ -32,7 +32,7 @@ function isProcessAlive(pid: number): boolean {
  * standbys retry binding to take over on holder exit.
  */
 export class WebhookHub {
-  private server?: Server;
+  private server: Server | undefined;
   private retry?: NodeJS.Timeout;
   private entry?: string;
   private starting?: Promise<void>;

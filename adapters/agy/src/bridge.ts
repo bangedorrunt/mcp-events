@@ -34,23 +34,23 @@ const ipc = new IpcServer(resolveSocketPath(dataDir), async (method, params, sig
   switch (method) {
     case 'register_session':
       return bridge.registerSession(conversationId, {
-        workspacePaths: Array.isArray(params.workspacePaths) ? params.workspacePaths as string[] : undefined,
-        cwd: typeof params.cwd === 'string' ? params.cwd : undefined,
+        ...(Array.isArray(params.workspacePaths) ? {workspacePaths: params.workspacePaths as string[]} : {}),
+        ...(typeof params.cwd === 'string' ? {cwd: params.cwd} : {}),
         resetContinuations: true,
       });
     case 'hook_drain':
       return bridge.hookDrain(conversationId, {
-        hookEvent: typeof params.hookEvent === 'string' ? params.hookEvent : undefined,
+        ...(typeof params.hookEvent === 'string' ? {hookEvent: params.hookEvent} : {}),
         continuationActive: params.continuationActive === true,
-        workspacePaths: Array.isArray(params.workspacePaths) ? params.workspacePaths as string[] : undefined,
-        cwd: typeof params.cwd === 'string' ? params.cwd : undefined,
+        ...(Array.isArray(params.workspacePaths) ? {workspacePaths: params.workspacePaths as string[]} : {}),
+        ...(typeof params.cwd === 'string' ? {cwd: params.cwd} : {}),
       });
     case 'relay_next':
       return bridge.relayNext({
-        conversationId: typeof params.conversationId === 'string' && params.conversationId.trim()
-          ? params.conversationId.trim()
-          : undefined,
-        waitMs: typeof params.waitMs === 'number' ? params.waitMs : undefined,
+        ...(typeof params.conversationId === 'string' && params.conversationId.trim()
+          ? {conversationId: params.conversationId.trim()}
+          : {}),
+        ...(typeof params.waitMs === 'number' ? {waitMs: params.waitMs} : {}),
       }, signal);
     case 'relay_ack': {
       if (typeof params.batchId !== 'string' || !params.batchId) {

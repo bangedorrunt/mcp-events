@@ -103,18 +103,18 @@ export class Delivery {
   private readonly scope: string;
   private readonly coalesceMs: number;
   private readonly resolvePayload: PayloadResolver;
-  private readonly onChange?: () => void;
+  private readonly onChange: (() => void) | undefined;
   private readonly owner: string;
   private readonly claimCeilingMs: number;
   private held: HeldItem[] = [];
-  private offered?: Batch;
+  private offered: Batch | undefined;
   private readonly claimed = new Map<string, Batch>();
   private readonly waiters = new Set<() => void>();
   private readonly notices: string[] = [];
   private parkedWaiters = 0;
   private closed = false;
   private tail: Promise<void> = Promise.resolve();
-  private renewalTimer?: NodeJS.Timeout;
+  private renewalTimer: NodeJS.Timeout | undefined;
 
   constructor(private readonly state: SessionState, options: DeliveryOptions = {}) {
     this.scope = options.scope ?? 'default';

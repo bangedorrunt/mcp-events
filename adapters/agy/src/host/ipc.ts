@@ -137,9 +137,9 @@ function unlinkSocketIfPosix(socketPath: string, expectedIno?: number) {
 }
 
 export class IpcServer {
-  private server?: Server;
+  private server: Server | undefined;
   private readonly sockets = new Set<Socket>();
-  private boundIno?: number;
+  private boundIno: number | undefined;
   private closed = false;
 
   constructor(

@@ -77,7 +77,7 @@ export type StatusSnapshot = {
 };
 
 type Failure = 'connection failed' | 'could not start' | 'unsupported schema' | 'failed';
-type ConfiguredWatch = Omit<WatchConfig, 'mode'> & {mode?: DeliveryMode};
+type ConfiguredWatch = Omit<WatchConfig, 'mode'> & {mode?: DeliveryMode | undefined};
 
 type SessionWatch = {
   id: string;
@@ -85,21 +85,21 @@ type SessionWatch = {
   name: string;
   mode?: DeliveryMode;
   options: ConfiguredWatch;
-  definition?: WatchDefinition;
+  definition?: WatchDefinition | undefined;
   lifecycle: Promise<void>;
   armExpiry?: () => void;
   timer?: NodeJS.Timeout;
   accepting?: boolean;
   stopped?: boolean;
-  checkpointCursor?: string | null;
-  warning?: string;
+  checkpointCursor?: (string | null) | undefined;
+  warning?: string | undefined;
   watch?: Watch;
   start?: () => Promise<void>;
-  starting?: Promise<void>;
-  failure?: Failure;
-  diagnostic?: string;
-  sourceDiagnostic?: string;
-  webhookDiagnostic?: string;
+  starting?: Promise<void> | undefined;
+  failure?: Failure | undefined;
+  diagnostic?: string | undefined;
+  sourceDiagnostic?: string | undefined;
+  webhookDiagnostic?: string | undefined;
 };
 
 type Connection = {
@@ -201,10 +201,10 @@ export class ConversationWatchManager {
   private readonly config: EventsConfig;
   private readonly clients = new Map<string, Connection>();
   readonly watches = new Map<string, SessionWatch>();
-  private receiver?: ReturnType<typeof createReceiver>;
-  private receiverPromise?: Promise<void>;
-  private hub?: WebhookHub;
-  private stopping?: Promise<void>;
+  private receiver: ReturnType<typeof createReceiver> | undefined;
+  private receiverPromise: Promise<void> | undefined;
+  private hub: WebhookHub | undefined;
+  private stopping: Promise<void> | undefined;
   private seatMode = false;
   closed = false;
 
@@ -260,7 +260,7 @@ export class ConversationWatchManager {
     if (existsSync(mine)) return;
     let entries: string[];
     try { entries = readdirSync(directory); } catch { return; }
-    const scored: Array<{dir: string; sig?: string; progress: number; mtimeMs: number}> = [];
+    const scored: Array<{dir: string; sig: string | undefined; progress: number; mtimeMs: number}> = [];
     for (const name of entries) {
       if (!name.endsWith('.seat') || name.endsWith('.adopted')) continue;
       const full = join(directory, name);
@@ -337,7 +337,7 @@ export class ConversationWatchManager {
     cursors: z.record(z.string(), z.unknown()).optional(),
   }).catchall(z.unknown());
 
-  private scoreSeatDir(dir: string): {dir: string; sig?: string; progress: number; mtimeMs: number} | null {
+  private scoreSeatDir(dir: string): {dir: string; sig: string | undefined; progress: number; mtimeMs: number} | null {
     const watchesPath = this.seatStoreFile(dir, 'watches.json');
     if (!watchesPath) return null;
     let watchList: Array<{server?: unknown; name?: unknown; arguments?: unknown; mode?: unknown}>;
@@ -405,9 +405,9 @@ export class ConversationWatchManager {
       host: settings.host,
       port: settings.port,
       maxBodyBytes: settings.maxBodyBytes,
-      tls,
+      ...(tls !== undefined ? {tls} : {}),
       registry: join(this.options.stateRoot, 'webhooks', sha256(`${settings.host}:${settings.port}`).slice(0, 16)),
-      log: this.options.log,
+      ...(this.options.log !== undefined ? {log: this.options.log} : {}),
     });
     this.hub = hub;
     this.receiver = receiver;
@@ -439,7 +439,7 @@ export class ConversationWatchManager {
   private identity(watch: {
     id: string;
     server: string;
-    mode?: DeliveryMode;
+    mode?: DeliveryMode | undefined;
     name: string;
     arguments: Record<string, unknown>;
   }) {
@@ -463,9 +463,15 @@ export class ConversationWatchManager {
     if (existing) return existing;
     this.ensureWebhookReceiver();
     const baseDirectory = dirname(this.options.configPath);
+    const receiver = this.receiver;
+    const {randomSource, ...clientRest} = this.config.client;
     const client = new EventsClient(
       new EventsWire(() => createTransport(this.config.servers[server]!, baseDirectory)),
-      {...this.config.client, webhookReceiver: this.receiver},
+      {
+        ...clientRest,
+        ...(randomSource !== undefined ? {randomSource} : {}),
+        ...(receiver !== undefined ? {webhookReceiver: receiver} : {}),
+      },
     );
     const ready = client.connect().then(() => {
       void client.catalogUpdates?.closed.catch(() => {
@@ -498,7 +504,7 @@ export class ConversationWatchManager {
     return [...this.watches].find(([, entry]) => {
       if (!this.isRunning(entry)) return false;
       const mode = entry.mode ?? entry.options.mode;
-      return this.subscriptionKey({server: entry.server, name: entry.name, arguments: entry.options.arguments, mode}) === targetKey;
+      return this.subscriptionKey({server: entry.server, name: entry.name, arguments: entry.options.arguments, ...(mode !== undefined ? {mode} : {})}) === targetKey;
     });
   }
 
@@ -507,13 +513,16 @@ export class ConversationWatchManager {
   }
 
   private async retainKeys(): Promise<void> {
-    const keys = [...this.watches].map(([id, entry]) => this.identity({
-      id,
-      server: entry.server,
-      mode: entry.mode ?? entry.options.mode,
-      name: entry.name,
-      arguments: entry.options.arguments,
-    }));
+    const keys = [...this.watches].map(([id, entry]) => {
+      const mode = entry.mode ?? entry.options.mode;
+      return this.identity({
+        id,
+        server: entry.server,
+        ...(mode !== undefined ? {mode} : {}),
+        name: entry.name,
+        arguments: entry.options.arguments,
+      });
+    });
     await this.state.retainCursors(keys);
     await this.state.retainWebhookIdentities(keys);
   }
@@ -695,7 +704,7 @@ export class ConversationWatchManager {
       id: configured.id,
       server: configured.server,
       name: configured.name,
-      mode: configured.mode,
+      ...(configured.mode !== undefined ? {mode: configured.mode} : {}),
       options: configured,
       definition,
       lifecycle: Promise.resolve(),
@@ -1075,7 +1084,7 @@ export class ConversationWatchManager {
         const oldKey = this.identity({
           id: old.id,
           server: old.server,
-          mode: old.mode ?? old.options.mode,
+          ...((old.mode ?? old.options.mode) !== undefined ? {mode: (old.mode ?? old.options.mode) as DeliveryMode} : {}),
           name: old.name,
           arguments: old.options.arguments,
         });
@@ -1114,11 +1123,11 @@ export class ConversationWatchManager {
       server: definition.server,
       name: definition.name,
       arguments: definition.arguments,
-      mode: definition.mode,
-      payload: definition.payload,
+      ...(definition.mode !== undefined ? {mode: definition.mode} : {}),
+      ...(definition.payload !== undefined ? {payload: definition.payload} : {}),
       maxEvents: definition.maxEvents ?? 50,
-      maxAgeMs: definition.maxAgeMs,
-      ttlMs: definition.ttlMs,
+      ...(definition.maxAgeMs !== undefined ? {maxAgeMs: definition.maxAgeMs} : {}),
+      ...(definition.ttlMs !== undefined ? {ttlMs: definition.ttlMs} : {}),
     };
   }
 
@@ -1163,7 +1172,7 @@ export class ConversationWatchManager {
         server: entry.server,
         name: entry.name,
         arguments: entry.options.arguments,
-        mode: entry.mode ?? entry.options.mode,
+        ...((entry.mode ?? entry.options.mode) !== undefined ? {mode: (entry.mode ?? entry.options.mode) as DeliveryMode} : {}),
       });
       if (defaults.some(configured => {
         const defaultEntry = this.watches.get(configured.id);
@@ -1171,7 +1180,7 @@ export class ConversationWatchManager {
           server: configured.server,
           name: configured.name,
           arguments: configured.arguments,
-          mode: defaultEntry?.mode ?? configured.mode,
+          ...((defaultEntry?.mode ?? configured.mode) !== undefined ? {mode: (defaultEntry?.mode ?? configured.mode) as DeliveryMode} : {}),
         }) === entryKey;
       })) {
         entry.failure = 'could not start';
@@ -1293,8 +1302,8 @@ type ConversationRecord = {
   workspacePaths: string[];
   cwd?: string;
   configPath?: string;
-  manager?: ConversationWatchManager;
-  failure?: string;
+  manager?: ConversationWatchManager | undefined;
+  failure?: string | undefined;
   opened: boolean;
   opening: Promise<void>;
   postInvocationContinuations: number;
@@ -1351,10 +1360,10 @@ export class BridgeManager {
 
   private resolveFor(record: ConversationRecord) {
     return resolveConfigPath({
-      envConfig: this.options.envConfig,
+      ...(this.options.envConfig !== undefined ? {envConfig: this.options.envConfig} : {}),
       workspacePaths: record.workspacePaths,
-      cwd: record.cwd,
-      homeDir: this.options.homeDir,
+      ...(record.cwd !== undefined ? {cwd: record.cwd} : {}),
+      ...(this.options.homeDir !== undefined ? {homeDir: this.options.homeDir} : {}),
     });
   }
 
@@ -1392,9 +1401,9 @@ export class BridgeManager {
         configPath: resolved.path,
         stateRoot: this.stateRoot,
         protectedStateBases,
-        log: this.options.log,
+        ...(this.options.log !== undefined ? {log: this.options.log} : {}),
         onChange: () => this.notifyChange(),
-        inboxLimits: this.options.inboxLimits,
+        ...(this.options.inboxLimits !== undefined ? {inboxLimits: this.options.inboxLimits} : {}),
       });
     } catch (error) {
       record.failure = `MCP Events could not start. ${failureDiagnostic(error)} Config: ${resolved.path}`;
@@ -1556,8 +1565,8 @@ export class BridgeManager {
     const record = this.recordFor(conversationId);
     if (params.workspacePaths?.length || params.cwd) {
       await this.registerSession(conversationId, {
-        workspacePaths: params.workspacePaths,
-        cwd: params.cwd,
+        ...(params.workspacePaths !== undefined ? {workspacePaths: params.workspacePaths} : {}),
+        ...(params.cwd !== undefined ? {cwd: params.cwd} : {}),
         resetContinuations: false,
       });
     }

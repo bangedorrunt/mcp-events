@@ -66,7 +66,7 @@ export async function checkConversationIdle(
       'x-antigravity-csrf-token': csrfToken,
     },
     body: JSON.stringify({conversationId}),
-    signal,
+    ...(signal !== undefined ? {signal} : {}),
   });
   if (!response.ok) return false;
   const payload = await response.json() as {state?: {runState?: string}};
@@ -101,7 +101,7 @@ export async function relayOnce(
     socketPath,
     'relay_next',
     {waitMs},
-    {timeoutMs: waitMs + 5000, signal},
+    {timeoutMs: waitMs + 5000, ...(signal !== undefined ? {signal} : {})},
   );
   if (!next.batch || !next.conversationId) return 'empty';
 
@@ -119,7 +119,7 @@ export async function relayOnce(
       conversationId,
       batchId: batch.batchId,
       delivered: false,
-    }, {timeoutMs: 3000, signal}).catch(() => {});
+    }, {timeoutMs: 3000, ...(signal !== undefined ? {signal} : {})}).catch(() => {});
     return 'deferred';
   }
 
@@ -134,7 +134,7 @@ export async function relayOnce(
     conversationId,
     batchId: batch.batchId,
     delivered,
-  }, {timeoutMs: 3000, signal}).catch(() => {});
+  }, {timeoutMs: 3000, ...(signal !== undefined ? {signal} : {})}).catch(() => {});
 
   return delivered ? 'delivered' : 'failed';
 }

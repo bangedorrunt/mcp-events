@@ -136,7 +136,7 @@ export class SessionState {
   private persistence: 'memory' | 'persistent' | 'degraded';
   private persistenceWarning?: PersistenceWarning;
   private readonly onWarning?: SessionStateOptions['onWarning'];
-  private readonly seatDir?: string;
+  private readonly seatDir: string | undefined;
   private readonly limits: {maxItems: number; maxBytes: number};
   private initialized = false;
   private initPromise?: Promise<void>;

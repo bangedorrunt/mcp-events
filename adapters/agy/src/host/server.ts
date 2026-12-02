@@ -163,10 +163,10 @@ function parseWatchInput(args: Record<string, unknown>): WatchInput {
     server,
     name,
     arguments: asObject(args.arguments),
-    mode: mode as DeliveryMode | undefined,
-    durationMs: durationMs as number | undefined,
-    expiresAt: expiresAt as number | undefined,
-    payload: payload as PayloadMode | undefined,
+    ...(mode !== undefined ? {mode: mode as DeliveryMode} : {}),
+    ...(durationMs !== undefined ? {durationMs: durationMs as number} : {}),
+    ...(expiresAt !== undefined ? {expiresAt: expiresAt as number} : {}),
+    ...(payload !== undefined ? {payload: payload as PayloadMode} : {}),
   };
 }
 
@@ -198,7 +198,8 @@ export function createServer(bridge: BridgeManager) {
       switch (request.params.name) {
         case 'discover_events': {
           const targetServer = typeof args.server === 'string' && args.server.trim() ? args.server : undefined;
-          return asText(await bridge.discover(conversationId, {server: targetServer}));
+          const discoverOpts = targetServer !== undefined ? {server: targetServer} : {};
+          return asText(await bridge.discover(conversationId, discoverOpts));
         }
         case 'start_watch': {
           return asText(await bridge.start(conversationId, parseWatchInput(args)));
@@ -213,7 +214,8 @@ export function createServer(bridge: BridgeManager) {
         case 'stop_watch': {
           const id = typeof args.id === 'string' && args.id.trim() ? args.id : undefined;
           if (args.id !== undefined && id === undefined) throw new ToolError('id must be a non-empty string when provided.');
-          return asText(await bridge.stop(conversationId, {id}));
+          const stopOpts = id !== undefined ? {id} : {};
+          return asText(await bridge.stop(conversationId, stopOpts));
         }
         case 'restart_watch': {
           if (typeof args.id !== 'string' || !args.id.trim()) throw new ToolError('id is required.');

@@ -4,7 +4,6 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {z} from 'zod';
 import {isProcessAlive, readRuntimePointer} from './host/ipc.js';
-import type {StatusSnapshot} from './host/manager.js';
 
 export function resolveStatusPaths(
   argv: readonly string[] = [],
@@ -29,7 +28,14 @@ export function resolveStatusPaths(
   return [...new Set(candidates)];
 }
 
-export function formatStatusLine(snapshot: Partial<StatusSnapshot>, checkPid: (pid: number) => boolean = isProcessAlive): string {
+export function formatStatusLine(snapshot: {
+  readonly version?: number | undefined;
+  readonly pid?: number | undefined;
+  readonly watching?: number | undefined;
+  readonly queued?: number | undefined;
+  readonly failing?: number | undefined;
+  readonly degraded?: boolean | undefined;
+}, checkPid: (pid: number) => boolean = isProcessAlive): string {
   if (snapshot.version !== 1) return '';
   if (typeof snapshot.pid === 'number' && !checkPid(snapshot.pid)) return '';
   const watching = typeof snapshot.watching === 'number' && snapshot.watching > 0 ? snapshot.watching : 0;

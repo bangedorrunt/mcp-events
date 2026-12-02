@@ -14,9 +14,8 @@
       "es2024",
       "esnext.disposable"
     ],
-    // exactOptionalPropertyTypes stays off until bridge call sites pass
-    // explicit-undefined-free options (AmberGorge).
-    "exactOptionalPropertyTypes": false
+    // exactOptionalPropertyTypes is on via the base config: call sites must
+    // not pass explicit undefined for optional properties.
   },
   "include": [
     "src",
