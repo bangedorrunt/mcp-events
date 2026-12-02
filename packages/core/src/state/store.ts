@@ -15,13 +15,7 @@ import {EventsClientError, EventsClientErrorCode, limitExceeded} from '../errors
 
 export interface OpenStateStoreOptions {
   /** Seat dir. Core places the store itself at <seatDir>/state/ (storeDirForSeat). */
-  seatDir?: string;
-  /**
-   * @deprecated Pass seatDir instead. A bare stateDir is treated as the seat
-   * dir (the store lands in <dir>/state/, adopting any flat v1 files there).
-   * Removed once all callers move; do not use in new code.
-   */
-  stateDir?: string;
+  seatDir: string;
   adapter: AdapterId;
   limits?: Partial<StateLimits>;
   lock?: LockOptions;
@@ -152,10 +146,8 @@ class StateStoreImpl implements StateStore {
   private nextSeq = 0;
 
   constructor(opts: OpenStateStoreOptions) {
-    const seat = opts.seatDir ?? opts.stateDir;
-    if (!seat) throw new EventsClientError(EventsClientErrorCode.InvalidState, 'InvalidState: openStateStore requires seatDir (stateDir is deprecated)');
-    this.seatDir = seat;
-    this.stateDir = storeDirForSeat(seat);
+    this.seatDir = opts.seatDir;
+    this.stateDir = storeDirForSeat(this.seatDir);
     this.adapter = opts.adapter;
     this.paths = statePaths(this.stateDir);
     this.limits = {...DEFAULT_STATE_LIMITS, ...opts.limits};
