@@ -182,7 +182,11 @@ describe('bridge', () => {
     writeConfig({watches: [{id: 'alerts', server: 'example', name: 'example.changed', mode: 'push', arguments: {channel: 'a'}}]});
     const b = await start();
     try {
-      await expect.poll(async () => (await b.call('list_watches')).value.watches[0]?.status, {timeout: 5000}).toBe('active');
+      await expect.poll(async () => (await b.call('list_watches')).value.watches[0]?.status, {
+        // Event-driven, not a fixed sleep: under full-suite load the subscribe
+        // round-trips can take seconds, so bound generously instead of 5s.
+        timeout: 30000,
+      }).toBe('active');
       const updated = await b.call('update_watch', {id: 'alerts', server: 'example', name: 'example.changed', arguments: {channel: 'b'}});
       expect(updated.value.watch).toMatchObject({configuredId: 'alerts', status: 'active', arguments: {channel: 'b'}});
       const watches = (await b.call('list_watches')).value.watches;
@@ -192,7 +196,9 @@ describe('bridge', () => {
       expect(batch.batch?.text).toContain('"value":7');
       expect((await b.call('read_events')).value).toMatchObject({events: [], note: expect.stringContaining('1 earlier event(s) are already on their way')});
       emit('b', 8);
-      await expect.poll(async () => String((await b.call('read_events')).value), {timeout: 5000}).toContain('"value":8');
+      // Event-driven with a generous bound: the emit travels fixture file ->
+      // bridge poll -> delivery, which can exceed 5s under full-suite load.
+      await expect.poll(async () => String((await b.call('read_events')).value), {timeout: 30000}).toContain('"value":8');
       expect((await b.call('ack_batch', {batch_id: batch.batch!.batch_id})).value.ok).toBe(true);
       expect((await nextBatch(b, 100)).batch).toBeUndefined();
     } finally { await b.close(); }

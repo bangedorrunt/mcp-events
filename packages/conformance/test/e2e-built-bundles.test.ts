@@ -310,12 +310,15 @@ let child = runOnce();
     expect(Date.parse(marker.startedAt), 'stale marker').toBeGreaterThanOrEqual(t0 - 60_000);
   }, 240000);
 
-  // Owner-blocked (SnowySparrow): the built manager subscribes fine (active, no
-  // warnings) and the fixture pushes every event (verified: SEND x3, stream
-  // cursor advances), but the spawned child never delivers under vitest while
-  // the identical flow works standalone (incl. kill-restart redelivery) and the
-  // owner's in-process suite is green. Direct fetch from the same child works.
-  // Suspect: core EventsClient/SDK stream handling under a loaded worker.
+  // Owner-blocked (SnowySparrow): this case imports dist/manager.js +
+  // dist/load-marker.js, but the current build only emits .d.ts + the
+  // index/tui/rpc bundles, so those files are stale leftovers that predate the
+  // core-StateStore migration (zero openStateStore/storeBeforeAck/claimPending
+  // references vs 4 in current src). Under vitest the spawned child subscribes
+  // fine (active, no warnings) and the fixture pushes every event, but nothing
+  // is ever delivered; the identical flow works standalone. Ask: a testable
+  // export of WatchManager + writeLoadMarker from a built bundle (or restore
+  // per-module JS emit), then flip this back to a live kill-restart case.
   // it.fails so this turns red-to-green when fixed, not silently absent.
   it.fails('opencode manager (built dist): kill mid-stream, restart, no loss, window-only repeat, v1 marker fresh', async () => {
     expect(existsSync(join(opencodeDist, 'manager.js'))).toBe(true);
