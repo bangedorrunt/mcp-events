@@ -170,7 +170,11 @@ describe("reload survival", () => {
       for (let cycle = 0; cycle < 2; cycle++) {
         const cleanup = await plugin.setup(makeCtx(options, storage, stateDir) as never)
         expect(cleanup).toBeTypeOf("function")
-        await new Promise((resolve) => setTimeout(resolve, 100))
+        // Event-driven: wait until both watches' stream requests have reached
+        // the server before deactivating. A fixed sleep flakes under suite load
+        // (the subscribes may not even be issued within the window, so the
+        // streamOpens/abortedStreams counts never add up).
+        await waitFor(() => server.state.streamOpens === (cycle + 1) * 2, 10_000)
         await cleanup!()
       }
       const lastCleanup = await plugin.setup(makeCtx(options, storage, stateDir) as never)
