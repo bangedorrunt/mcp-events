@@ -35,9 +35,9 @@ export type DeliveryOptions = {
   readonly route: DeliveryRoute;
   readonly clock: Clock;
   readonly newBatchId: () => BatchId;
-  readonly limits?: Limits;
-  readonly trace?: (observation: TraceObservation) => void;
-  readonly fold?: typeof step;
+  readonly limits?: Limits | undefined;
+  readonly trace?: ((observation: TraceObservation) => void) | undefined;
+  readonly fold?: typeof step | undefined;
 };
 
 const SETTLE_MS = 200;
@@ -53,8 +53,8 @@ export class Delivery {
   private model: DeliveryModel;
   private readonly waiters = new Set<() => void>();
   private readonly ordinals = new Map<BatchId, number>();
-  private cancelFlush?: () => void;
-  private pushing?: Batch;
+  private cancelFlush?: (() => void) | undefined;
+  private pushing?: Batch | undefined;
   private pushFailures = 0;
   private retryAt = 0;
   private settledId = 0;
@@ -180,7 +180,7 @@ export class Delivery {
   }
 
   /** Waits up to waitMs for a batch or notices. A batch nobody acknowledged or released is offered again. */
-  async next(waitMs: number, signal?: AbortSignal): Promise<{batch?: Batch; notices: string[]}> {
+  async next(waitMs: number, signal?: AbortSignal): Promise<{batch: Batch | undefined; notices: string[]}> {
     const {clock} = this.options;
     const deadline = clock.now() + Math.max(0, waitMs);
     while (!this.closed && !signal?.aborted) {
@@ -203,7 +203,7 @@ export class Delivery {
       });
       if (woken && !this.closed && !signal?.aborted && !this.model.offered) await new Promise<void>(resolve => clock.after(SETTLE_MS, resolve));
     }
-    return {notices: await this.takeNotices()};
+    return {batch: undefined, notices: await this.takeNotices()};
   }
 
   private async settle(msg: DeliveryMsg & {kind: 'ack' | 'release'}, action?: string): Promise<boolean> {

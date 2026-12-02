@@ -1,5 +1,5 @@
 import type {EngineInterface, Register} from 'claude-code'
-import {initialPump, parseNextBatch, parseSummary, step, type PumpCommand, type PumpModel, type PumpMsg} from './pump'
+import {initialPump, parseNextBatch, parseSummary, step, type PumpCommand, type PumpModel, type PumpMsg} from './pump.js'
 
 const SERVER_KEY = 'events'
 const INTERNAL_TOOLS = ['next_batch', 'ack_batch', 'control']
@@ -81,7 +81,7 @@ async function perform($: EngineInterface, command: PumpCommand): Promise<void> 
       }
       return
     case 'status':
-      $.ui.status(command.text)
+      if (command.text !== undefined) $.ui.status(command.text)
       return
     case 'log':
       if (command.debug) $.ui.log(command.text, {to: 'debug'})

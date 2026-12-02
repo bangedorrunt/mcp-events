@@ -19,17 +19,17 @@ import {EventsWire} from '@mcp-events/core';
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 type SessionWatch = Pick<WatchOptions, 'name' | 'mode'> & {
-  server: string; options: WatchOptions; definition?: WatchDefinition; armExpiry?: () => void; timer?: NodeJS.Timeout; accepting?: boolean; stopped?: boolean; warning?: string; watch?: Watch; start?: () => Promise<void>; starting?: Promise<void>;
-  failure?: 'connection failed' | 'could not start' | 'unsupported schema' | 'failed';
-  diagnostic?: string; sourceDiagnostic?: string; webhookDiagnostic?: string;
+  server: string; options: WatchOptions; definition?: WatchDefinition | undefined; armExpiry?: (() => void) | undefined; timer?: NodeJS.Timeout | undefined; accepting?: boolean | undefined; stopped?: boolean | undefined; warning?: string | undefined; watch?: Watch | undefined; start?: (() => Promise<void>) | undefined; starting?: Promise<void> | undefined;
+  failure?: 'connection failed' | 'could not start' | 'unsupported schema' | 'failed' | undefined;
+  diagnostic?: string | undefined; sourceDiagnostic?: string | undefined; webhookDiagnostic?: string | undefined;
 };
 type ActiveSession = {
   closed: boolean; clients: Map<string, {client: EventsClient; ready: Promise<void>; catalogFailed?: boolean}>; watches: Map<string, SessionWatch>;
-  stopping?: Promise<void>;
+  stopping?: Promise<void> | undefined;
   discover?: (server?: string) => Promise<unknown>;
   create?: (input: {server: string; name: string; arguments: Record<string, unknown>; mode?: WatchOptions['mode']; expiresAt?: number; durationMs?: number}, replacing?: string) => Promise<unknown>;
   stopWatch?: (id: string, persistOverride?: boolean) => Promise<void>;
-  state?: SessionState; delivery?: ConversationDelivery; receiver?: WebhookReceiver; path?: string;
+  state?: SessionState; delivery?: ConversationDelivery; receiver?: WebhookReceiver | undefined; path?: string;
 };
 
 class WatchRequestError extends Error {}
@@ -107,8 +107,16 @@ export default function mcpEvents(pi: ExtensionAPI) {
         if (!Object.hasOwn(config.servers, server)) throw new WatchRequestError('Unknown configured event server. Discover servers first.');
         const existing = session.clients.get(server);
         if (existing) return existing;
-        session.receiver ??= createReceiver(config, configPath);
-        const client = new EventsClient(new EventsWire(() => createTransport(config.servers[server]!, dirname(configPath))), {...config.client, webhookReceiver: session.receiver});
+        const receiver = session.receiver ?? createReceiver(config, configPath);
+        session.receiver = receiver;
+        // Optional client fields stay absent when unset: core options do not
+        // accept explicit undefined.
+        const {randomSource, ...clientRest} = config.client;
+        const client = new EventsClient(new EventsWire(() => createTransport(config.servers[server]!, dirname(configPath))), {
+          ...clientRest,
+          ...(receiver === undefined ? {} : {webhookReceiver: receiver}),
+          ...(randomSource === undefined ? {} : {randomSource}),
+        });
         const ready = client.connect().then(() => {
           void client.catalogUpdates?.closed.catch(() => {
             const connection = session.clients.get(server);

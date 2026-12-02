@@ -46,12 +46,12 @@ function memScopedId(item: InboxItem): string | undefined {
 }
 
 export class SessionState {
-  private store?: StateStore;
+  private store: StateStore | undefined;
   private identities: WebhookIdentities;
   private persistence: 'memory' | 'persistent' | 'degraded';
   private persistenceWarning?: PersistenceWarning;
   private readonly onWarning?: SessionStateOptions['onWarning'];
-  private readonly seatDir?: string;
+  private readonly seatDir: string | undefined;
   private readonly maxItems: number;
   private memPending: InboxItem[] = [];
   private memCursors = new Map<string, string>();
@@ -165,7 +165,7 @@ export class SessionState {
       const result = await this.store.storeBeforeAck({
         watchKey: item.watch,
         observation: item.observation as any,
-        seenEventId: eventId,
+        ...(eventId === undefined ? {} : {seenEventId: eventId}),
       });
       if (result.duplicate) {
         markSeen(eventId);

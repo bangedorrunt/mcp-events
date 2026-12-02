@@ -56,7 +56,13 @@ describe('tokenFile', () => {
 
     const config = readLocalConfig(configPath);
     expect(config.servers.events).toMatchObject({headers: {Authorization: 'Bearer secret-token'}});
-    const client = new EventsClient(new EventsWire(() => createTransport(config.servers.events, dir)), config.client);
+    const server = config.servers.events;
+    if (!server) throw new Error('missing fixture server');
+    const {randomSource, ...clientRest} = config.client;
+    const client = new EventsClient(new EventsWire(() => createTransport(server, dir)), {
+      ...clientRest,
+      ...(randomSource === undefined ? {} : {randomSource}),
+    });
     cleanup.push(() => client.close());
     await client.connect();
     expect(seen[0]).toBe('Bearer secret-token');

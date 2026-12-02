@@ -1,5 +1,5 @@
 import {expect, test} from 'claude-code/testing'
-import {initialPump, parseNextBatch, step, type PumpModel, type PumpMsg, type PumpStep} from './pump'
+import {initialPump, parseNextBatch, step, type PumpModel, type PumpMsg, type PumpStep} from './pump.js'
 
 const batch = {batchId: 'b1', count: 1, text: '<mcp-events>…</mcp-events>'}
 const run = (msgs: PumpMsg[], from: PumpModel = initialPump) =>

@@ -27,7 +27,7 @@ const services = {
   clock: systemClock,
   newId: randomUUID,
   newBatchId,
-  trace: tracePath ? (observation: TraceObservation) => appendFileSync(tracePath, `${JSON.stringify(observation)}\n`) : undefined,
+  ...(tracePath === undefined ? {} : {trace: (observation: TraceObservation) => { appendFileSync(tracePath, `${JSON.stringify(observation)}\n`); }}),
 };
 
 let manager: WatchManager | undefined;

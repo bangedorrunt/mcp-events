@@ -1,71 +1,33 @@
-import {describe, expect, it, vi} from 'vitest';
-import {readFileSync} from 'node:fs';
+import {cpSync, existsSync, mkdtempSync, readFileSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {describe, expect, it} from 'vitest';
+import {migrateLegacyState, readClaudeLegacy} from '@mcp-events/core';
 
-// bd-events-plugins-uniform-05zl7: migration contract tests against frozen v1 layout.
-// These mock @mcp-events/core compat until SnowySparrow lands migrateLegacyState.
-// Remove the mock and run against real core when core lands.
+const fixtureDir = join(import.meta.dirname, 'fixtures/legacy');
 
-const fixtures = (name: string) => JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures/legacy', name), 'utf8'));
-
-const mocks = vi.hoisted(() => ({
-  readClaudeLegacy: vi.fn(async () => ({
-    adapter: 'claude' as const,
-    watches: [] as unknown[],
-    cursors: {} as Record<string, string | null>,
-    deliveredIds: [] as string[],
-    pending: [] as unknown[],
-    seenIncomplete: false,
-    sourceFiles: ['cursors.json', 'watches.json'],
-  })),
-  migrateLegacyState: vi.fn(async () => ({
-    migrated: true,
-    from: 'claude-legacy-v1',
-    seenIncomplete: false,
-    layout: {v: 1, adapter: 'claude'},
-  })),
-}));
-
-vi.mock('@mcp-events/core', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@mcp-events/core')>();
-  return {
-    ...actual,
-    readClaudeLegacy: mocks.readClaudeLegacy,
-    migrateLegacyState: mocks.migrateLegacyState,
-  };
-});
-
-import {migrateLegacyState as migrate, readClaudeLegacy as readLegacy} from '@mcp-events/core';
-
-describe('claude legacy migration (frozen v1 layout contract)', () => {
-  it('reads claude legacy fixtures (cursors+watches)', async () => {
-    mocks.readClaudeLegacy.mockResolvedValueOnce({
-      adapter: 'claude',
-      watches: fixtures('watches.json').watches,
-      cursors: Object.fromEntries(fixtures('cursors.json').cursors),
-      deliveredIds: fixtures('cursors.json').deliveredIds ?? [],
-      pending: [],
-      seenIncomplete: !fixtures('cursors.json').deliveredIds,
-      sourceFiles: ['cursors.json', 'watches.json'],
-    });
-    const snapshot = await readLegacy({stateDir: '/tmp/claude-legacy'});
-    expect(snapshot.adapter).toBe('claude');
-    expect(snapshot.cursors['wk_claude_hash']).toBe('cursor-42');
-    expect(snapshot.deliveredIds).toEqual([]);
-    expect(snapshot.seenIncomplete).toBe(true);
+describe('claude legacy migration (real core)', () => {
+  it('reads claude legacy fixtures (cursors+watches, no durable seen ids)', () => {
+    const snapshot = readClaudeLegacy(fixtureDir);
+    expect(snapshot?.adapter).toBe('claude');
+    expect(snapshot?.cursors?.cursors['wk_claude_hash']).toEqual({cursor: 'cursor-42', seq: 0});
+    // Claude legacy keeps no durable seen ids: every restart is seen-incomplete.
+    expect(snapshot?.seenIncomplete).toBe(true);
   });
 
-  it('migrates to v1 layout without rewinding cursor (contract)', async () => {
-    mocks.migrateLegacyState.mockResolvedValueOnce({
-      migrated: true,
-      from: 'claude-legacy-v1',
-      seenIncomplete: !fixtures('cursors.json').deliveredIds,
-      layout: {v: 1, adapter: 'claude'},
-    });
-    const result = await migrate({stateDir: '/tmp/claude-legacy', adapter: 'claude'});
-    expect(result.migrated).toBe(true);
-    expect(result.layout.v).toBe(1);
-    expect(result.layout.adapter).toBe('claude');
-    expect(result.seenIncomplete).toBe(true);
+  it('migrates to v1 layout without rewinding cursor', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'claude-migrate-'));
+    try {
+      cpSync(fixtureDir, dir, {recursive: true});
+      const result = await migrateLegacyState({seatDir: dir, adapter: 'claude'});
+      expect(result.migrated).toBe(true);
+      expect(existsSync(join(dir, 'state', 'layout.json'))).toBe(true);
+      const layout = JSON.parse(readFileSync(join(dir, 'state', 'layout.json'), 'utf8'));
+      expect(layout.v).toBe(1);
+      const cursors = JSON.parse(readFileSync(join(dir, 'state', 'cursors.json'), 'utf8'));
+      expect(cursors.cursors['wk_claude_hash']).toEqual({cursor: 'cursor-42', seq: 0});
+    } finally {
+      rmSync(dir, {recursive: true, force: true});
+    }
   });
 });

@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "lib": ["ES2024"],
+    "types": ["node", "vitest/globals"]
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts", "plugins/mcp-events/hooks/**/*.ts"],
+  "exclude": ["dist", "node_modules", "plugins/mcp-events/dist"]
+}

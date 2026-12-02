@@ -21,20 +21,20 @@ type Phase = 'active' | 'catching-up' | 'stopped' | 'expired';
 type DeliveryKind = WatchOptions['mode'];
 export type WatchDefinition = {
   id: string; server: string; name: string; arguments: Record<string, z.JSONType>; mode: DeliveryKind; phase: Phase;
-  replaces?: string; configuredId?: string; maxEvents?: number; maxAgeMs?: number; ttlMs?: number | null; expiresAt?: number; warning?: string;
+  replaces?: string | undefined; configuredId?: string | undefined; maxEvents?: number | undefined; maxAgeMs?: number | undefined; ttlMs?: number | null | undefined; expiresAt?: number | undefined; warning?: string | undefined;
 };
 type Configured = WatchOptions & {id: string; server: string; arguments: Record<string, z.JSONType>};
 type Failure = 'connection failed' | 'could not start' | 'unsupported schema' | 'failed';
 type SessionWatch = {
-  server: string; name: string; mode: DeliveryKind; options: Configured; definition?: WatchDefinition;
-  armExpiry?: () => void; cancelExpiry?: () => void; accepting?: boolean; stopped?: boolean; warning?: string;
-  watch?: Watch; start: () => Promise<void>; starting?: Promise<void>;
-  failure?: Failure; diagnostic?: string; sourceDiagnostic?: string; webhookDiagnostic?: string;
+  server: string; name: string; mode: DeliveryKind; options: Configured; definition?: WatchDefinition | undefined;
+  armExpiry?: (() => void) | undefined; cancelExpiry?: (() => void) | undefined; accepting?: boolean | undefined; stopped?: boolean | undefined; warning?: string | undefined;
+  watch?: Watch | undefined; start: () => Promise<void>; starting?: Promise<void> | undefined;
+  failure?: Failure | undefined; diagnostic?: string | undefined; sourceDiagnostic?: string | undefined; webhookDiagnostic?: string | undefined;
 };
 type Connection = {client: EventsClient; ready: Promise<void>; catalogFailed?: boolean};
 type WatchView = ReturnType<WatchManager['view']>;
 export type CreatedWatch = {existing?: true; watch: WatchView; continuity?: string};
-export type WatchInput = {server: string; name: string; arguments: Record<string, z.JSONType>; mode?: DeliveryKind; expiresAt?: number; durationMs?: number};
+export type WatchInput = {server: string; name: string; arguments: Record<string, z.JSONType>; mode?: DeliveryKind | undefined; expiresAt?: number | undefined; durationMs?: number | undefined};
 export type ManagerServices = {
   readonly clock: Clock;
   readonly newId: () => string;
@@ -43,7 +43,7 @@ export type ManagerServices = {
 };
 export type ManagerOptions = {
   configPath: string;
-  sessionId?: string;
+  sessionId?: string | undefined;
   stateRoot: string;
   route: DeliveryRoute;
   services: ManagerServices;
@@ -81,9 +81,9 @@ export class WatchManager {
   private readonly config: EventsConfig;
   private readonly clients = new Map<string, Connection>();
   readonly watches = new Map<string, SessionWatch>();
-  private receiver?: WebhookReceiver;
-  private hub?: WebhookHub;
-  private stopping?: Promise<void>;
+  private receiver?: WebhookReceiver | undefined;
+  private hub?: WebhookHub | undefined;
+  private stopping?: Promise<void> | undefined;
   closed = false;
 
   static exists(configPath: string) { return existsSync(configPath); }
@@ -98,7 +98,7 @@ export class WatchManager {
     }
     this.state = new SessionState(this.statePath, {inbox: INBOX_LIMITS, onWarning: warning => this.delivery?.notice(`${warning.message} Event state: ${this.statePath}`)});
     const {clock, newBatchId, trace} = options.services;
-    this.delivery = new Delivery({state: this.state, route: options.route, clock, newBatchId, limits: INBOX_LIMITS, trace});
+    this.delivery = new Delivery({state: this.state, route: options.route, clock, newBatchId, limits: INBOX_LIMITS, ...(trace === undefined ? {} : {trace})});
     this.receiver = this.webhookReceiver();
   }
 
@@ -116,8 +116,8 @@ export class WatchManager {
     const base = dirname(this.options.configPath);
     const receiver = new WebhookReceiver({...options, host: '127.0.0.1', port: 0});
     const hub = new WebhookHub({
-      host, port, maxBodyBytes: options.maxBodyBytes, log: this.options.log,
-      tls: keyFile && certFile ? {key: readFileSync(resolve(base, keyFile), 'utf8'), cert: readFileSync(resolve(base, certFile), 'utf8')} : undefined,
+      host, port, maxBodyBytes: options.maxBodyBytes, ...(this.options.log === undefined ? {} : {log: this.options.log}),
+      ...(keyFile && certFile ? {tls: {key: readFileSync(resolve(base, keyFile), 'utf8'), cert: readFileSync(resolve(base, certFile), 'utf8')}} : {}),
       registry: join(this.options.stateRoot, 'webhooks', hash(`${host}:${port}`).slice(0, 16)),
     });
     this.hub = hub;
@@ -150,9 +150,15 @@ export class WatchManager {
     if (!settings) return refused('Unknown configured event server. Discover servers first.');
     const existing = this.clients.get(server);
     if (existing) return accepted(existing);
-    this.receiver ??= this.webhookReceiver();
+    const receiver = this.receiver ?? this.webhookReceiver();
+    this.receiver = receiver;
     const baseDirectory = dirname(this.options.configPath);
-    const client = new EventsClient(new EventsWire(() => createTransport(settings, baseDirectory)), {...this.config.client, webhookReceiver: this.receiver});
+    const {randomSource, ...clientRest} = this.config.client;
+    const client = new EventsClient(new EventsWire(() => createTransport(settings, baseDirectory)), {
+      ...clientRest,
+      ...(receiver === undefined ? {} : {webhookReceiver: receiver}),
+      ...(randomSource === undefined ? {} : {randomSource}),
+    });
     const ready = client.connect().then(() => {
       void client.catalogUpdates?.closed.catch(() => {
         const connection = this.clients.get(server);
@@ -232,7 +238,7 @@ export class WatchManager {
       expiresAt: entry.definition?.expiresAt, phase: entry.definition?.phase,
       status: entry.starting ? 'starting' : entry.failure ?? entry.watch?.status ?? 'stopped',
       pending: this.state.snapshot().filter(item => item.watch === id).length,
-      warnings: [entry.warning, entry.diagnostic, entry.sourceDiagnostic, entry.webhookDiagnostic].filter(Boolean),
+      warnings: [entry.warning, entry.diagnostic, entry.sourceDiagnostic, entry.webhookDiagnostic].filter((w): w is string => Boolean(w)),
     };
   }
 
@@ -492,7 +498,7 @@ export class WatchManager {
       await this.pruneHistory();
       return refused(`${entry.diagnostic ?? 'Subscription did not become ready.'} The original watch, if any, is unchanged.`);
     }
-    return accepted({watch: this.view(definition.id, entry), continuity: old ? 'Replacement is active. Continuity between subscription scopes is not guaranteed.' : undefined});
+    return accepted({watch: this.view(definition.id, entry), ...(old ? {continuity: 'Replacement is active. Continuity between subscription scopes is not guaranteed.'} : {})});
   }
 
   private configuredFrom(definition: WatchDefinition): Configured {

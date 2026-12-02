@@ -79,7 +79,7 @@ function tool<S extends z.ZodType>(spec: {
   return {
     name: spec.name,
     description: spec.description,
-    annotations: spec.annotations,
+    ...(spec.annotations === undefined ? {} : {annotations: spec.annotations}),
     listing: {name: spec.name, description: spec.description, inputSchema: inputSchema(spec.input), ...(spec.annotations ? {annotations: spec.annotations} : {})},
     async call(raw, extra) {
       const parsed = spec.input.safeParse(raw ?? {});

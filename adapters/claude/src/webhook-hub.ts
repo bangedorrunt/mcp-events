@@ -40,7 +40,7 @@ function alive(pid: number): boolean {
  * receiver knows the route; the others retry the port and take over when it frees.
  */
 export class WebhookHub {
-  private server?: Server;
+  private server?: Server | undefined;
   private retry?: NodeJS.Timeout;
   private entry?: string;
   private closed = false;
