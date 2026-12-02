@@ -63,6 +63,25 @@ describe('state lock', () => {
     h2.release();
   });
 
+  it('takeover never unlinks a fresh lock published after the stale observation', async () => {
+    // C3: the takeover decision is made on one observed record. A lock
+    // published between that observation and the rename (simulated here by a
+    // fresh live record over a stale empty file) must be put back, not
+    // unlinked — otherwise two processes believe they hold the lock.
+    const dir = tempDir();
+    const lockPath = join(dir, 'locks', 'state.lock');
+    mkdirSync(join(dir, 'locks'), {recursive: true});
+    writeFileSync(lockPath, '');
+    const live = {pid: process.pid, ts: Date.now(), token: 'live-holder', purpose: 'state-mutation'};
+    await expect(acquireStateLock(lockPath, {
+      timeoutMs: 120, pollMs: 10, staleAfterMs: 30_000,
+      _beforeTakeoverRename: () => { writeFileSync(lockPath, JSON.stringify(live) + '\n'); },
+    })).rejects.toThrow(/StateLockTimeout/);
+    const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
+    expect(cur.token).toBe('live-holder');
+    expect(cur.pid).toBe(process.pid);
+  });
+
   it('takeover mismatch puts live holder lock back at path', async () => {
     const dir = tempDir();
     const lockPath = join(dir, 'locks', 'state.lock');

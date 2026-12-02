@@ -37,30 +37,50 @@ function readLock(path: string): {pid?: number; ts?: number; token?: string} | u
   return undefined;
 }
 
-function isStale(path: string, staleAfterMs: number): boolean {
+type ObservedLock =
+  | {present: true; size: number; mtimeMs: number; info: {pid?: number; ts?: number; token?: string} | undefined}
+  | {present: false};
+
+/** Read the lock file once. Callers must decide on THIS record: a fresh lock
+ * published afterwards must never be mistaken for the observed one. */
+function observeLock(path: string): ObservedLock {
+  let st: {size: number; mtimeMs: number};
   try {
-    // Empty file: kill between O_EXCL create and owner-record write. Atomic
-    // creation (temp + link) means no live holder ever presents this state, so
-    // take over at once instead of stalling to the horizon.
-    if (statSync(path).size === 0) return true;
-  } catch { return true; }
-  const info = readLock(path);
-  if (info?.pid !== undefined && !pidAlive(info.pid)) return true;
-  const ageRef = typeof info?.ts === 'number' ? info.ts : undefined;
-  if (ageRef !== undefined) return Date.now() - ageRef > staleAfterMs;
-  try { return Date.now() - statSync(path).mtimeMs > staleAfterMs; }
-  catch { return true; }
+    const s = statSync(path);
+    st = {size: s.size, mtimeMs: s.mtimeMs};
+  } catch {
+    return {present: false};
+  }
+  return {present: true, size: st.size, mtimeMs: st.mtimeMs, info: readLock(path)};
+}
+
+function isStaleRecord(rec: ObservedLock, staleAfterMs: number, now: number): boolean {
+  if (!rec.present) return false;
+  // Empty file: kill after create/link. Atomic creation means no live holder
+  // ever presents this state, so take over at once instead of stalling.
+  if (rec.size === 0) return true;
+  if (rec.info?.pid !== undefined && !pidAlive(rec.info.pid)) return true;
+  // Otherwise the record's own timestamp (a live holder's heartbeat) decides;
+  // fall back to mtime when the record is unreadable.
+  const ageRef = typeof rec.info?.ts === 'number' ? rec.info.ts : rec.mtimeMs;
+  if (ageRef === undefined) return true;
+  return now - ageRef > staleAfterMs;
 }
 
 function tryTakeover(path: string, staleAfterMs: number, beforeRename?: () => void): boolean {
-  if (!isStale(path, staleAfterMs)) return false;
-  const current = readLock(path);
+  const current = observeLock(path);
+  if (!isStaleRecord(current, staleAfterMs, Date.now())) return false;
   const takeover = `${path}.${randomUUID()}.takeover`;
   beforeRename?.();
   try { renameSync(path, takeover); } catch { return false; }
   const moved = readLock(takeover);
-  const mismatch = (current?.token && moved?.token !== current.token) || (current?.pid && moved?.pid !== current.pid);
-  if (mismatch) {
+  // Compare against the single observed record, never a fresh read: a lock
+  // published between the observation and the rename must be put back, not
+  // unlinked (that would leave two writers believing they hold the lock).
+  const cur = current.present ? current.info : undefined;
+  const sameToken = (cur?.token ?? null) === (moved?.token ?? null);
+  const samePid = (cur?.pid ?? null) === (moved?.pid ?? null);
+  if (!sameToken || !samePid) {
     // Put back without clobbering a newer lock.
     try { linkSync(takeover, path); } catch { /* EEXIST or missing: path already claimed */ }
     try { unlinkSync(takeover); } catch {}
