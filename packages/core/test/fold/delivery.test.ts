@@ -110,6 +110,8 @@ describe('delivery fold', () => {
     expect(probed).toEqual([{type: 'store.renew', claimId: 'c1'}]);
     const dropped = t.ask({type: 'claim.probeFailed', claimId: c('c1')});
     expect(dropped.some(cmd => cmd.type === 'respond.batch')).toBe(false);
+    // The aborted serve still answers (empty) so the host re-demands.
+    expect(dropped).toContainEqual({type: 'respond.empty', reason: 'empty'});
     expect(open(t.get()).held).toEqual([]);
     // A re-demand probes again and serves once a claim confirms.
     const reask = t.ask({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
@@ -361,5 +363,36 @@ describe('delivery fold', () => {
     const probed = t.ask({type: 'timer.elapsed', tag: 'store-retry'});
     expect(probed).toContainEqual({type: 'store.claim', owner: 'test-owner', max: 1, ceilingMs: 60_000});
     expect(probed.filter(cmd => cmd.type === 'timer.schedule')).toHaveLength(1);
+  });
+
+  it('keeps batch ids stable across re-claims of the same items', () => {
+    const first = rig();
+    first.ask(stored(['e1', 'e2'], 'c1'));
+    first.ask({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    const one = first.confirmProbes();
+    // Re-claimed under a new claim id, same owner: identical batch id.
+    const second = rig();
+    second.ask(stored(['e1', 'e2'], 'c9'));
+    second.ask({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    const two = second.confirmProbes();
+    expect(batches(two)[0]!.batchId).toBe(batches(one)[0]!.batchId);
+    // Different items: different batch id.
+    const third = rig();
+    third.ask(stored(['e3'], 'c1'));
+    third.ask({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    const three = third.confirmProbes();
+    expect(batches(three)[0]!.batchId).not.toBe(batches(one)[0]!.batchId);
+  });
+
+  it('derives the renewal cadence from the instance claim ceiling', () => {
+    const fast = createDeliveryFold({owner: 'test-owner', claimCeilingMs: 300});
+    let model = initialDelivery();
+    const ask = (msg: DeliveryMsg): DeliveryCmd[] => {
+      const r = fast(model, msg);
+      model = r.model;
+      return r.cmds;
+    };
+    // min(floor(300/3), 30000) = 100ms: expiry redelivery stays observable.
+    expect(ask(stored(['e1'], 'c1'))).toEqual([{type: 'timer.schedule', tag: 'renew', ms: 100}]);
   });
 });

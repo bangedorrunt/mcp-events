@@ -146,8 +146,8 @@ function fnv1a(text: string): string {
   return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
-function batchIdFor(items: HeldItem[]): string {
-  const keyText = items.map(item => `${item.claimId as string}:${item.item.id as string}`).sort().join('\0');
+function batchIdFor(owner: string, items: HeldItem[]): string {
+  const keyText = [owner, ...items.map(item => item.item.id as string).sort()].join('\0');
   return `b:${fnv1a(keyText)}`;
 }
 
@@ -194,11 +194,15 @@ export type DeliveryFold = (model: DeliveryModel, msg: DeliveryMsg) => {
  * config (like interpreter services) rather than message data. The returned
  * function has exactly the declared DeliveryFold signature.
  */
-export function createDeliveryFold(options: {owner: string}): DeliveryFold {
+export function createDeliveryFold(options: {owner: string; claimCeilingMs?: number}): DeliveryFold {
   const {owner} = options;
+  const ceilingMs = Math.max(1, Math.floor(options.claimCeilingMs ?? DELIVERY_CLAIM_CEILING_MS));
+  // Renewal cadence tracks the claim ceiling: min(ceiling/3, 30s), at least
+  // one scheduling tick. Mirrors the agy renewal interval formula.
+  const renewEveryMs = Math.max(10, Math.min(Math.floor(ceilingMs / 3), 30_000));
 
   function renewalFlip(before: boolean, after: boolean): DeliveryCmd[] {
-    if (!before && after) return [{type: 'timer.schedule', tag: 'renew', ms: DELIVERY_RENEW_MS}];
+    if (!before && after) return [{type: 'timer.schedule', tag: 'renew', ms: renewEveryMs}];
     if (before && !after) return [{type: 'timer.cancel', tag: 'renew'}];
     return [];
   }
@@ -272,7 +276,7 @@ export function createDeliveryFold(options: {owner: string}): DeliveryFold {
 
   function batchOf(taken: HeldItem[]): BatchView {
     return {
-      batchId: batchIdFor(taken),
+      batchId: batchIdFor(owner, taken),
       itemIds: taken.map(item => item.item.id),
       claims: groupByClaim(taken),
     };
@@ -329,7 +333,7 @@ export function createDeliveryFold(options: {owner: string}): DeliveryFold {
           if (next.persistence.kind === 'degraded') {
             return {model: next, cmds: [{type: 'respond.empty', reason: 'empty'}]};
           }
-          const pending = {owner, max: Math.max(0, Math.floor(maxEvents)), ceilingMs: DELIVERY_CLAIM_CEILING_MS};
+          const pending = {owner, max: Math.max(0, Math.floor(maxEvents)), ceilingMs};
           const withPending: DeliveryModel = {...next, pending};
           const cmds: DeliveryCmd[] = [
             {type: 'store.claim', ...pending},
@@ -428,6 +432,10 @@ export function createDeliveryFold(options: {owner: string}): DeliveryFold {
           type: 'notify.text',
           text: `delivery batch ${batch.batchId} dropped: backing claim ${dead} is no longer live`,
         } as DeliveryCmd));
+        if (involved) {
+          // Answer the aborted serve so the host re-demands instead of hanging.
+          cmds.push({type: 'respond.empty', reason: 'empty'});
+        }
         return {model: next, cmds: [...cmds, ...renewalFlip(wasOutstanding, outstanding(next))]};
       }
       case 'claim.renewed': {
@@ -479,7 +487,7 @@ export function createDeliveryFold(options: {owner: string}): DeliveryFold {
           // pending claim, probe with a fresh minimal claim instead of going
           // quiet: a degraded store with nothing outstanding would otherwise
           // never be re-probed, and gated demands would never re-arm it.
-          const probe = model.pending ?? {owner, max: 1, ceilingMs: DELIVERY_CLAIM_CEILING_MS};
+          const probe = model.pending ?? {owner, max: 1, ceilingMs};
           const next: DeliveryModel = {...model, pending: probe};
           return {
             model: next,

@@ -350,12 +350,13 @@ describe('store interpreter', () => {
     await interp.dispatchDelivery({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
     expect(ops(store, 'renew')).toBe(1);
     // The batch was dropped when its probe failed; the host never got it.
+    // The aborted serve still answers (empty) so nobody hangs.
     expect(calls.respondBatch).toHaveLength(0);
     expect(ops(store, 'ack')).toBe(0);
     // A later drain finds nothing claimable: the dead claim still holds the items.
     await interp.dispatchDelivery({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
     expect(ops(store, 'claim')).toBe(2);
-    expect(calls.respondEmpty).toEqual(['empty', 'empty']);
+    expect(calls.respondEmpty).toEqual(['empty', 'empty', 'empty']);
     expect(interp.errors).toEqual([]);
     interp.close();
     expect(timers.pending.size).toBe(0);

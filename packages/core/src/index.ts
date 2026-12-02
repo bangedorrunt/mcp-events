@@ -141,3 +141,72 @@ export { Inbox, Checkpoints, type InboxItem, type InboxOptions, type CheckpointO
 export { SessionState, type SessionStateOptions, type PersistenceWarning } from "./session-state.js";
 export { WatchDefinitions, watchDefinition, type WatchDefinition } from "./watch-definitions.js";
 export { encodeState, decodeState, readState, writeState } from "./state-file.js";
+
+// Phase B folds + store interpreter (pure; the interpreter drives them with HostArms).
+export {
+  createDeliveryFold,
+  initialDelivery,
+  OFFER_MAX_ITEMS,
+  OFFER_MAX_BYTES,
+  DELIVERY_RENEW_MS,
+  DELIVERY_STORE_RETRY_MS,
+  DELIVERY_CLAIM_CEILING_MS,
+  type ClaimId,
+  type ItemDescriptor,
+  type ItemId,
+  type HeldItem,
+  type BatchView,
+  type DeliveryModel,
+  type DeliveryMsg,
+  type DeliveryCmd,
+  type DeliveryFold,
+  type Persistence,
+  type StoreOp,
+  type PendingServe,
+} from "./fold/delivery.js";
+export {
+  createNotices,
+  initialNotices,
+  NOTICE_DEFAULT_CAPACITY,
+  noticeFold,
+  type NoticeModel,
+  type NoticeMsg,
+  type NoticeCmd,
+} from "./fold/notice.js";
+export {
+  watchLifecycleFold,
+  initialWatch,
+  WATCH_RETRY_BASE_MS,
+  WATCH_RETRY_CAP_MS,
+  type WatchRuntimeState,
+  type WatchLifecycleMsg,
+  type WatchLifecycleCmd,
+} from "./fold/watch-lifecycle.js";
+export {
+  protocolFold,
+  initialClient,
+  boundedAdd,
+  boundedHas,
+  CLIENT_RETRY_BASE_MS,
+  CLIENT_RETRY_CAP_MS,
+  CLIENT_SEEN_MAX,
+  type ClientModel,
+  type ClientMsg,
+  type ClientCmd,
+  type ClientStatus,
+  type BoundedSet,
+  type ObservationDescriptor,
+} from "./fold/client-protocol.js";
+// NOTE: the fold's EventDescriptor is intentionally not re-exported here;
+// protocol.js already owns that name (SEP-3415 wire type). Import it from
+// the fold module directly if needed.
+export {
+  EventsInterpreter,
+  systemTimers,
+  systemClock,
+  DEFAULT_OP_TIMEOUT_MS,
+  type InterpreterOptions,
+  type HostArms,
+  type TimerControl,
+  type Clock,
+} from "./fold/interpreter.js";
