@@ -4,6 +4,8 @@ import {join} from 'node:path';
 import {afterEach, describe, expect, it} from 'vitest';
 import {SessionState as PiSessionState} from '../../../adapters/pi/src/session-state.js';
 import {SessionState as ClaudeSessionState} from '../../../adapters/claude/src/core/session-state.js';
+import {openPiStateStore} from '../../../adapters/pi/src/state-store.js';
+import {openClaudeStateStore} from '../../../adapters/claude/src/state-store.js';
 import {WatchStore as OpencodeWatchStore, watchStateKey, type MemoryStorage} from '../../../adapters/opencode/src/state.js';
 import {SessionState as AgySessionState} from '../../../adapters/agy/src/state/session-state.js';
 
@@ -73,6 +75,26 @@ describe('dedupe-scoped: claude', () => {
     await state.accept({server: 's2', watch: 'wk2', observation: evt('e1')});
     expect(state.snapshot().map(i => i.watch)).toEqual(['wk2']);
   });
+});
+
+describe('dedupe-scoped: state-store wrappers require watchKey', () => {
+  // The pi/claude hasDelivered/markDelivered wrappers take a required
+  // watchKey and forward it to the scoped core form. Marking wk1 must not
+  // suppress wk2: this pins the scoped form so the unscoped core form can
+  // be removed.
+  for (const [name, open] of [
+    ['pi', openPiStateStore],
+    ['claude', openClaudeStateStore],
+  ] as const) {
+    it(`${name}: scoped mark suppresses only its own watch`, async () => {
+      const state = open({seatDir: tempDir(`mcp-events-conf-${name}-scoped-`)});
+      await state.initialize();
+      await state.markDelivered('e1', 'wk1');
+      expect(state.hasDelivered('e1', 'wk1')).toBe(true);
+      expect(state.hasDelivered('e1', 'wk2')).toBe(false);
+      await state.close();
+    });
+  }
 });
 
 function memoryStorage(): MemoryStorage {

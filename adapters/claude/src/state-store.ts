@@ -14,8 +14,8 @@ export interface ClaudeStateStore {
   removeWatch(watchKey: string): Promise<void>;
   getCursor(watchKey: string): string | null;
   setCursor(watchKey: string, cursor: string | null): Promise<void>;
-  hasDelivered(eventId: string): boolean;
-  markDelivered(eventId: string): Promise<void>;
+  hasDelivered(eventId: string, watchKey: string): boolean;
+  markDelivered(eventId: string, watchKey: string): Promise<void>;
   storeBeforeAck(input: StoreBeforeAckInput): Promise<StoreBeforeAckResult>;
   close(): Promise<void>;
 }
@@ -35,8 +35,8 @@ export function openClaudeStateStore(options: ClaudeStateStoreOptions): ClaudeSt
     removeWatch: (watchKey) => store.removeWatch(watchKey),
     getCursor: (watchKey) => store.getCursor(watchKey),
     setCursor: (watchKey, cursor) => store.setCursor(watchKey, cursor),
-    hasDelivered: (eventId) => store.hasDelivered(eventId),
-    markDelivered: (eventId) => store.markDelivered(eventId),
+    hasDelivered: (eventId, watchKey) => store.hasDelivered(eventId, watchKey),
+    markDelivered: (eventId, watchKey) => store.markDelivered(eventId, watchKey),
     storeBeforeAck: (input) => store.storeBeforeAck(input),
     close: () => store.close(),
   };

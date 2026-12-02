@@ -60,12 +60,12 @@ describe('pi state-store (mocked @mcp-events/core)', () => {
     const state = openPiStateStore({seatDir: '/tmp/state'});
     await state.saveWatch({id: 'w1', server: 's', name: 'n', arguments: {}, mode: 'poll', phase: 'active', status: 'active'} as any);
     await state.setCursor('wk', 'cur-1');
-    await state.markDelivered('evt-1');
+    await state.markDelivered('evt-1', 'wk1');
     expect(mocks.saveWatch).toHaveBeenCalledTimes(1);
     expect(mocks.setCursor).toHaveBeenCalledWith('wk', 'cur-1');
-    expect(mocks.markDelivered).toHaveBeenCalledWith('evt-1');
+    expect(mocks.markDelivered).toHaveBeenCalledWith('evt-1', 'wk1');
     expect(state.getCursor('wk')).toBeNull();
-    expect(state.hasDelivered('evt-1')).toBe(false);
+    expect(state.hasDelivered('evt-1', 'wk1')).toBe(false);
   });
 
   it('uses storeBeforeAck for store-before-ack delivery', async () => {
