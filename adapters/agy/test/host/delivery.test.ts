@@ -1,6 +1,7 @@
 import {describe, expect, it} from 'vitest';
+import type {TimerControl} from '@mcp-events/core';
 import {SessionState, type InboxItem} from '../../src/state/index.js';
-import {computeBatchId, Delivery, INBOX_LIMITS, MAX_BATCH_BYTES, MAX_BATCH_ITEMS} from '../../src/host/delivery.js';
+import {Delivery, INBOX_LIMITS, MAX_BATCH_BYTES, MAX_BATCH_ITEMS} from '../../src/host/delivery.js';
 
 function makeEvent(id: number, data: Record<string, unknown> = {n: id}): InboxItem {
   return {
@@ -23,8 +24,13 @@ function makeStatus(): InboxItem {
   return {server: 'srv', watch: 'w1', observation: {type: 'status', status: 'retrying'}};
 }
 
+/** Timers that never fire: freezes renewal so claims lapse on schedule. */
+function neverTimers(): TimerControl {
+  return {schedule: () => 0, cancel: () => {}};
+}
+
 describe('Delivery', () => {
-  it('computes deterministic batchId and filters out status-only observations', async () => {
+  it('uses stable fold batch ids and filters out status-only observations', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
     const delivery = new Delivery(state, {scope: 'conv-1', coalesceMs: 10});
 
@@ -42,8 +48,12 @@ describe('Delivery', () => {
     const offered = await delivery.offerForRelay();
     expect(offered).toBeDefined();
     expect(offered!.events).toHaveLength(2);
-    expect(offered!.batchId).toBe(computeBatchId('conv-1', [e1, e2]));
-    expect(offered!.count).toBe(3);
+    // Fold batch ids are deterministic (owner + item ids): re-offering the
+    // memoized batch keeps the same id.
+    expect(offered!.batchId).toMatch(/^b:[0-9a-f]{8}$/);
+    const again = (await delivery.offerForRelay())!;
+    expect(again.batchId).toBe(offered!.batchId);
+    expect(offered!.count).toBe(2);
   });
 
   it('implements offered -> claimed -> done and re-serves released batches promptly', async () => {
@@ -102,7 +112,9 @@ describe('Delivery', () => {
 
   it('an unreleased batch waits for the claim ceiling before another bridge takes it', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
-    const first = new Delivery(state, {scope: 'conv-expire-a', coalesceMs: 10, claimCeilingMs: 300});
+    // Frozen timers: the first bridge never renews, so its claim lapses on
+    // schedule and the second bridge takes over exactly once.
+    const first = new Delivery(state, {scope: 'conv-expire-a', coalesceMs: 10, claimCeilingMs: 300, timers: neverTimers()});
     const second = new Delivery(state, {scope: 'conv-expire-b', coalesceMs: 10, claimCeilingMs: 300});
     await state.accept(makeEvent(2));
 
@@ -111,10 +123,9 @@ describe('Delivery', () => {
     // Without release the second bridge cannot take the batch yet.
     expect(await second.offerForRelay()).toBeUndefined();
 
-    // Freeze renewal so the claim lapses; the second bridge takes over once.
-    const timer = (first as unknown as {renewalTimer?: unknown}).renewalTimer;
-    if (timer !== undefined) clearInterval(timer as NodeJS.Timeout);
-    (first as unknown as {renewalTimer?: unknown}).renewalTimer = undefined;
+    // Past the ceiling the lapsed claim frees the items; the second bridge
+    // takes over once.
+    await new Promise(resolve => setTimeout(resolve, 450));
     let retaken = await second.offerForRelay();
     const deadline = Date.now() + 10000;
     while (!retaken && Date.now() < deadline) {
@@ -151,17 +162,16 @@ describe('Delivery', () => {
 
   it('drops an offered batch whose core claim lapsed and claims fresh instead', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
-    const delivery = new Delivery(state, {scope: 'conv-stale', coalesceMs: 10, claimCeilingMs: 100});
+    const delivery = new Delivery(state, {scope: 'conv-stale', coalesceMs: 10, claimCeilingMs: 100, timers: neverTimers()});
     await state.accept(makeEvent(1));
 
     const offered = (await delivery.offerForRelay())!;
     expect(offered.events).toHaveLength(1);
-    // Freeze renewal so the claim lapses; the next offer must not re-serve the
-    // stale batch (another bridge may have taken the items meanwhile).
-    const timer = (delivery as unknown as {renewalTimer?: unknown}).renewalTimer;
-    if (timer !== undefined) clearInterval(timer as NodeJS.Timeout);
-    (delivery as unknown as {renewalTimer?: unknown}).renewalTimer = undefined;
+    // No renewal runs, so the claim lapses. The next offer probes the memo,
+    // finds the backing claim dead, and drops it (answering empty); the one
+    // after claims the freed items fresh.
     await new Promise(resolve => setTimeout(resolve, 250));
+    expect(await delivery.offerForRelay()).toBeUndefined();
     const fresh = (await delivery.offerForRelay())!;
     expect(fresh.events).toHaveLength(1);
     expect(await delivery.ack(fresh.batchId)).toBe(true);
@@ -170,7 +180,8 @@ describe('Delivery', () => {
   }, 30000);
 
   it('caps batches at 100 items or 256 KiB, always taking at least 1 oversized item', async () => {
-    const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
+    // Roomy inbox: this tests the fold's per-batch caps, not inbox limits.
+    const state = new SessionState(undefined, {inbox: {maxItems: 1000, maxBytes: 8 * 1024 * 1024}});
     const delivery = new Delivery(state, {scope: 'conv-cap', coalesceMs: 10});
 
     for (let i = 1; i <= 110; i++) await state.accept(makeEvent(i));
@@ -226,7 +237,8 @@ describe('Delivery', () => {
   });
 
   it('drains past an offered prefix atomically even above 500 queued items', async () => {
-    const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
+    // Roomy inbox: this tests drain/offer isolation, not inbox limits.
+    const state = new SessionState(undefined, {inbox: {maxItems: 1000, maxBytes: 8 * 1024 * 1024}});
     const delivery = new Delivery(state, {scope: 'conv-large', coalesceMs: 10});
 
     await state.accept(makeEvent(1));
@@ -286,7 +298,9 @@ describe('Delivery', () => {
 
   it('redelivers an unacked drain after the claim ceiling but never an acked one', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
-    const delivery = new Delivery(state, {scope: 'conv-redeliver', coalesceMs: 10, claimCeilingMs: 150});
+    // Frozen timers: nothing renews, so every claim lapses on schedule and
+    // redelivery is deterministic.
+    const delivery = new Delivery(state, {scope: 'conv-redeliver', coalesceMs: 10, claimCeilingMs: 150, timers: neverTimers()});
     await state.accept(makeEvent(1));
 
     // Acked drain is gone for good.
@@ -302,16 +316,12 @@ describe('Delivery', () => {
     expect(unacked.text).toContain('evt-2');
     expect(state.size).toBe(1);
 
-    // Freeze renewal so the claim lapses; the next drain re-serves the batch.
-    // A single drain after the lapse (not a poll): every drain restarts the
-    // renewal countdown while the memory claim is still held, so polling
-    // would keep the core claim live forever.
-    const timer = (delivery as unknown as {renewalTimer?: unknown}).renewalTimer;
-    if (timer !== undefined) clearInterval(timer as NodeJS.Timeout);
-    (delivery as unknown as {renewalTimer?: unknown}).renewalTimer = undefined;
+    // Past the ceiling the lapsed claim frees the items; the next drain
+    // re-serves them under the same deterministic batch id.
     await new Promise(resolve => setTimeout(resolve, 400));
     const redelivered = await delivery.drain();
     expect(redelivered?.text).toContain('evt-2');
+    expect(redelivered!.batchId).toBe(unacked.batchId);
     expect(await delivery.ack(redelivered!.batchId)).toBe(true);
     expect(state.size).toBe(0);
   }, 30000);

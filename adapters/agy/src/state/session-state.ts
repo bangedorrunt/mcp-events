@@ -310,6 +310,35 @@ export class SessionState {
     return this.store.readPending().items.map(toInboxItem);
   }
 
+  /**
+   * @internal The core store handle, for the Phase B delivery interpreter
+   * (which owns store I/O). Undefined before initialize in memory mode.
+   */
+  get storeHandle(): StateStore | undefined {
+    return this.store;
+  }
+
+  /**
+   * @internal Resolve pending store ids to inbox observations for batch
+   * rendering. Missing ids are skipped so a render never fails delivery.
+   */
+  resolveInbox(ids: readonly string[]): InboxItem[] {
+    if (!this.store) return [];
+    let pending: PendingItemV1[];
+    try {
+      pending = this.store.readPending().items;
+    } catch {
+      return [];
+    }
+    const byId = new Map(pending.map(item => [item.id, item] as const));
+    const out: InboxItem[] = [];
+    for (const id of ids) {
+      const found = byId.get(id);
+      if (found) out.push(toInboxItem(found));
+    }
+    return out;
+  }
+
   async accept(item: InboxItem): Promise<void> {
     await this.initialize();
     const observation = item.observation;
