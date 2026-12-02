@@ -47,7 +47,17 @@ export interface StateStore {
   getCursor(watchKey: string): string | null;
   setCursor(watchKey: string, cursor: string | null): Promise<void>;
   retainCursors(watchKeys: Iterable<string>): Promise<void>;
+  /**
+   * @deprecated Pass watchKey (core review C11): the unscoped form matches an
+   * event id delivered on ANY watch and suppresses replays everywhere until it
+   * ages out. pi/claude wrappers and the conformance suite still use it until
+   * step 3 makes the key required and removes this fallback.
+   */
   hasDelivered(eventId: string, watchKey?: string): boolean;
+  /**
+   * @deprecated Pass watchKey (core review C11): unscoped marks stay bare and
+   * suppress every watch. Step 3 makes the key required.
+   */
   markDelivered(eventId: string, watchKey?: string): Promise<void>;
   storeBeforeAck(input: StoreBeforeAckInput): Promise<StoreBeforeAckResult>;
   claimPending(options: {owner: string; max: number; ceilingMs?: number; watchKey?: string}): Promise<PendingItemV1[]>;

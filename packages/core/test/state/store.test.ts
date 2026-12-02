@@ -806,3 +806,18 @@ describe('v1 file schemas (core review C8)', () => {
     expect(reopened.readPending().items).toHaveLength(1);
   });
 });
+
+describe('unscoped dedupe legacy fallback (core review C11)', () => {
+  it('unscoped reads still see scoped and bare ids until the key is required', async () => {
+    // Pins the deprecated contract step 3 removes: unscoped has() matches an
+    // id delivered on any watch; bare marks suppress every watch.
+    const dir = tempDir();
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
+    await store.initialize();
+    await store.markDelivered('e1', 'w1');
+    expect(store.hasDelivered('e1')).toBe(true);
+    expect(store.hasDelivered('e1', 'w2')).toBe(false);
+    await store.markDelivered('e2');
+    expect(store.hasDelivered('e2', 'w1')).toBe(true);
+  });
+});
