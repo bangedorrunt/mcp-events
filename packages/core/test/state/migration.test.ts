@@ -202,3 +202,63 @@ describe('migrateLegacyState', () => {
     expect(r2.migrated).toBe(false);
   });
 });
+
+describe('migration lock shares the store lock', () => {
+  it('initialize takes over a stale lock file left by a killed holder', async () => {
+    const dir = tempDir();
+    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    await store.initialize();
+    await store.storeBeforeAck({
+      watchKey: 'w1', seenEventId: 'e1', cursor: 'c1',
+      observation: {type: 'event', event: {eventId: 'e1', name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}},
+    });
+    // Simulate SIGKILL mid-hold: a lock file whose owner pid is dead.
+    const paths = statePaths(dir);
+    mkdirSync(join(dir, 'locks'), {recursive: true});
+    writeFileSync(paths.lock, JSON.stringify({pid: 99999999, ts: Date.now() - 60_000, token: 'dead-holder'}) + '\n');
+    // A fresh process starting up must take over, not fail with StateLockTimeout.
+    const restarted = openStateStore({stateDir: dir, adapter: 'pi'});
+    await restarted.initialize();
+    expect(restarted.hasDelivered('e1')).toBe(true);
+    expect(restarted.getCursor('w1')).toBe('c1');
+    const r = await restarted.storeBeforeAck({
+      watchKey: 'w1', seenEventId: 'e2', cursor: 'c2',
+      observation: {type: 'event', event: {eventId: 'e2', name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}},
+    });
+    expect(r.accepted).toBe(true);
+  });
+});
+
+describe('agy lone legacy inbox', () => {
+  const loneFx = join(dirname(fileURLToPath(import.meta.url)), '../fixtures/legacy/agy-lone');
+
+  it('migrates a lone <base>.json inbox with no cursor/watch siblings', async () => {
+    const dir = tempDir();
+    cpSync(loneFx, dir, {recursive: true});
+    const r = await migrateLegacyState({stateDir: dir, adapter: 'agy'});
+    expect(r.migrated).toBe(true);
+    expect(r.snapshot?.seenIncomplete).toBe(true);
+    const store = openStateStore({stateDir: dir, adapter: 'agy'});
+    await store.initialize();
+    const ids = store.readPending().items.map(i => i.id).sort();
+    expect(ids).toEqual(['event:e-lone-1', 'event:e-lone-2']);
+    // No cursor to rewind: fresh store has no cursor for the watch.
+    expect(store.getCursor('w1')).toBe(null);
+  });
+
+  it('lone pending items do not repeat: replay is duplicate, second migrate is a no-op', async () => {
+    const dir = tempDir();
+    cpSync(loneFx, dir, {recursive: true});
+    await migrateLegacyState({stateDir: dir, adapter: 'agy'});
+    const store = openStateStore({stateDir: dir, adapter: 'agy'});
+    await store.initialize();
+    const r = await store.storeBeforeAck({
+      watchKey: 'w1', seenEventId: 'e-lone-1',
+      observation: {type: 'event', event: {eventId: 'e-lone-1', name: 'example.changed', timestamp: '2026-01-01T00:00:00Z', data: {}}},
+    });
+    expect(r.duplicate).toBe(true);
+    const r2 = await migrateLegacyState({stateDir: dir, adapter: 'agy'});
+    expect(r2.migrated).toBe(false);
+    expect(store.readPending().items).toHaveLength(2);
+  });
+});

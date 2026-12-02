@@ -2,6 +2,7 @@ import {existsSync, readdirSync, readFileSync, statSync} from 'node:fs';
 import {join} from 'node:path';
 import type { AdapterId, CursorsFileV1, MigrationFileV1, PendingFileV1, PendingItemV1, SeenFileV1, WatchRecordV1, WatchesFileV1, WebhooksFileV1 } from '../state/types.js';
 import {readJsonFile, statePaths, writeJsonFileAtomic, ensureStateDir} from '../state/fs.js';
+import {acquireStateLock} from '../state/lock.js';
 import {createSeenSet} from '../state/seen.js';
 import type { LegacyReader, LegacyStateSnapshot, MigrationResult } from './types.js';
 
@@ -284,6 +285,15 @@ export function readAgyLegacy(stateDir: string): LegacyStateSnapshot | undefined
       if (f.endsWith(suf)) baseNames.add(f.slice(0, -suf.length));
     }
   }
+  // Lone legacy inbox with no .cursors/.watches/.webhooks siblings: an agy
+  // seat that queued events but never wrote a cursor. Seat base names are
+  // content hashes (64 hex + .json), so only those qualify — never v1
+  // filenames. The full filename is the base: sibling files would be
+  // <base>.cursors.json etc., and scoreAgySet reads <base> itself as inbox.
+  for (const f of files) {
+    const m = /^[0-9a-f]{64}\.json$/.exec(f);
+    if (m && !baseNames.has(m[0])) baseNames.add(m[0]);
+  }
   if (baseNames.size === 0) return undefined;
 
   const sets = [...baseNames].map(b => scoreAgySet(stateDir, b)).filter((s): s is AgySet => s !== null);
@@ -383,21 +393,10 @@ export async function migrateLegacyState(options: MigrateOptions): Promise<Migra
   const paths = statePaths(stateDir);
   ensureStateDir(stateDir);
 
-  // simple lock using O_EXCL spin - migration is infrequent; avoid Atomics.wait
-  const lockPath = paths.lock;
-  const {openSync, closeSync, writeSync, unlinkSync, mkdirSync: ms} = await import('node:fs');
-  ms(join(stateDir, 'locks'), {recursive: true});
-  const deadline = Date.now() + 5000;
-  let fd: number | undefined;
-  while (fd === undefined) {
-    try { fd = openSync(lockPath, 'wx', 0o644); writeSync(fd, JSON.stringify({pid: process.pid, ts: Date.now(), purpose: 'migration'}) + '\n'); closeSync(fd); }
-    catch (e: any) {
-      if (e?.code !== 'EEXIST') throw e;
-      if (Date.now() > deadline) throw new Error('StateLockTimeout: migration lock');
-      await new Promise(r => setTimeout(r, 25));
-      fd = undefined;
-    }
-  }
+  // Share the store lock (with stale-takeover): a SIGKILLed holder leaves the
+  // file behind, and a naive O_EXCL spin here would fail every future
+  // initialize with StateLockTimeout instead of taking over.
+  const handle = await acquireStateLock(paths.lock, {timeoutMs: 5000});
   try {
     const existingLayout = readJson(paths.layout);
     if (asObj(existingLayout)?.v === 1) return {migrated: false, layoutWritten: false};
@@ -414,7 +413,6 @@ export async function migrateLegacyState(options: MigrateOptions): Promise<Migra
       // no legacy, just ensure layout will be created by initialize; return not migrated
       return {migrated: false, layoutWritten: false};
     }
-
     // Write v1 files. Never rewind cursor.
     if (snapshot.watches) writeJsonFileAtomic(paths.watches, snapshot.watches);
     if (snapshot.cursors) writeJsonFileAtomic(paths.cursors, snapshot.cursors);
@@ -441,6 +439,6 @@ export async function migrateLegacyState(options: MigrateOptions): Promise<Migra
     writeJsonFileAtomic(paths.layout, layout);
     return {migrated: true, layoutWritten: true, migration, snapshot};
   } finally {
-    try { unlinkSync(lockPath); } catch {}
+    handle.release();
   }
 }
