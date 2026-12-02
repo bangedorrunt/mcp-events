@@ -1,7 +1,9 @@
 import {
   EventsInterpreter,
   type BatchView,
+  type ClientModel,
   type HostArms,
+  type ObservationDescriptor,
   type StateStore,
   type TimerControl,
   type WatchPhase,
@@ -59,6 +61,12 @@ export type WatchArms = {
   onClientStop?: (watchId: string) => void | Promise<void>;
   /** Persist a fold phase/status transition for a watch. */
   onPersistPhase?: (watchId: string, phase: WatchPhase, status: WatchStatus) => void | Promise<void>;
+  /** Deliver a fold-ordered observation (replaces the client.watch callback). */
+  onDeliverObservation?: (observation: ObservationDescriptor) => void | Promise<void>;
+  /** Persist a stream-position checkpoint for a watch. */
+  onCheckpointWrite?: (watchId: string, cursor: string | null) => void | Promise<void>;
+  /** React to a client-fold status transition for a watch. */
+  onNotifyStatus?: (watchId: string, status: ClientModel['status']) => void | Promise<void>;
 };
 
 export type DeliveryOptions = {
@@ -68,6 +76,8 @@ export type DeliveryOptions = {
   /** Watch/client arm implementations (the manager's open/close/persist effects).
    * Without them the watch fold still decides, but its commands are no-ops. */
   readonly watch?: WatchArms;
+  /** Delivery made progress (acked): parked redeliveries retry here. */
+  readonly onActivity?: (() => void) | undefined;
 };
 
 const FLUSH_MS = 100;
@@ -152,7 +162,9 @@ export class Delivery {
     if (!this.interp) {
       const arms: HostArms = {
         notifyText: text => this.notice(text),
-        notifyStatus: () => {},
+        notifyStatus: (status, watchId) => {
+          if (watchId !== undefined) void this.watchArms.onNotifyStatus?.(watchId, status);
+        },
         respondBatch: view => {
           const pending = this.pendingRespond;
           this.pendingRespond = null;
@@ -168,8 +180,10 @@ export class Delivery {
         clientStop: watchId => this.watchArms.onClientStop?.(watchId),
         transportFetchPage: (_cursor: string | null) => {},
         transportOpenStream: (_cursor: string | null) => {},
-        deliverObservation: _observation => {},
-        checkpointWrite: (_cursor: string | null) => {},
+        deliverObservation: observation => this.watchArms.onDeliverObservation?.(observation),
+        checkpointWrite: (cursor, watchId) => {
+          if (watchId !== undefined) void this.watchArms.onCheckpointWrite?.(watchId, cursor);
+        },
       };
       this.interp = new EventsInterpreter({
         store,
@@ -324,6 +338,7 @@ export class Delivery {
     if (!offered && !handed) return false;
     await interp.dispatchDelivery({type: 'batch.acked', batchId});
     await this.syncDegraded(interp);
+    this.options.onActivity?.();
     try {
       this.options.state.syncMemFromStore();
     } catch {

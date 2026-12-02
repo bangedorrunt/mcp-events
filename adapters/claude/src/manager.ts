@@ -6,8 +6,9 @@ import {existsSync, readFileSync} from 'node:fs';
 import {dirname, join, resolve} from 'node:path';
 import {
   createTransport, EventsClient, EventsClientError, EventsClientErrorCode, EventsWire, SessionState,
-  WebhookReceiver, selectDeliveryMode, type EventsConfig, type Observation, type Watch, type WatchOptions,
+  WebhookReceiver, selectDeliveryMode, type EventsConfig, type Observation, type WatchOptions,
 } from './core/index.js';
+import {ConsumerError} from '@mcp-events/core';
 import {readLocalConfig} from './config.js';
 import {resolveSessionStateDir} from './state-dir.js';
 import {canonical, eventTime} from './canonical.js';
@@ -17,6 +18,7 @@ import {INBOX_LIMITS} from './delivery.js';
 import {Delivery, type Clock, type DeliveryRoute} from './delivery.js';
 import {failureDiagnostic, webhookDiagnostic} from '@mcp-events/core';
 import type {WatchLifecycleMsg, WatchPhase, WatchStatus} from '@mcp-events/core';
+import type {ClientModel, ObservationDescriptor, TransportRunner} from '@mcp-events/core';
 import {WebhookHub} from './webhook-hub.js';
 
 type Phase = 'active' | 'catching-up' | 'stopped' | 'expired';
@@ -28,9 +30,9 @@ export type WatchDefinition = {
 type Configured = WatchOptions & {id: string; server: string; arguments: Record<string, z.JSONType>};
 type Failure = 'connection failed' | 'could not start' | 'unsupported schema' | 'failed';
 type SessionWatch = {
-  server: string; name: string; mode: DeliveryKind; options: Configured; definition?: WatchDefinition | undefined;
+  id: string; server: string; name: string; mode: DeliveryKind; options: Configured; definition?: WatchDefinition | undefined;
   accepting?: boolean | undefined; stopped?: boolean | undefined; warning?: string | undefined;
-  watch?: Watch | undefined; start: () => Promise<void>; starting?: Promise<void> | undefined;
+  runner?: TransportRunner | undefined; start: () => Promise<void>; starting?: Promise<void> | undefined;
   failure?: Failure | undefined; diagnostic?: string | undefined; sourceDiagnostic?: string | undefined; webhookDiagnostic?: string | undefined;
 };
 type Connection = {client: EventsClient; ready: Promise<void>; catalogFailed?: boolean};
@@ -60,6 +62,9 @@ class WatchClosed extends Error {}
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const HISTORY_LIMIT = 512;
+/** Bounded catch-up: at most this many pages, this long (mirrors the old client default backstop). */
+const CATCH_UP_MAX_PAGES = 100;
+const CATCH_UP_MAX_MS = 5000;
 
 function definitionOf({replaces, configuredId, maxEvents, maxAgeMs, ttlMs, expiresAt, warning, ...required}: WatchDefinition): WatchDefinition {
   return {
@@ -102,6 +107,12 @@ export class WatchManager {
         onClientStart: id => this.openWatch(id),
         onClientStop: id => this.stopClientWatch(id),
         onPersistPhase: (id, phase, status) => this.persistWatchPhase(id, phase, status),
+        onDeliverObservation: observation => this.deliverObservation(observation),
+        onCheckpointWrite: (watchId, cursor) => this.checkpointWrite(watchId, cursor),
+        onNotifyStatus: (watchId, status) => this.notifyClientStatus(watchId, status),
+      },
+      onActivity: () => {
+        void this.flushAllPending();
       },
     });
     this.receiver = this.webhookReceiver();
@@ -183,7 +194,7 @@ export class WatchManager {
   }
 
   private subscriptionKey(value: WatchOptions & {server: string}) { return canonical([value.server, value.name, value.arguments, value.mode]); }
-  private isRunning(entry: SessionWatch) { return Boolean(entry.starting || (entry.watch && entry.watch.status !== 'stopped')); }
+  private isRunning(entry: SessionWatch) { return Boolean(entry.starting || (entry.runner && entry.runner.status !== 'stopped')); }
   private duplicate(value: WatchOptions & {server: string}) {
     return [...this.watches].find(([, entry]) => this.isRunning(entry) && this.subscriptionKey({...entry.options, server: entry.server}) === this.subscriptionKey(value));
   }
@@ -273,10 +284,129 @@ export class WatchManager {
   }
 
   /** Stop the live client for a fold client.stop command. */
+  private readonly pendingRedelivery = new Map<string, Observation[]>();
+  private readonly flushing = new Set<string>();
+
+  /** Stop the live runner for a fold client.stop command. */
   private async stopClientWatch(id: string): Promise<void> {
     const entry = this.watches.get(id);
     if (!entry) return;
-    await entry.watch?.stop().catch(() => {});
+    const runner = entry.runner;
+    entry.runner = undefined;
+    this.pendingRedelivery.delete(id);
+    const interp = await this.supervisor();
+    if (interp) interp.detachTransport(id);
+    if (runner) await runner.close().catch(() => {});
+  }
+
+  /** Deliver one fold-ordered observation (replaces the client.watch callback). */
+  private async deliverObservation(obs: ObservationDescriptor): Promise<void> {
+    const entry = this.watches.get(obs.watch);
+    if (!entry?.definition) return;
+    if (this.closed || !entry.accepting) return;
+    const catchingUp = entry.definition.phase === 'catching-up';
+    if (obs.kind === 'status') {
+      const detail = (obs.detail ?? {}) as {status?: string; error?: unknown; deliveryStatus?: unknown};
+      if (detail.status === 'source-error' || detail.status === 'webhook-delivery') {
+        await this.deliverWithRetry(entry, catchingUp, {type: 'status', ...detail} as Observation);
+      }
+      return;
+    }
+    if (obs.kind === 'gap') {
+      await this.deliverWithRetry(entry, catchingUp, {type: 'gap', cursor: obs.cursor ?? null});
+      return;
+    }
+    await this.deliverWithRetry(entry, catchingUp, {
+      type: 'event',
+      event: {
+        eventId: obs.eventId ?? '',
+        name: obs.name ?? entry.name,
+        timestamp: obs.timestampMs !== undefined ? new Date(obs.timestampMs).toISOString() : new Date().toISOString(),
+        data: (obs.data ?? {}) as Record<string, z.JSONType>,
+        cursor: obs.cursor ?? null,
+      },
+    });
+  }
+
+  /** Redeliver parked observations in order; keeps what still does not fit. */
+  private async deliverWithRetry(entry: SessionWatch, catchingUp: boolean, observation: Observation): Promise<void> {
+    const pending = this.pendingRedelivery.get(entry.id);
+    if (pending !== undefined && pending.length > 0) {
+      pending.push(observation);
+      await this.flushPending(entry, catchingUp);
+      return;
+    }
+    try {
+      await this.acceptFor(entry, catchingUp)(observation);
+    } catch (error) {
+      if (error instanceof ConsumerError && error.retryable && !this.closed && entry.accepting) {
+        const queue = this.pendingRedelivery.get(entry.id) ?? [];
+        queue.push(observation);
+        this.pendingRedelivery.set(entry.id, queue);
+        await this.flushPending(entry, catchingUp);
+        return;
+      }
+      throw error;
+    }
+  }
+
+  private async flushPending(entry: SessionWatch, catchingUp?: boolean): Promise<void> {
+    if (this.flushing.has(entry.id)) return;
+    this.flushing.add(entry.id);
+    try {
+      const pending = this.pendingRedelivery.get(entry.id);
+      if (!pending || pending.length === 0) return;
+      const resuming = catchingUp ?? entry.definition?.phase === 'catching-up';
+      while (pending.length > 0) {
+        if (this.closed || !entry.accepting) return;
+        try {
+          await this.acceptFor(entry, resuming)(pending[0]!);
+          pending.shift();
+        } catch (error) {
+          if (error instanceof ConsumerError && error.retryable) return;
+          throw error;
+        }
+      }
+    } finally {
+      this.flushing.delete(entry.id);
+    }
+  }
+
+  private async flushAllPending(): Promise<void> {
+    for (const entry of this.watches.values()) {
+      if ((this.pendingRedelivery.get(entry.id)?.length ?? 0) === 0) continue;
+      await this.flushPending(entry);
+    }
+  }
+
+  /** Persist a stream-position checkpoint for a watch. Holds the cursor while
+   * redeliveries are parked so a crash still replays them. */
+  private async checkpointWrite(watchId: string, cursor: string | null): Promise<void> {
+    const entry = this.watches.get(watchId);
+    if (!entry || this.closed || !entry.accepting) return;
+    await this.flushPending(entry);
+    if ((this.pendingRedelivery.get(watchId)?.length ?? 0) > 0) return;
+    await this.state.setCursor(this.identity({id: entry.id, server: entry.server, mode: entry.mode, name: entry.name, arguments: entry.options.arguments}), cursor);
+  }
+
+  /** Finish a live start when the client fold goes active. Catch-up completion
+   * flows through the runner's closed handler instead. Fold-level dedupe
+   * makes repeat notifications safe. */
+  private async notifyClientStatus(watchId: string, status: ClientModel['status']): Promise<void> {
+    if (status.state !== 'active') return;
+    const entry = this.watches.get(watchId);
+    if (!entry?.definition || this.closed || entry.stopped) return;
+    if (entry.definition.phase === 'catching-up') return;
+    const interp = await this.supervisor();
+    if (!interp || this.closed) return;
+    if (!this.closed && !entry.stopped && entry.definition?.replaces) {
+      if (this.watches.has(entry.definition.replaces)) await this.stopWatch(entry.definition.replaces, false);
+      delete entry.definition.replaces;
+      this.save(entry, true);
+    }
+    entry.failure = undefined;
+    entry.diagnostic = undefined;
+    await interp.dispatchWatch(watchId, {type: 'client.connected', nowMs: this.options.services.clock.now()});
   }
 
   private acceptFor(entry: SessionWatch, catchingUp: boolean): (observation: Observation) => Promise<void> {
@@ -323,7 +453,7 @@ export class WatchManager {
     if (!entry) return;
     // Configured watches register without a saved definition; define one
     // in-memory (active) so the fold has a phase to transition and persist.
-    entry.definition = this.define(id, entry);
+    const definition = entry.definition = this.define(id, entry);
     const configured = entry.options;
     const key = this.identity(configured);
       const interp = await this.supervisor();
@@ -337,7 +467,10 @@ export class WatchManager {
         }
         await interp.dispatchWatch(id, {type: 'client.failed', reason, retryable, nowMs: this.options.services.clock.now(), jitter01: Math.random()});
       };
-      await entry.watch?.closed.catch(() => {});
+      const prev = entry.runner;
+      entry.runner = undefined;
+      interp.detachTransport(id);
+      if (prev) await prev.close().catch(() => {});
       await this.stopping;
       if (this.closed) return;
       try {
@@ -371,7 +504,7 @@ export class WatchManager {
           if (!connected.ok) throw new Error(connected.error);
           await connected.value.ready;
           client = connected.value.client;
-          if ((entry.watch !== undefined || entry.failure !== undefined) && !this.closed) await client.refresh();
+          if ((entry.runner !== undefined || entry.failure !== undefined) && !this.closed) await client.refresh();
         } catch (error) {
           await failed(`MCP Events could not restore or start watch "${configured.id}". ${failureDiagnostic(error)}${catchingUp ? ' Catch-up is incomplete; events may have been missed.' : ''}`, 'connection failed', true);
           return;
@@ -381,59 +514,60 @@ export class WatchManager {
           return;
         }
         entry.accepting = true;
-        const webhookIdentity = configured.mode === 'webhook' ? this.state.webhookIdentity(key) : undefined;
+        if (client.catalogIssues.some(issue => issue.name === configured.name)) {
+          await failed(`MCP Events could not start watch "${configured.id}" because its event schemas are unsupported or invalid. Check the server's event schemas.`, 'unsupported schema', false);
+          return;
+        }
         const supported = client.list().find(event => event.name === configured.name)?.delivery ?? [];
-        let replayMode = configured.mode;
-        if (catchingUp && (configured.mode !== 'webhook' || !supported.includes('webhook'))) {
-          if (supported.includes('poll')) replayMode = 'poll';
-          else if (supported.includes('push')) replayMode = 'push';
-        }
-        const watch = client.watch({
-          ...configured, mode: replayMode, webhookIdentity, cursor: this.state.getCursor(key),
-          ttlMs: this.state.mode !== 'persistent' && configured.ttlMs === null ? undefined : configured.ttlMs,
-        }, this.acceptFor(entry, catchingUp), async cursor => {
-          if (this.closed) throw new WatchClosed('The event session has closed.');
-          await this.state.setCursor(key, cursor);
-        }, catchingUp && entry.definition?.expiresAt !== undefined ? {until: entry.definition.expiresAt} : undefined);
-        entry.watch = watch;
-        void watch.closed.catch(error => {
-          if (this.closed || entry.watch !== watch) return;
-          const retryable = !(error instanceof EventsClientError && error.code === EventsClientErrorCode.UnsupportedEventSchema);
-          entry.diagnostic = failureDiagnostic(error);
-          entry.failure = retryable ? 'failed' : 'unsupported schema';
-          if (retryable) {
-            this.report(`MCP Events watch "${configured.id}" stopped. ${entry.diagnostic}`);
-          } else {
-            this.report(`MCP Events watch "${configured.id}" stopped because its event schemas are unsupported or invalid. Check the server's event schemas.`);
-          }
-          void interp.dispatchWatch(id, {type: 'client.failed', reason: entry.diagnostic, retryable, nowMs: this.options.services.clock.now(), jitter01: Math.random()});
-        });
+        const replayMode: DeliveryKind = catchingUp
+          ? (supported.includes('poll') ? 'poll' : supported.includes('push') ? 'push' : 'webhook')
+          : configured.mode;
+        const cursor = this.state.getCursor(key);
         if (catchingUp) {
-          await watch.closed;
-          if (this.closed) return;
-          if (entry.definition?.phase === 'catching-up') {
-            entry.definition.phase = 'expired';
-            if (!watch.replayComplete) await this.warn(entry, `MCP Events watch "${configured.id}" expired. Bounded catch-up ended; completeness is unknown and events may have been missed.`);
-            else { await this.save(entry); this.report(`MCP Events watch "${configured.id}" expired. Available polling pages have been drained; accepted events remain queued for delivery.`); }
-          }
-          await interp.dispatchWatch(id, {type: 'catchup.done', nowMs: this.options.services.clock.now()});
-          await interp.dispatchWatch(id, {type: 'expiry.fired', nowMs: this.options.services.clock.now()});
-          return;
+          await interp.dispatchClient(id, {type: 'catchup.started', untilMs: entry.definition.expiresAt!, maxPages: CATCH_UP_MAX_PAGES, nowMs: this.options.services.clock.now()});
         }
-        await watch.ready;
-        if (this.closed || entry.stopped) {
-          await watch.stop().catch(() => {});
-          await interp.dispatchWatch(id, {type: 'stop.requested'});
-          return;
-        }
-        if (!this.closed && !entry.stopped && entry.definition?.replaces) {
-          if (this.watches.has(entry.definition.replaces)) await this.stopWatch(entry.definition.replaces, false);
-          delete entry.definition.replaces;
-          this.save(entry, true);
-        }
-        entry.failure = undefined;
-        entry.diagnostic = undefined;
-        await interp.dispatchWatch(id, {type: 'client.connected', nowMs: this.options.services.clock.now()});
+        const runner = client.createRunner(
+          {
+            watchId: id,
+            mode: replayMode,
+            name: entry.name,
+            args: entry.options.arguments,
+            cursor,
+            maxEvents: entry.options.maxEvents ?? 50,
+            ...(entry.options.maxAgeMs === undefined ? {} : {maxAgeMs: entry.options.maxAgeMs}),
+            ...(this.state.mode !== 'persistent' && entry.options.ttlMs === null ? {} : {ttlMs: entry.options.ttlMs}),
+            catchUp: catchingUp && entry.definition.expiresAt !== undefined
+              ? {untilMs: entry.definition.expiresAt, maxPages: CATCH_UP_MAX_PAGES, maxMs: CATCH_UP_MAX_MS}
+              : undefined,
+            webhook: replayMode === 'webhook'
+              ? {identity: this.state.webhookIdentity(key)}
+              : undefined,
+          },
+          msg => interp.dispatchClient(id, msg),
+        );
+        entry.runner = runner;
+        interp.attachTransport(id, runner);
+        runner.start();
+        void runner.closed.then(
+          async ({replayComplete}) => {
+            if (this.closed || entry.runner !== runner || !catchingUp) return;
+            definition.phase = 'expired';
+            if (!replayComplete) {
+              await this.warn(entry, `MCP Events watch "${configured.id}" expired. Bounded catch-up ended; completeness is unknown and events may have been missed.`);
+            } else {
+              await this.save(entry);
+              this.report(`MCP Events watch "${configured.id}" expired. Available polling pages have been drained; accepted events remain queued for delivery.`);
+            }
+            await interp.dispatchWatch(id, {type: 'catchup.done', nowMs: this.options.services.clock.now()});
+            await interp.dispatchWatch(id, {type: 'expiry.fired', nowMs: this.options.services.clock.now()});
+          },
+          error => {
+            if (this.closed || entry.stopped || entry.runner !== runner) return;
+            const reason = error instanceof Error ? error.message : failureDiagnostic(error);
+            void failed(reason, 'failed', false);
+          },
+        );
+        return;
       } catch (error) {
         if (this.closed || entry.stopped) return;
         const retryable = this.isRetryableStartError(error);
@@ -463,7 +597,7 @@ export class WatchManager {
       id, server: entry.server, name: entry.name, arguments: entry.options.arguments, mode: entry.mode,
       source: entry.definition ? 'conversation' : 'config', configuredId: entry.definition?.configuredId, lifetime: this.lifetime(entry),
       expiresAt: entry.definition?.expiresAt, phase: entry.definition?.phase,
-      status: entry.starting ? 'starting' : entry.failure ?? entry.watch?.status ?? 'stopped',
+      status: entry.starting ? 'starting' : entry.failure ?? entry.runner?.status ?? 'stopped',
       pending: this.state.snapshot().filter(item => item.watch === id).length,
       warnings: [entry.warning, entry.diagnostic, entry.sourceDiagnostic, entry.webhookDiagnostic].filter((w): w is string => Boolean(w)),
     };
@@ -484,20 +618,27 @@ export class WatchManager {
     this.define(id, entry).phase = 'stopped';
     const current = this.currentOverride(entry);
     this.save(entry, persistOverride && (current === undefined || current === id));
-    await entry.watch?.stop();
+    const runner = entry.runner;
+    entry.runner = undefined;
+    this.pendingRedelivery.delete(id);
+    const interp = await this.supervisor();
+    if (interp) interp.detachTransport(id);
+    if (runner) await runner.close().catch(() => {});
     await entry.starting;
-    await entry.watch?.stop();
+    const late = this.watches.get(id)?.runner;
+    entry.runner = undefined;
+    if (late) await late.close().catch(() => {});
     entry.failure = undefined;
     return accepted(undefined);
   }
 
   private register(configured: Configured, definition?: WatchDefinition): SessionWatch {
     const key = this.identity(configured);
-    const entry: SessionWatch = {server: configured.server, name: configured.name, mode: configured.mode, options: configured, definition, warning: definition?.warning, start: async () => {}};
+    const entry: SessionWatch = {id: configured.id, server: configured.server, name: configured.name, mode: configured.mode, options: configured, definition, warning: definition?.warning, start: async () => {}};
     this.watches.set(configured.id, entry);
     entry.start = () => {
       if (entry.starting) return entry.starting;
-      if (entry.watch && entry.watch.status !== 'stopped') return Promise.resolve();
+      if (entry.runner && entry.runner.status !== 'stopped') return Promise.resolve();
       if (entry.definition?.phase === 'stopped' || entry.definition?.phase === 'expired') return Promise.resolve();
       entry.stopped = false;
       entry.starting = (async () => {
@@ -592,11 +733,11 @@ export class WatchManager {
     await this.state.saveWatch(definition, undefined, this.historyCapacity());
     this.pruneHistory();
     if (old && old.server === input.server && old.name === input.name && canonical(old.options.arguments) === canonical(input.arguments)) {
-      await this.state.setCursor(this.identity(this.configuredFrom(definition)), old.watch?.cursor ?? null);
+      await this.state.setCursor(this.identity(this.configuredFrom(definition)), old.runner?.position ?? null);
     }
     const entry = this.register(this.configuredFrom(definition), definition);
     await entry.start();
-    if (entry.failure || entry.watch?.status !== 'active') {
+    if (entry.failure || entry.runner?.status !== 'active') {
       await this.stopWatch(definition.id, false);
       await this.state.removeWatch(definition.id);
       await this.pruneHistory();
@@ -640,7 +781,7 @@ export class WatchManager {
   async restart(id: string): Promise<string> {
     const entry = this.watches.get(id);
     if (!entry) return `MCP Events watch "${id}" was not found. Run /mcp-events status to list watches.`;
-    if (entry.watch && entry.watch.status !== 'stopped') return `MCP Events watch "${id}" is already running.`;
+    if (entry.runner && entry.runner.status !== 'stopped') return `MCP Events watch "${id}" is already running.`;
     if (entry.definition) {
       const current = this.currentOverride(entry);
       if (current && current !== id) return `MCP Events watch "${id}" was replaced. Run /mcp-events status to find the current watch.`;
@@ -650,7 +791,7 @@ export class WatchManager {
     }
     await entry.start();
     if (entry.failure) return `MCP Events watch "${id}" could not start. ${entry.diagnostic ?? ''}`.trim();
-    return `MCP Events watch "${id}" is ${entry.watch?.status === 'active' ? 'active' : 'starting'}.`;
+    return `MCP Events watch "${id}" is ${entry.runner?.status === 'active' ? 'active' : 'starting'}.`;
   }
 
   async stopAll() {
@@ -661,7 +802,7 @@ export class WatchManager {
   status(): string {
     const running = [...this.watches.values()].filter(entry => this.isRunning(entry)).length;
     const lines = [...this.watches].map(([id, entry]) => [
-      `${id}: ${entry.starting ? 'starting' : entry.failure ?? entry.watch?.status ?? 'stopped'} — ${entry.server} / ${entry.name} (${entry.mode})`,
+      `${id}: ${entry.starting ? 'starting' : entry.failure ?? entry.runner?.status ?? 'stopped'} — ${entry.server} / ${entry.name} (${entry.mode})`,
       ...[this.lifetime(entry), entry.warning, entry.diagnostic, entry.sourceDiagnostic, entry.webhookDiagnostic].filter(Boolean).map(text => `  ${text}`),
     ].join('\n'));
     const catalogWarnings = [...this.clients].filter(([, connection]) => connection.catalogFailed)
