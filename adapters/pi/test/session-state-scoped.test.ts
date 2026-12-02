@@ -71,19 +71,23 @@ describe('pi inbox per-subscription dedupe', () => {
     const second = new SessionState(dir);
     await second.initialize();
     await first.accept({server: 's', watch: 'wk1', observation: evt('e1')});
-    await first.acknowledgeDelivered([scopedEventPendingId('wk1', 'e1')]);
+    // Ack through the store (the delivery fold owns acking now); the mem
+    // mirror follows, and the seen-set suppresses the replayed event.
+    const store = (first as any).store;
+    await store.acknowledgePending([scopedEventPendingId('wk1', 'e1')]);
+    first.syncMemFromStore();
     await second.accept({server: 's', watch: 'wk1', observation: evt('e1')});
     expect(second.snapshot()).toHaveLength(0);
-    const store = (second as any).store;
     expect(store.readPending().items).toHaveLength(0);
   });
 
-  it('memory claims use scoped ids so a second watch is not skipped (P8)', async () => {
-    const state = new SessionState();
+  it('store claims use scoped ids so a second watch is not skipped (P8)', async () => {
+    const state = new SessionState(tempDir());
+    await state.initialize();
     await state.accept({server: 's', watch: 'wk1', observation: evt('e1')});
     await state.accept({server: 's', watch: 'wk2', observation: evt('e1')});
-    const claimed = await state.claimForDelivery('owner-a', 10);
-    expect(claimed.map(i => i.id).sort()).toEqual(
+    const store = (state as any).store;
+    expect(store.readPending().items.map((i: {id: string}) => i.id).sort()).toEqual(
       [scopedEventPendingId('wk1', 'e1'), scopedEventPendingId('wk2', 'e1')].sort(),
     );
   });
