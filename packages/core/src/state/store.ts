@@ -42,15 +42,15 @@ export interface StateStore {
   setCursor(watchKey: string, cursor: string | null): Promise<void>;
   retainCursors(watchKeys: Iterable<string>): Promise<void>;
   /**
-   * @deprecated Pass watchKey (core review C11): the unscoped form matches an
-   * event id delivered on ANY watch and suppresses replays everywhere until it
-   * ages out. pi/claude wrappers and the conformance suite still use it until
-   * step 3 makes the key required and removes this fallback.
+   * Unscoped fallback (legacy): matches an event id delivered on ANY watch
+   * and suppresses replays everywhere until it ages out. Kept for the pi/claude
+   * pass-through wrappers and conformance no-claim scenarios; making the key
+   * required awaits their interface updates (bd-alfv0 step-3 follow-up).
    */
   hasDelivered(eventId: string, watchKey?: string): boolean;
   /**
-   * @deprecated Pass watchKey (core review C11): unscoped marks stay bare and
-   * suppress every watch. Step 3 makes the key required.
+   * Unscoped fallback (legacy): unscoped marks stay bare and suppress every
+   * watch. Removal awaits the same wrapper updates as hasDelivered.
    */
   markDelivered(eventId: string, watchKey?: string): Promise<void>;
   storeBeforeAck(input: StoreBeforeAckInput): Promise<StoreBeforeAckResult>;
@@ -60,9 +60,11 @@ export interface StateStore {
    * expired; renew the survivor instead of reusing a dead lease. */
   renewClaim(owner: string, claimId: string, ceilingMs?: number): Promise<void>;
   /**
-   * @deprecated Prefer acknowledgeClaim with an explicit claim id so a stale
-   * bridge cannot ack items a successor claimed. Without a claim id this
-   * prunes the ids from every claim, as before.
+   * Prune items without a claim id (legacy crash-window and prefix-ack paths).
+   * Prefer acknowledgeClaim with an explicit claim id so a stale bridge cannot
+   * ack items a successor claimed. Requiring options awaits the pi/claude
+   * prefix-ack and multi-claim fallback paths plus the conformance no-claim
+   * scenarios (bd-alfv0 step-3 follow-up).
    */
   acknowledgePending(itemIds: readonly string[], options?: {claimId?: string; owner?: string}): Promise<void>;
   /** Release a claim early (e.g. failed host send) without dropping its items;
