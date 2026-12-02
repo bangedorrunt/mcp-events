@@ -68,9 +68,11 @@ function adapterVersion(): string {
     : coreVersion();
 }
 
+// REVISION sits next to the module: plugins/mcp-events/dist/REVISION in bundles
+// (stamped by scripts/write-revision.mjs), absent in src trees (vitest).
 function coreRev(): string {
   try {
-    const revPath = fileURLToPath(new URL('../../REVISION', import.meta.url));
+    const revPath = fileURLToPath(new URL('./REVISION', import.meta.url));
     if (existsSync(revPath)) return readFileSync(revPath, 'utf8').trim() || 'unknown';
   } catch { /* unknown revision */ }
   return 'unknown';
