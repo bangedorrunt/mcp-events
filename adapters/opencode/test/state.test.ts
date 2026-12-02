@@ -32,6 +32,28 @@ function event(eventId = "evt-1"): Observation {
 }
 
 describe("WatchStore (core-backed)", () => {
+  it("keeps each watch's batch scoped to its own pending items", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "oc-mcp-events-state-"))
+    try {
+      const shared = await WatchStore.openShared(dir, {})
+      const defA = {...definition(), id: "watch-a"}
+      const defB = {...definition(), id: "watch-b"}
+      const storeA = await WatchStore.create(storage(), watchStateKey(dir, "watch-a"), "/project", defA, {}, dir, shared)
+      const storeB = await WatchStore.create(storage(), watchStateKey(dir, "watch-b"), "/project", defB, {}, dir, shared)
+      await storeA.accept(event("evt-a"))
+      await storeB.accept(event("evt-b"))
+      const batchA = await storeA.beginBatch()
+      const batchB = await storeB.beginBatch()
+      // Watch-scoped claims: neither bridge takes the other's pending item.
+      expect(batchA?.items.map(i => i.id)).toHaveLength(1)
+      expect(batchB?.items.map(i => i.id)).toHaveLength(1)
+      expect(batchA?.items[0]?.id).not.toBe(batchB?.items[0]?.id)
+      await storeA.acknowledgeBatch(batchA!.id)
+      await storeB.acknowledgeBatch(batchB!.id)
+      expect(storeA.pendingCount).toBe(0)
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+
   it("writes canonical v1 state files in stateDir", async () => {
     const dir = mkdtempSync(join(tmpdir(), "oc-mcp-events-state-"))
     try {

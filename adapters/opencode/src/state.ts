@@ -1,10 +1,22 @@
-import { randomUUID } from "node:crypto"
 import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { z } from "zod"
 import type { DeliveryMode, PayloadMode, WatchConfig } from "./config.js"
-import { openStateStore, type Observation, type StateStore, type PendingItemV1, type WatchRecordV1 } from "@mcp-events/core"
+import {
+  EventsInterpreter,
+  openStateStore,
+  systemTimers,
+  type BatchView,
+  type HostArms,
+  type Observation,
+  type StateStore,
+  type PendingItemV1,
+  type TimerControl,
+  type WatchPhase as FoldWatchPhase,
+  type WatchStatus as FoldWatchStatus,
+  type WatchRecordV1,
+} from "@mcp-events/core"
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 export type StorageJsonValue = null | boolean | number | string | readonly StorageJsonValue[] | { readonly [key: string]: StorageJsonValue }
@@ -116,6 +128,11 @@ export class WatchStore {
   private lastErrorValue: string | undefined
   private tail: Promise<void> = Promise.resolve()
   private lastGapCursor: string | null | undefined = undefined
+  private interp: EventsInterpreter | null = null
+  private closedValue = false
+  private pendingRespond: ((batch: BatchView | undefined) => void) | null = null
+  private readonly timers: TimerControl = systemTimers()
+  private readonly ownerValue: string
 
   private constructor(
     private readonly store: StateStore,
@@ -128,6 +145,9 @@ export class WatchStore {
     this.definitionValue = parsed.definition
     this.runState = parsed.stopped ? 'stopped-user' : parsed.status === 'stopped' ? 'stopped-transport' : parsed.status
     this.lastErrorValue = parsed.lastError
+    // Claim owner: per watch and per process, so a restarted bridge never
+    // mistakes a dead process's claim for its own live one.
+    this.ownerValue = `opencode:${process.pid}:${this.definitionValue.id}`
   }
 
   static async openShared(storeDir: string, limits: StoreLimits = {}): Promise<StateStore> {
@@ -248,30 +268,155 @@ export class WatchStore {
   /** Claim owner: per watch and per process, so a restarted bridge never
    * mistakes a dead process's claim for its own live one. */
   private owner(): string {
-    return `opencode:${process.pid}:${this.definitionValue.id}`
+    return this.ownerValue
+  }
+
+  private async interpOrNull(): Promise<EventsInterpreter | null> {
+    if (this.closedValue) return null
+    const arms: HostArms = {
+      notifyText: () => {},
+      notifyStatus: () => {},
+      respondBatch: view => {
+        const pending = this.pendingRespond
+        this.pendingRespond = null
+        pending?.(view)
+      },
+      respondEmpty: () => {
+        const pending = this.pendingRespond
+        this.pendingRespond = null
+        pending?.(undefined)
+      },
+      persistPhase: (_watchId: string, _phase: FoldWatchPhase, _status: FoldWatchStatus) => {},
+      clientStart: (_watchId: string) => {},
+      clientStop: (_watchId: string) => {},
+      transportFetchPage: (_cursor: string | null) => {},
+      transportOpenStream: (_cursor: string | null) => {},
+      deliverObservation: _observation => {},
+      checkpointWrite: (_cursor: string | null) => {},
+    }
+    if (!this.interp) {
+      this.interp = new EventsInterpreter({
+        store: this.store,
+        arms,
+        owner: this.owner(),
+        timers: this.timers,
+      })
+      try {
+        await this.interp.start()
+      } catch {
+        this.interp = null
+        return null
+      }
+    }
+    return this.closedValue ? null : this.interp
+  }
+
+  /** Adopt live own claims the fold hasn't seen (reload/crash recovery) by
+   * feeding them as stored items under their existing claim ids; the next
+   * serve probes them fenced and dead claims converge out. */
+  private async adoptOutstanding(interp: EventsInterpreter): Promise<void> {
+    const model = interp.deliveryModel
+    if (model.kind !== 'open') return
+    if (model.held.length > 0 || model.offer.kind !== 'none' || model.handedOff.length > 0 || model.pendingServe !== null) return
+    const inflight = (this.store.readPending().inflight ?? []) as Array<{id: string; owner: string; itemIds: readonly string[]}>
+    const mine = inflight.filter(c => c.owner === this.owner())
+    if (mine.length === 0) return
+    const byId = new Map(this.store.readPending().items.filter(i => i.watchKey === this.definitionValue.id).map(i => [i.id, i] as const))
+    for (const claim of mine) {
+      const items = claim.itemIds.map(id => byId.get(id as string)).filter((i): i is PendingItemV1 => i !== undefined)
+      if (items.length === 0) continue
+      const descriptors = []
+      for (const item of items) {
+        const kind = item.observation.type === 'event' ? 'event' as const : item.observation.type === 'gap' ? 'gap' as const : undefined
+        if (kind === undefined) continue
+        descriptors.push({id: item.id as never, watch: item.watchKey, kind, byteLength: Buffer.byteLength(JSON.stringify(item.observation), 'utf8')})
+      }
+      if (descriptors.length === 0) continue
+      await interp.dispatchDelivery({type: 'items.stored', items: descriptors, claimId: claim.id as never})
+    }
+  }
+
+  /** One fold round trip; exactly one respond per demand. Throws when the
+   * fold reports the store unavailable, so the manager surfaces a diagnostic
+   * instead of spinning silently on an empty inbox. */
+  private async roundTripDrain(): Promise<BatchView | undefined> {
+    const interp = await this.interpOrNull()
+    if (!interp) return undefined
+    await this.adoptOutstanding(interp)
+    let settled: BatchView | undefined
+    let responded = false
+    this.pendingRespond = batch => {
+      settled = batch
+      responded = true
+    }
+    try {
+      await interp.dispatchDelivery({type: 'drain.requested', maxEvents: 100, maxBytes: 8 * 1024 * 1024, watchKey: this.definitionValue.id})
+    } finally {
+      this.pendingRespond = null
+    }
+    if (!responded) return undefined
+    const model = interp.deliveryModel
+    if (model.kind === 'open' && model.persistence.kind === 'degraded') {
+      throw new StateError('Event store unavailable, delivery degraded')
+    }
+    return settled
+  }
+
+  private materialize(view: BatchView): {id: string; items: readonly PendingObservation[]} | undefined {
+    const byId = new Map(this.store.readPending().items.map(i => [i.id, i] as const))
+    const items: PendingObservation[] = []
+    for (const id of view.itemIds.map(String)) {
+      const found = byId.get(id)
+      if (!found) return undefined
+      items.push({id: found.id, observation: found.observation as any})
+    }
+    if (items.length === 0) return undefined
+    return {id: view.batchId, items}
   }
 
   async beginBatch(): Promise<BatchLease | undefined> {
     return this.serialize(async () => {
-      const inflight = (this.store.readPending().inflight ?? []) as any[]
-      const mine = inflight.find(c => c.owner === this.owner())
-      if (mine) {
-        const byId = new Map(this.store.readPending().items.filter(i => i.watchKey === this.definitionValue.id).map(i => [i.id, i]))
-        const items = mine.itemIds.map((id: string) => byId.get(id)).filter(Boolean).map((i: any) => ({ id: i.id, observation: i.observation }))
-        return { id: mine.id, items, definition: this.definitionValue, cursor: this.store.getCursor(this.definitionValue.id), ...(mine.sessionID ? { sessionID: mine.sessionID } : {}) }
+      const interp = await this.interpOrNull()
+      if (!interp) return undefined
+      // Re-serve an unacked batch instead of claiming anew: a second
+      // beginBatch while one is in flight returns the same lease.
+      const model = interp.deliveryModel
+      if (model.kind !== 'open') return undefined
+      if (model.handedOff.length > 0) {
+        const memo = model.handedOff[model.handedOff.length - 1]!
+        const lease = this.materialize(memo)
+        if (lease) return {...lease, definition: this.definitionValue, cursor: this.store.getCursor(this.definitionValue.id), ...(this.claimSession(memo.claims) ?? {})}
       }
-      const items = await this.store.claimPending({ owner: this.owner(), max: 100, watchKey: this.definitionValue.id })
-      if (items.length === 0) return undefined
-      const claim = (this.store.readPending().inflight ?? []).find((c: any) => c.owner === this.owner())
-      return { id: claim?.id ?? `claim-${randomUUID()}`, items: items.map(i => ({ id: i.id, observation: i.observation as any })), definition: this.definitionValue, cursor: this.store.getCursor(this.definitionValue.id), ...(claim?.sessionID ? { sessionID: claim.sessionID } : {}) }
+      const view = await this.roundTripDrain()
+      if (!view) return undefined
+      const lease = this.materialize(view)
+      if (!lease) return undefined
+      return {...lease, definition: this.definitionValue, cursor: this.store.getCursor(this.definitionValue.id), ...(this.claimSession(view.claims) ?? {})}
     })
+  }
+
+  /** Session binding stamped on the serving claim, if any. */
+  private claimSession(claims: ReadonlyArray<{claimId: unknown}>): {sessionID: string} | undefined {
+    const inflight = (this.store.readPending().inflight ?? []) as Array<{id: unknown; sessionID?: string}>
+    for (const claim of claims) {
+      const found = inflight.find(c => c.id === claim.claimId)
+      if (found?.sessionID !== undefined) return {sessionID: found.sessionID}
+    }
+    return undefined
   }
 
   async acknowledgeBatch(id: string): Promise<void> {
     await this.serialize(async () => {
-      const claim = (this.store.readPending().inflight ?? []).find((c: any) => c.id === id)
-      if (!claim || claim.owner !== this.owner()) throw new StateError("In-flight batch acknowledgement does not match")
-      await this.store.acknowledgePending(claim.itemIds, {claimId: id, owner: this.owner()})
+      const interp = await this.interpOrNull()
+      if (!interp) throw new StateError('In-flight batch acknowledgement does not match')
+      const model = interp.deliveryModel
+      const known = model.kind === 'open' && model.handedOff.some(batch => batch.batchId === id)
+      if (!known) throw new StateError('In-flight batch acknowledgement does not match')
+      await interp.dispatchDelivery({type: 'batch.acked', batchId: id})
+      const after = interp.deliveryModel
+      if (after.kind === 'open' && after.persistence.kind === 'degraded') {
+        throw new StateError('Event store unavailable, delivery degraded')
+      }
     })
   }
 
@@ -304,15 +449,22 @@ export class WatchStore {
 
   async bindBatchSessionID(batchID: string, sessionID: string): Promise<boolean> {
     return this.serialize(async () => {
-      const pending = this.store.readPending() as any
-      const inflight = (pending.inflight ?? []) as any[]
-      const found = inflight.find((c: any) => c.id === batchID)
-      if (!found || found.owner !== this.owner()) throw new StateError("In-flight batch session binding does not match")
-      return this.store.bindClaimSession(batchID, sessionID)
+      const interp = await this.interpOrNull()
+      const model = interp?.deliveryModel
+      const batch = model?.kind === 'open' ? model.handedOff.find(b => b.batchId === batchID) : undefined
+      if (!interp || !batch) throw new StateError("In-flight batch session binding does not match")
+      let bound = true
+      for (const claim of batch.claims) {
+        bound = (await this.store.bindClaimSession(claim.claimId as string, sessionID)) && bound
+      }
+      return bound
     })
   }
 
   async destroy(): Promise<void> {
+    this.closedValue = true
+    this.interp?.close()
+    this.interp = null
     await this.serialize(async () => { await this.store.removeWatch(this.definitionValue.id) })
   }
 
