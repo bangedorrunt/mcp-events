@@ -10,7 +10,7 @@ import {SessionState as AgySessionState} from '../../../adapters/agy/src/state/s
 // bd-k6cfk: per-subscription dedupe through every adapter's inbox. SEP-3415
 // dedupe is per (watch, event): two watches (and two servers) numbering an
 // event the same id must both deliver, and acking one must not suppress the
-// other. The agy ack case is it.fails until the watchKey ack fix lands.
+// other.
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -142,10 +142,11 @@ describe('dedupe-scoped: agy', () => {
     expect(state.snapshot().map(i => `${i.server}/${i.watch}`).sort()).toEqual(['s1/wk1', 's2/wk2']);
   });
 
-  it.fails('acking one watch does not suppress the other (fails until the watchKey ack fix lands)', async () => {
+  it('acking one watch does not suppress the other', async () => {
     const state = new AgySessionState(tempDir('mcp-events-conf-agy-'));
     await state.accept({server: 's1', watch: 'wk1', observation: evt('e1')});
-    await state.markDelivered('e1');
+    const claimed = await state.claimItems('dedupe-test', 10);
+    await state.acknowledgeItems(claimed.map(i => i.id));
     await state.accept({server: 's2', watch: 'wk2', observation: evt('e1')});
     expect(state.snapshot().map(i => i.watch)).toEqual(['wk2']);
   });

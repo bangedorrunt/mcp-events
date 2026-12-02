@@ -278,31 +278,65 @@ export class ConversationWatchManager {
     }
   }
 
+  private seatStoreFile(dir: string, name: string): string | undefined {
+    // New layout keeps the store under state/; tolerate a flat pre-layout seat.
+    for (const p of [join(dir, 'state', name), join(dir, name)]) {
+      try {
+        if (statSync(p).isFile()) return p;
+      } catch { /* ignore */ }
+    }
+    return undefined;
+  }
+
+  private seatMtimeMs(dir: string): number {
+    let mtimeMs = 0;
+    const scan = (d: string, descend: boolean) => {
+      let entries: string[];
+      try {
+        entries = readdirSync(d);
+      } catch {
+        return;
+      }
+      for (const name of entries) {
+        if (name === 'locks' || name.endsWith('.adopted')) continue;
+        const full = join(d, name);
+        let st;
+        try {
+          st = statSync(full);
+        } catch {
+          continue;
+        }
+        if (st.isFile()) mtimeMs = Math.max(mtimeMs, st.mtimeMs);
+        else if (st.isDirectory() && descend && name === 'state') scan(full, false);
+      }
+    };
+    scan(dir, true);
+    return mtimeMs;
+  }
+
   private scoreSeatDir(dir: string): {dir: string; sig?: string; progress: number; mtimeMs: number} | null {
+    const watchesPath = this.seatStoreFile(dir, 'watches.json');
+    if (!watchesPath) return null;
     let watches: {watches?: Array<{server?: unknown; name?: unknown; arguments?: unknown; mode?: unknown}>};
     try {
-      watches = JSON.parse(readFileSync(join(dir, 'watches.json'), 'utf8')) as typeof watches;
-    } catch { return null; }
+      watches = JSON.parse(readFileSync(watchesPath, 'utf8')) as typeof watches;
+    } catch {
+      return null;
+    }
     const ids = (watches.watches ?? []).map(w => canonical([w.server, w.name, w.arguments, w.mode ?? null])).sort();
     const sig = ids.length ? canonical(ids) : undefined;
     let progress = 0;
-    let mtimeMs = 0;
-    try {
-      for (const name of readdirSync(dir)) {
-        if (name === 'locks' || name.endsWith('.adopted')) continue;
-        try {
-          const st = statSync(join(dir, name));
-          if (st.isFile()) mtimeMs = Math.max(mtimeMs, st.mtimeMs);
-        } catch { /* ignore */ }
-      }
-    } catch { /* ignore */ }
-    try {
-      const cursors = JSON.parse(readFileSync(join(dir, 'cursors.json'), 'utf8')) as {cursors?: Record<string, unknown>};
-      for (const value of Object.values(cursors.cursors ?? {})) {
-        const seq = typeof value === 'object' && value !== null ? (value as {seq?: unknown}).seq : Number(value);
-        if (typeof seq === 'number' && Number.isFinite(seq)) progress = Math.max(progress, seq);
-      }
-    } catch { /* ignore */ }
+    const mtimeMs = this.seatMtimeMs(dir);
+    const cursorsPath = this.seatStoreFile(dir, 'cursors.json');
+    if (cursorsPath) {
+      try {
+        const cursors = JSON.parse(readFileSync(cursorsPath, 'utf8')) as {cursors?: Record<string, unknown>};
+        for (const value of Object.values(cursors.cursors ?? {})) {
+          const seq = typeof value === 'object' && value !== null ? (value as {seq?: unknown}).seq : Number(value);
+          if (typeof seq === 'number' && Number.isFinite(seq)) progress = Math.max(progress, seq);
+        }
+      } catch { /* ignore */ }
+    }
     if (!sig && progress === 0) return null;
     return {dir, sig, progress, mtimeMs};
   }

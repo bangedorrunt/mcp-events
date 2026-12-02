@@ -1,8 +1,10 @@
-import {mkdirSync, mkdtempSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {z} from 'zod';
 import {
+  coreVersion,
   EventsClientError,
   EventsClientErrorCode as ErrorCode,
   limitExceeded,
@@ -58,6 +60,22 @@ export type SessionStateOptions = {
 
 type StoredObservation = {server: string; watch: string; observation: unknown};
 
+declare const __MCP_EVENTS_VERSION__: string | undefined;
+
+function adapterVersion(): string {
+  return typeof __MCP_EVENTS_VERSION__ !== 'undefined' && __MCP_EVENTS_VERSION__
+    ? __MCP_EVENTS_VERSION__
+    : coreVersion();
+}
+
+function coreRev(): string {
+  try {
+    const revPath = fileURLToPath(new URL('../../REVISION', import.meta.url));
+    if (existsSync(revPath)) return readFileSync(revPath, 'utf8').trim() || 'unknown';
+  } catch { /* unknown revision */ }
+  return 'unknown';
+}
+
 function toStored(item: InboxItem): StoredObservation {
   return {server: item.server, watch: item.watch, observation: item.observation};
 }
@@ -109,7 +127,8 @@ function fromWatchRecord(record: WatchRecordV1): WatchDefinition {
  * Agy runtime state on the core v1 StateStore (seen+pending+cursors under one lock,
  * per-watch {cursor, seq}, pending.inflight claims). Same public shape as the legacy
  * file-per-conversation store it replaces; server/watch are recovered from the stored
- * envelope and the watch record.
+ * envelope and the watch record. The given dir is a seat: core places the store,
+ * including the single load-marker, at `<seatDir>/state/`.
  */
 export class SessionState {
   private store?: StateStore;
@@ -117,7 +136,7 @@ export class SessionState {
   private persistence: 'memory' | 'persistent' | 'degraded';
   private persistenceWarning?: PersistenceWarning;
   private readonly onWarning?: SessionStateOptions['onWarning'];
-  private readonly stateDir?: string;
+  private readonly seatDir?: string;
   private readonly limits: {maxItems: number; maxBytes: number};
   private initialized = false;
   private initPromise?: Promise<void>;
@@ -129,7 +148,7 @@ export class SessionState {
       maxBytes: options.inbox?.maxBytes ?? DEFAULT_INBOX_LIMITS.maxBytes,
     };
     this.persistence = path === undefined ? 'memory' : 'persistent';
-    this.stateDir = path;
+    this.seatDir = path;
     if (path !== undefined) {
       try {
         this.identities = new WebhookIdentities(join(path, 'webhook-identities.json'));
@@ -153,11 +172,11 @@ export class SessionState {
 
   private async doInitialize(): Promise<void> {
     this.initialized = true;
-    const dir = this.stateDir ?? `${join(tmpdir(), `agy-mcp-state-${process.pid}-${Date.now()}`)}`;
+    const dir = this.seatDir ?? `${join(tmpdir(), `agy-mcp-state-${process.pid}-${Date.now()}`)}`;
     try {
       mkdirSync(dir, {recursive: true, mode: 0o700});
       const store = openStateStore({
-        stateDir: dir,
+        seatDir: dir,
         adapter: 'agy',
         limits: {
           maxSeenIds: 512,
@@ -168,6 +187,14 @@ export class SessionState {
       await store.initialize();
       // Do not clobber a fallback store that accepted writes while init was in flight.
       if (!this.store) this.store = store;
+      await this.store.writeLoadMarker({
+        package: 'agy-mcp-events',
+        version: adapterVersion(),
+        rev: coreRev(),
+        pid: process.pid,
+        ppid: process.ppid,
+        startedAt: new Date().toISOString(),
+      });
     } catch (error) {
       const e = error instanceof EventsClientError ? error
         : new EventsClientError(ErrorCode.StateReadFailed, 'Could not open MCP Events state', {cause: error});
@@ -206,7 +233,7 @@ export class SessionState {
   private requireStore(): StateStore {
     if (!this.store) {
       const dir = mkdtempSync(join(tmpdir(), 'agy-mcp-state-'));
-      this.store = openStateStore({stateDir: dir, adapter: 'agy'});
+      this.store = openStateStore({seatDir: dir, adapter: 'agy'});
       void this.store.initialize().catch(() => {});
     }
     return this.store;
@@ -355,16 +382,6 @@ export class SessionState {
     return this.mutate(store => store.retainCursors(keys));
   }
 
-  hasDelivered(eventId: string): boolean {
-    if (!this.store) return false;
-    return this.store.hasDelivered(eventId);
-  }
-
-  async markDelivered(eventId: string): Promise<void> {
-    await this.initialize();
-    return this.mutate(store => store.markDelivered(eventId));
-  }
-
   async reloadCheckpoints(): Promise<void> {
     await this.initialize();
     if (!this.store) return;
@@ -421,7 +438,7 @@ export class SessionState {
     // Swap to a fresh memory-backed core store so delivery keeps working in memory.
     try {
       const dir = mkdtempSync(join(tmpdir(), 'agy-mcp-state-'));
-      const fallback = openStateStore({stateDir: dir, adapter: 'agy'});
+      const fallback = openStateStore({seatDir: dir, adapter: 'agy'});
       void fallback.initialize().catch(() => {});
       this.store = fallback;
       this.identities = new WebhookIdentities(undefined);

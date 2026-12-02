@@ -1,4 +1,4 @@
-import {chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync} from 'node:fs';
+import {chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, describe, expect, it, vi} from 'vitest';
@@ -100,10 +100,13 @@ describe('SessionState on core StateStore', () => {
 
     if (process.platform !== 'win32') {
       expect(statSync(dir).mode & 0o777).toBe(0o700);
-      for (const file of ['pending.json', 'cursors.json', 'watches.json', 'webhook-identities.json']) {
+      for (const file of [join('state', 'pending.json'), join('state', 'cursors.json'), join('state', 'watches.json'), 'webhook-identities.json']) {
         expect(existsSync(join(dir, file))).toBe(true);
         expect(statSync(join(dir, file)).mode & 0o600).toBe(0o600);
       }
+      const marker = JSON.parse(readFileSync(join(dir, 'state', 'load-marker.json'), 'utf8'));
+      expect(marker.package).toBe('agy-mcp-events');
+      expect(marker.v).toBe(1);
     }
 
     const restored = new SessionState(dir);
@@ -213,8 +216,8 @@ describe('SessionState on core StateStore', () => {
     const dir = tempDir();
     const corrupted = join(dir, 'corrupted');
     const {mkdirSync} = await import('node:fs');
-    mkdirSync(corrupted, {recursive: true});
-    writeFileSync(join(corrupted, 'pending.json'), '{broken-json');
+    mkdirSync(join(corrupted, 'state'), {recursive: true});
+    writeFileSync(join(corrupted, 'state', 'pending.json'), '{broken-json');
     const onReadWarning = vi.fn();
     const readDegraded = new SessionState(corrupted, {onWarning: onReadWarning});
     await readDegraded.initialize();
@@ -230,7 +233,7 @@ describe('SessionState on core StateStore', () => {
     const writeDegraded = new SessionState(unwritable, {onWarning: onWriteWarning});
     await writeDegraded.initialize();
     expect(writeDegraded.mode).toBe('persistent');
-    chmodSync(unwritable, 0o500);
+    chmodSync(join(unwritable, 'state'), 0o500);
     await writeDegraded.setCursor('c1', 'v1');
     expect(writeDegraded.mode).toBe('degraded');
     expect(writeDegraded.warning?.operation).toBe('write');

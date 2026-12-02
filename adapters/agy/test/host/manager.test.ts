@@ -127,18 +127,18 @@ describe('BridgeManager & ConversationWatchManager', () => {
     const pendingDoc = {v: 1, items: [], nextSeq: 0};
     const orphan1 = join(stateRoot, `${createHash('sha256').update(`${cfgPath}${NUL}orphan-1`).digest('hex')}.seat`);
     const orphan2 = join(stateRoot, `${createHash('sha256').update(`${cfgPath}${NUL}orphan-2`).digest('hex')}.seat`);
-    mkdirSync(orphan1, {recursive: true});
-    writeFileSync(join(orphan1, 'watches.json'), JSON.stringify(watchesDoc('w-old')));
-    writeFileSync(join(orphan1, 'cursors.json'), JSON.stringify(cursorsDoc));
-    writeFileSync(join(orphan1, 'pending.json'), JSON.stringify(pendingDoc));
+    mkdirSync(join(orphan1, 'state'), {recursive: true});
+    writeFileSync(join(orphan1, 'state', 'watches.json'), JSON.stringify(watchesDoc('w-old')));
+    writeFileSync(join(orphan1, 'state', 'cursors.json'), JSON.stringify(cursorsDoc));
+    writeFileSync(join(orphan1, 'state', 'pending.json'), JSON.stringify(pendingDoc));
     await new Promise(r => setTimeout(r, 25));
-    mkdirSync(orphan2, {recursive: true});
-    writeFileSync(join(orphan2, 'watches.json'), JSON.stringify(watchesDoc('w-new')));
-    writeFileSync(join(orphan2, 'cursors.json'), JSON.stringify(cursorsDoc));
-    writeFileSync(join(orphan2, 'pending.json'), JSON.stringify(pendingDoc));
+    mkdirSync(join(orphan2, 'state'), {recursive: true});
+    writeFileSync(join(orphan2, 'state', 'watches.json'), JSON.stringify(watchesDoc('w-new')));
+    writeFileSync(join(orphan2, 'state', 'cursors.json'), JSON.stringify(cursorsDoc));
+    writeFileSync(join(orphan2, 'state', 'pending.json'), JSON.stringify(pendingDoc));
     // Touch orphan-1's pending.json so its newest file beats orphan-2's watches.json.
     await new Promise(r => setTimeout(r, 25));
-    writeFileSync(join(orphan1, 'pending.json'), JSON.stringify({...pendingDoc, nextSeq: 7}));
+    writeFileSync(join(orphan1, 'state', 'pending.json'), JSON.stringify({...pendingDoc, nextSeq: 7}));
 
     const bridge = new BridgeManager({dataDir, envConfig: cfgPath, homeDir});
     try {
@@ -629,7 +629,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
 
       // Winner (higher cursor progress) renamed to the fresh conversation dir.
       expect(existsSync(join(stateRoot, shaName('conv-fresh')))).toBe(true);
-      expect(existsSync(join(stateRoot, shaName('conv-fresh'), 'watches.json'))).toBe(true);
+      expect(existsSync(join(stateRoot, shaName('conv-fresh'), 'state', 'watches.json'))).toBe(true);
       const tombstones = readdirSync(stateRoot).filter(n => n.endsWith('.adopted'));
       expect(tombstones.length).toBeGreaterThanOrEqual(1);
     } finally {

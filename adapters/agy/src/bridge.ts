@@ -9,7 +9,6 @@ import {
 } from './host/ipc.js';
 import {BridgeManager} from './host/manager.js';
 import {createServer} from './host/server.js';
-import {writeLoadMarker} from './load-marker.js';
 
 function parseDataDir(argv: readonly string[]): string {
   for (let i = 0; i < argv.length; i++) {
@@ -26,7 +25,6 @@ const dataDir = parseDataDir(process.argv.slice(2));
 const log = (text: string) => process.stderr.write(`[mcp-events] ${text}\n`);
 
 const bridge = new BridgeManager({dataDir, log});
-writeLoadMarker(bridge.stateRoot, {package: 'agy-mcp-events'});
 const server = createServer(bridge);
 
 const ipc = new IpcServer(resolveSocketPath(dataDir), async (method, params, signal) => {
