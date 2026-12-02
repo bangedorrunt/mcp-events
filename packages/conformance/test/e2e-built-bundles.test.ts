@@ -13,6 +13,7 @@ const agyBridge = join(root, 'adapters/agy/plugins/mcp-events/dist/bridge.mjs');
 const claudeBridge = join(root, 'adapters/claude/plugins/mcp-events/dist/bridge.mjs');
 const opencodeDist = join(root, 'adapters/opencode/dist');
 const piDist = join(root, 'adapters/pi/dist');
+const coreDist = join(root, 'packages/core/dist/index.js');
 const httpFixtureMod = process.env.E2E_LOG_FIXTURE === '1' ? '/tmp/http-events-logging.mjs' : join(root, 'adapters/agy/test/fixtures/http-events-server.mjs');
 const legacyRoot = join(root, 'packages/core/test/fixtures/legacy');
 
@@ -274,6 +275,7 @@ describe('built bundle e2e (sandboxed, spare ports, temp HOME)', () => {
     writeFileSync(runner, `
 import {appendFileSync} from 'node:fs';
 import {SessionState} from ${JSON.stringify(join(piDist, 'session-state.js'))};
+import {scopedEventPendingId} from ${JSON.stringify(coreDist)};
 const url = process.env.URL;
 const stateDir = process.env.STATE_DIR;
 const deliveries = process.env.DELIVERIES;
@@ -289,7 +291,8 @@ for (;;) {
     for (const ev of msg.result?.events ?? []) {
       await state.accept({server: 'example', watch: 'w1', observation: {type: 'event', event: ev}});
       appendFileSync(deliveries, JSON.stringify({eventId: ev.eventId, value: ev.data?.value}) + '\\n');
-      await state.acknowledge(1);
+      await state.storeHandle.acknowledgePending([scopedEventPendingId('w1', ev.eventId)]);
+      state.syncMemFromStore();
       cursor = ev.cursor ?? cursor;
       await state.setCursor('w1', cursor);
     }

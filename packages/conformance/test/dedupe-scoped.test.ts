@@ -8,6 +8,7 @@ import {openPiStateStore} from '../../../adapters/pi/src/state-store.js';
 import {openClaudeStateStore} from '../../../adapters/claude/src/state-store.js';
 import {WatchStore as OpencodeWatchStore, watchStateKey, type MemoryStorage} from '../../../adapters/opencode/src/state.js';
 import {SessionState as AgySessionState} from '../../../adapters/agy/src/state/session-state.js';
+import {scopedEventPendingId} from '@mcp-events/core';
 
 // bd-k6cfk: per-subscription dedupe through every adapter's inbox. SEP-3415
 // dedupe is per (watch, event): two watches (and two servers) numbering an
@@ -46,8 +47,13 @@ describe('dedupe-scoped: pi', () => {
 
   it('acking one watch does not suppress the other', async () => {
     const state = new PiSessionState(tempDir('mcp-events-conf-pi-'));
+    await state.initialize();
     await state.accept({server: 's1', watch: 'wk1', observation: evt('e1')});
-    await state.acknowledge(1);
+    // Ack through the store (the delivery fold owns acking now); the seen
+    // set suppresses only the acked watch's replay, not the other watch.
+    const store = (state as {storeHandle?: {acknowledgePending(ids: readonly string[]): Promise<void>}}).storeHandle!;
+    await store.acknowledgePending([scopedEventPendingId('wk1', 'e1')]);
+    state.syncMemFromStore();
     await state.accept({server: 's2', watch: 'wk2', observation: evt('e1')});
     expect(state.snapshot().map(i => i.watch)).toEqual(['wk2']);
   });
