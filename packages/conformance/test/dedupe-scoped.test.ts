@@ -76,8 +76,13 @@ describe('dedupe-scoped: claude', () => {
 
   it('acking one watch does not suppress the other', async () => {
     const state = new ClaudeSessionState(tempDir('mcp-events-conf-claude-'));
+    await state.initialize();
     await state.accept({server: 's1', watch: 'wk1', observation: evt('e1')});
-    await state.acknowledge(1);
+    // Ack through the store (the delivery fold owns acking now); the seen
+    // set suppresses only the acked watch's replay, not the other watch.
+    const store = (state as {storeHandle?: {acknowledgePending(ids: readonly string[]): Promise<void>}}).storeHandle!;
+    await store.acknowledgePending([scopedEventPendingId('wk1', 'e1')]);
+    state.syncMemFromStore();
     await state.accept({server: 's2', watch: 'wk2', observation: evt('e1')});
     expect(state.snapshot().map(i => i.watch)).toEqual(['wk2']);
   });
