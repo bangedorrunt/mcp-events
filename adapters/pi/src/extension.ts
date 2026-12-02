@@ -13,6 +13,7 @@ import {MESSAGE_TYPE, OBSERVATION_EVENT, STATUS_MESSAGE_TYPE} from './pi-contrac
 import {renderEventMessage} from './message-renderer.js';
 import {watchDefinition, type WatchDefinition} from './watch-definitions.js';
 import {canonical, normalizeTimestampOffset, selectDeliveryMode} from '@mcp-events/core';
+import type {WatchLifecycleMsg, WatchPhase, WatchStatus} from '@mcp-events/core';
 import {SessionState} from './session-state.js';
 import {resolveSessionStateDir} from './state-dir.js';
 import type {WebhookReceiver} from '@mcp-events/core';
@@ -20,7 +21,7 @@ import {EventsWire} from '@mcp-events/core';
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 type SessionWatch = Pick<WatchOptions, 'name' | 'mode'> & {
-  server: string; options: WatchOptions; definition?: WatchDefinition | undefined; armExpiry?: (() => void) | undefined; timer?: NodeJS.Timeout | undefined; accepting?: boolean | undefined; stopped?: boolean | undefined; warning?: string | undefined; watch?: Watch | undefined; start?: (() => Promise<void>) | undefined; starting?: Promise<void> | undefined;
+  server: string; options: WatchOptions; definition?: WatchDefinition | undefined; accepting?: boolean | undefined; stopped?: boolean | undefined; warning?: string | undefined; watch?: Watch | undefined; start?: (() => Promise<void>) | undefined; starting?: Promise<void> | undefined;
   failure?: 'connection failed' | 'could not start' | 'unsupported schema' | 'failed' | undefined;
   diagnostic?: string | undefined; sourceDiagnostic?: string | undefined; webhookDiagnostic?: string | undefined;
 };
@@ -73,7 +74,7 @@ export default function mcpEvents(pi: ExtensionAPI) {
     active = undefined;
     if (!session) return;
     session.closed = true;
-    for (const entry of session.watches.values()) { entry.accepting = false; clearTimeout(entry.timer); }
+    for (const entry of session.watches.values()) { entry.accepting = false; }
     session.delivery?.close();
     await closeConnections(session);
   };
@@ -94,7 +95,12 @@ export default function mcpEvents(pi: ExtensionAPI) {
       const state = new SessionState(session.path, {onWarning: () => session.delivery?.schedule()});
       await state.initialize();
       session.state = state;
-      const delivery = new ConversationDelivery(pi, ctx, state, session.path);
+      const watchArms: {
+        onClientStart?: (watchId: string) => void | Promise<void>;
+        onClientStop?: (watchId: string) => void | Promise<void>;
+        onPersistPhase?: (watchId: string, phase: WatchPhase, status: WatchStatus) => void | Promise<void>;
+      } = {};
+      const delivery = new ConversationDelivery(pi, ctx, state, session.path, {watch: watchArms});
       session.delivery = delivery;
       delivery.schedule();
       session.receiver = createReceiver(config, configPath);
@@ -144,7 +150,6 @@ export default function mcpEvents(pi: ExtensionAPI) {
         let removed = false;
         for (const [id, entry] of session.watches) {
           if (entry.definition && !retained.has(entry.definition.id) && !isRunning(entry)) {
-            clearTimeout(entry.timer);
             session.watches.delete(id);
             removed = true;
           }
@@ -174,12 +179,60 @@ export default function mcpEvents(pi: ExtensionAPI) {
         if (entry.definition) { entry.definition.warning = text; await save(entry); }
         report(text);
       };
+      /**
+       * Watch lifecycle supervision: the shared interpreter runs one
+       * WatchLifecycleFold per watch id. The fold decides every transition
+       * and retry; the closures below run the host effects (open/stop/persist).
+       */
+      const supervisor = () => delivery.supervisor();
+      const dispatchWatch = async (id: string, msg: WatchLifecycleMsg): Promise<void> => {
+        const interp = await supervisor();
+        if (!interp) return;
+        await interp.dispatchWatch(id, msg);
+      };
+      /** Arm the fold expiry timer when a watch with a deadline (re)starts. */
+      const armExpiryFold = (entry: SessionWatch, id: string): void => {
+        const atMs = entry.definition?.expiresAt;
+        if (atMs === undefined || entry.definition?.phase !== 'active') return;
+        void (async () => {
+          const interp = await supervisor();
+          if (!interp) return;
+          await interp.dispatchWatch(id, {type: 'expiry.armed', atMs, nowMs: Date.now()});
+        })().catch(() => {});
+      };
+      /** Whether an open failure should retry with fold backoff (transient) or
+       *  stop terminally (configuration the host must fix). */
+      const isRetryableStartError = (error: unknown): boolean => {
+        return !(error instanceof WatchRequestError)
+          && !(error instanceof EventsClientError && (
+            error.code === EventsClientErrorCode.UnsupportedEventSchema ||
+            error.code === EventsClientErrorCode.InvalidOptions
+          ));
+      };
+      /** Persist a fold phase transition onto the watch definition. Failed stays
+       *  out of the definition (mirrors carry it); a restart resumes from active. */
+      const persistWatchPhase = async (id: string, phase: WatchPhase, _status: WatchStatus): Promise<void> => {
+        const entry = session.watches.get(id);
+        if (!entry?.definition) return;
+        if (phase !== 'failed' && entry.definition.phase !== phase) {
+          entry.definition.phase = phase;
+          await save(entry);
+        }
+      };
+      /** Stop the live client for a fold client.stop command. */
+      const stopClientWatch = async (id: string): Promise<void> => {
+        const entry = session.watches.get(id);
+        if (!entry) return;
+        await entry.watch?.stop().catch(() => {});
+      };
       session.stopWatch = async (id, persistOverride = true) => {
         const entry = session.watches.get(id);
         if (!entry) throw new WatchRequestError('Unknown watch ID. List watches first.');
         entry.accepting = false;
         entry.stopped = true;
-        clearTimeout(entry.timer);
+        // The fold stops the client and persists the stopped phase; the lines
+        // below finish the host-side teardown the same way as before.
+        await dispatchWatch(id, {type: 'stop.requested'});
         define(id, entry).phase = 'stopped';
         const current = currentOverride(entry);
         await save(entry, persistOverride && (current === undefined || current === id));
@@ -192,24 +245,20 @@ export default function mcpEvents(pi: ExtensionAPI) {
         const key = identity(configured);
         const entry: SessionWatch = {server: configured.server, name: configured.name, mode: configured.mode, options: configured, definition, warning: definition?.warning};
         session.watches.set(configured.id, entry);
-        const expired = () => entry.definition?.expiresAt !== undefined && Date.now() >= entry.definition.expiresAt;
-        const expire = async () => {
-          if (session.closed || entry.definition?.phase !== 'active') return;
-          entry.accepting = false;
-          await entry.watch?.stop();
-          if (session.closed || entry.definition.phase !== 'active') return;
-          await entry.start!();
-        };
-        const armExpiry = () => {
-          clearTimeout(entry.timer);
-          if (entry.definition?.expiresAt === undefined || entry.definition.phase !== 'active') return;
-          const remaining = entry.definition.expiresAt - Date.now();
-          entry.timer = setTimeout(() => {
-            if (expired()) void expire().catch(async () => { await warn(entry, `MCP Events watch "${configured.id}" could not finish expiry catch-up. Events may have been missed.`); });
-            else armExpiry();
-          }, Math.max(1, Math.min(remaining, 2 ** 31 - 1)));
-        };
-        const launch = async () => {
+        const openWatch = async (id: string): Promise<void> => {
+          const entry = session.watches.get(id);
+          if (!entry?.definition) return;
+          const interp = await supervisor();
+          if (!interp || session.closed || entry.stopped) return;
+          const failed = async (reason: string, failure: 'connection failed' | 'could not start' | 'unsupported schema' | 'failed', retryable: boolean): Promise<void> => {
+            entry.failure = failure;
+            entry.diagnostic = reason;
+            const model = interp.watchModel(id);
+            if (!model || model.state !== 'failed') {
+              report(reason);
+            }
+            await interp.dispatchWatch(id, {type: 'client.failed', reason, retryable, nowMs: Date.now(), jitter01: Math.random()});
+          };
           await entry.watch?.closed.catch(() => {});
           await session.stopping;
           if (session.closed) return;
@@ -219,39 +268,39 @@ export default function mcpEvents(pi: ExtensionAPI) {
             await warn(entry, `MCP Events watch "${configured.id}" conflicts with running watch "${conflict[0]}". Only the existing watch is running.`);
             return;
           }
-          const catchingUp = expired() && entry.definition?.phase !== 'stopped';
-          if (entry.definition?.phase === 'catching-up') await warn(entry, `MCP Events watch "${configured.id}" is resuming interrupted catch-up. Events may have been missed or repeated.`);
-          if (catchingUp && entry.definition) { entry.definition.phase = 'catching-up'; await save(entry); }
-          const restarting = entry.watch !== undefined || entry.failure !== undefined;
-          entry.failure = undefined;
-          entry.diagnostic = undefined;
-          entry.sourceDiagnostic = undefined;
-          entry.webhookDiagnostic = undefined;
-          let client: EventsClient;
           try {
-            const connected = connection(configured.server);
-            await connected.ready;
-            client = connected.client;
-            if (restarting && !session.closed) await client.refresh();
-          } catch (error) {
-            entry.failure = 'connection failed';
-            entry.diagnostic = failureDiagnostic(error);
-            report(`MCP Events could not restore or start watch "${configured.id}". ${entry.diagnostic}${catchingUp ? ' Catch-up is incomplete; events may have been missed.' : ''}`);
-            return;
-          }
-          if (session.closed || entry.stopped || entry.definition?.phase === 'stopped') return;
-          if (catchingUp && state.getCursor(key) === null) {
-            let cleanup = '';
-            if (configured.mode === 'webhook') {
-              try { await client.cleanupWebhook(configured, state.webhookIdentity(key)); }
-              catch (error) { cleanup = ` Webhook cleanup could not be confirmed. ${failureDiagnostic(error)}`; }
+            const expired = entry.definition.expiresAt !== undefined && Date.now() >= entry.definition.expiresAt;
+            const resuming = entry.definition.phase === 'catching-up';
+            const catchingUp = (expired && entry.definition.phase !== 'stopped') || resuming;
+            if (resuming) await warn(entry, `MCP Events watch "${configured.id}" is resuming interrupted catch-up. Events may have been missed or repeated.`);
+            if (catchingUp) {
+              if (state.getCursor(key) === null) {
+                await warn(entry, `MCP Events watch "${configured.id}" expired. Replay is unavailable without a saved cursor; events may have been missed.`);
+                await interp.dispatchWatch(id, {type: 'expiry.fired', nowMs: Date.now()});
+                return;
+              }
+              entry.definition.phase = 'catching-up';
+              await save(entry);
+              await interp.dispatchWatch(id, {type: 'catchup.needed', untilMs: entry.definition.expiresAt! });
             }
-            if (session.closed || entry.stopped) return;
-            entry.definition!.phase = 'expired';
-            await warn(entry, `MCP Events watch "${configured.id}" expired. Replay is unavailable without a saved cursor; events may have been missed.${cleanup}`);
-            return;
-          }
-          try {
+            entry.failure = undefined;
+            entry.diagnostic = undefined;
+            entry.sourceDiagnostic = undefined;
+            entry.webhookDiagnostic = undefined;
+            let client: EventsClient;
+            try {
+              const connected = connection(configured.server);
+              await connected.ready;
+              client = connected.client;
+              if ((entry.watch !== undefined || entry.failure !== undefined) && !session.closed) await client.refresh();
+            } catch (error) {
+              await failed(`MCP Events could not restore or start watch "${configured.id}". ${failureDiagnostic(error)}${catchingUp ? ' Catch-up is incomplete; events may have been missed.' : ''}`, 'connection failed', true);
+              return;
+            }
+            if (session.closed || entry.stopped || entry.definition?.phase === 'stopped') {
+              await interp.dispatchWatch(id, {type: 'stop.requested'});
+              return;
+            }
             entry.accepting = true;
             const webhookIdentity = configured.mode === 'webhook' ? state.webhookIdentity(key) : undefined;
             const supported = client.list().find(event => event.name === configured.name)?.delivery ?? [];
@@ -301,56 +350,91 @@ export default function mcpEvents(pi: ExtensionAPI) {
               await state.setCursor(key, cursor);
             }, catchingUp ? {until: entry.definition!.expiresAt!} : undefined);
             entry.watch = watch;
-            armExpiry();
             void watch.closed.catch(error => {
               if (session.closed || entry.watch !== watch) return;
+              const retryable = !(error instanceof EventsClientError && error.code === EventsClientErrorCode.UnsupportedEventSchema);
               entry.diagnostic = failureDiagnostic(error);
-              if (error instanceof EventsClientError && error.code === EventsClientErrorCode.UnsupportedEventSchema) {
-                entry.failure = 'unsupported schema';
+              entry.failure = retryable ? 'failed' : 'unsupported schema';
+              if (retryable) {
+                report(`MCP Events watch "${configured.id}" stopped. ${entry.diagnostic}`);
+              } else {
                 report(`MCP Events watch "${configured.id}" stopped because its event schemas are unsupported or invalid. Check the server's event schemas.`);
-                return;
               }
-              entry.failure = 'failed';
-              report(`MCP Events watch "${configured.id}" stopped. ${entry.diagnostic}`);
+              void interp.dispatchWatch(id, {type: 'client.failed', reason: entry.diagnostic, retryable, nowMs: Date.now(), jitter01: Math.random()});
             });
             if (catchingUp) {
               await watch.closed;
-              if (!session.closed && entry.definition?.phase === 'catching-up') {
+              if (session.closed) return;
+              if (entry.definition?.phase === 'catching-up') {
                 entry.definition.phase = 'expired';
                 if (!watch.replayComplete) await warn(entry, `MCP Events watch "${configured.id}" expired. Bounded catch-up ended; completeness is unknown and events may have been missed.`);
                 else { await save(entry); report(`MCP Events watch "${configured.id}" expired. Available polling pages have been drained; accepted events remain queued for delivery.`); }
               }
-            } else {
-              await watch.ready;
-              if (!session.closed && !entry.stopped && entry.definition?.replaces) {
-                if (session.watches.has(entry.definition.replaces)) await session.stopWatch!(entry.definition.replaces, false);
-                delete entry.definition.replaces;
-                await save(entry, true);
-              }
-            }
-          } catch (error) {
-            entry.failure = 'could not start';
-            entry.diagnostic = failureDiagnostic(error);
-            if (error instanceof EventsClientError && error.code === EventsClientErrorCode.UnsupportedEventSchema) {
-              entry.failure = 'unsupported schema';
-              report(`MCP Events could not start watch "${configured.id}" because its event schemas are unsupported or invalid. Check the server's event schemas.`);
-              if (catchingUp) await warn(entry, `MCP Events watch "${configured.id}" catch-up failed. Events may have been missed; catch-up will be retried on resume.`);
+              await interp.dispatchWatch(id, {type: 'catchup.done', nowMs: Date.now()});
+              await interp.dispatchWatch(id, {type: 'expiry.fired', nowMs: Date.now()});
               return;
             }
-            report(`MCP Events could not start watch "${configured.id}". ${entry.diagnostic}`);
-            if (catchingUp) await warn(entry, `MCP Events watch "${configured.id}" catch-up failed. Events may have been missed; catch-up will be retried on resume.`);
+            await watch.ready;
+            if (session.closed || entry.stopped) {
+              await watch.stop().catch(() => {});
+              await interp.dispatchWatch(id, {type: 'stop.requested'});
+              return;
+            }
+            if (!session.closed && !entry.stopped && entry.definition?.replaces) {
+              if (session.watches.has(entry.definition.replaces)) await session.stopWatch!(entry.definition.replaces, false);
+              delete entry.definition.replaces;
+              await save(entry, true);
+            }
+            entry.failure = undefined;
+            entry.diagnostic = undefined;
+            await interp.dispatchWatch(id, {type: 'client.connected', nowMs: Date.now()});
+          } catch (error) {
+            if (session.closed || entry.stopped) return;
+            const retryable = isRetryableStartError(error);
+            const failure = error instanceof EventsClientError && error.code === EventsClientErrorCode.UnsupportedEventSchema
+              ? 'unsupported schema'
+              : retryable ? 'failed' as const : 'could not start' as const;
+            entry.failure = failure;
+            entry.diagnostic = error instanceof Error ? error.message : failureDiagnostic(error);
+            report(`MCP Events could not restore or start watch "${configured.id}". ${entry.diagnostic}`);
+            await interp.dispatchWatch(id, {type: 'client.failed', reason: entry.diagnostic, retryable, nowMs: Date.now(), jitter01: Math.random()});
           }
         };
+        watchArms.onClientStart = openWatch;
+        watchArms.onClientStop = stopClientWatch;
+        watchArms.onPersistPhase = persistWatchPhase;
         entry.start = () => {
           if (entry.starting) return entry.starting;
           if (entry.watch && entry.watch.status !== 'stopped') return Promise.resolve();
           if (entry.definition?.phase === 'stopped' || entry.definition?.phase === 'expired') return Promise.resolve();
           entry.stopped = false;
-          entry.starting = launch().finally(() => { entry.starting = undefined; });
+          entry.starting = (async () => {
+            try {
+              const interp = await supervisor();
+              if (!interp || session.closed) return;
+              // The interpreter serializes dispatches and runs the arm to
+              // completion first, so after this await the fold has settled the
+              // attempt (or another attempt did while this one queued).
+              await interp.dispatchWatch(configured.id, {type: 'start.requested', nowMs: Date.now()});
+              armExpiryFold(entry, configured.id);
+              // A concurrent retry may still be opening: wait it out, bounded.
+              for (let i = 0; i < 40; i++) {
+                const model = interp.watchModel(configured.id);
+                if (!model || model.state !== 'starting' || session.closed) break;
+                await new Promise(resolve => setTimeout(resolve, 50));
+              }
+            } catch (error) {
+              // Defects only: openWatch reports its own failures.
+              entry.failure = entry.failure ?? 'could not start';
+              entry.diagnostic = entry.diagnostic ?? (error instanceof Error ? error.message : failureDiagnostic(error));
+              report(`MCP Events could not start watch "${configured.id}". ${entry.diagnostic}`);
+            } finally {
+              entry.starting = undefined;
+            }
+          })();
           return entry.starting;
         };
-        entry.armExpiry = armExpiry;
-        armExpiry();
+        armExpiryFold(entry, configured.id);
         return entry;
       };
       session.discover = async server => {
@@ -393,7 +477,7 @@ export default function mcpEvents(pi: ExtensionAPI) {
             if (input.expiresAt === undefined) delete definition.expiresAt;
             else definition.expiresAt = input.expiresAt;
             await save(old, true);
-            old.armExpiry?.();
+            armExpiryFold(old, existing[0]);
           }
           return {existing: true, watch: describeWatch(existing[0], existing[1], state)};
         }
