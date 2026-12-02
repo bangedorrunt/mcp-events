@@ -2,7 +2,7 @@ import {chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync, write
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {EventProtocolError, EventsClientErrorCode} from '@mcp-events/core';
+import {EventProtocolError} from '@mcp-events/core';
 import {
   DEFAULT_INBOX_LIMITS,
   SessionState,
@@ -124,7 +124,9 @@ describe('SessionState on core StateStore', () => {
     expect(restored.watches[0]?.payload).toBe('hint');
     expect(restored.configuredOverrides).toEqual({'cfg-1': 'w1'});
 
-    await restored.acknowledge(1);
+    const claimed = await restored.claimItems('test-owner', 1);
+    expect(claimed).toHaveLength(1);
+    await restored.acknowledgeItems(claimed.map(i => i.id));
     expect(restored.size).toBe(2);
   });
 
@@ -149,19 +151,38 @@ describe('SessionState on core StateStore', () => {
     expect(second.size).toBe(0);
   });
 
-  it('supports atomic acknowledgeRange over pending ids', async () => {
+  it('acknowledges claimed ids (no position-based ack)', async () => {
     const dir = join(tempDir(), 'seat');
     const state = new SessionState(dir);
     await state.initialize();
     for (let i = 0; i < 5; i++) await state.accept(makeEventItem(`s-${i}`));
-    await state.acknowledgeRange(1, 2);
+    const claimed = await state.claimItems('test-owner', 10);
+    expect(claimed.map(i => i.observation.type === 'event' && i.observation.event.eventId)).toEqual([
+      's-0', 's-1', 's-2', 's-3', 's-4',
+    ]);
+    // Drop the middle two by id; order in the store is unchanged otherwise.
+    const drop = new Set([claimed[1]!.id, claimed[2]!.id]);
+    await state.acknowledgeItems([...drop]);
     const reloaded = new SessionState(dir);
     await reloaded.initialize();
     expect(reloaded.snapshot().map(item => item.observation.type === 'event' ? item.observation.event.eventId : '')).toEqual([
       's-0', 's-3', 's-4',
     ]);
-    await expect(state.acknowledgeRange(-1, 1)).rejects.toMatchObject({code: EventsClientErrorCode.InvalidOptions});
-    await expect(state.acknowledgeRange(2, 2)).rejects.toMatchObject({code: EventsClientErrorCode.InvalidOptions});
+  });
+
+  it('leaves legacy per-conversation files alone (core owns migration)', async () => {
+    const base = join(tempDir(), 'conv');
+    const dir = `${base}.seat`;
+    const {mkdirSync} = await import('node:fs');
+    mkdirSync(dir, {recursive: true});
+    // The paths the old adapter-side migration consumed and renamed.
+    writeFileSync(`${base}.json`, JSON.stringify({version: 1, items: [makeEventItem('legacy-1')]}));
+    const state = new SessionState(dir);
+    await state.initialize();
+    expect(state.size).toBe(0);
+    expect(existsSync(`${base}.json`)).toBe(true);
+    expect(existsSync(`${base}.json.migrated`)).toBe(false);
+    expect(state.snapshot()).toEqual([]);
   });
 
   it('prunes oldest unprotected stopped/expired watches at 512 entries and derives overrides', async () => {

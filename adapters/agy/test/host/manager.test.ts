@@ -79,6 +79,78 @@ describe('BridgeManager & ConversationWatchManager', () => {
     expect(resolveConfigPath({envConfig: envCfg, cwd: nested, homeDir: home})).toEqual({path: envCfg, exists: true});
   });
 
+  it('checkpointCursor persists on change only, and retries after a failed write', async () => {
+    const cfgPath = join(dir, 'mcp-events.json');
+    writeStdioConfig(cfgPath);
+    const bridge = new BridgeManager({dataDir: join(dir, 'data-ckpt'), envConfig: cfgPath, homeDir: join(dir, 'home')});
+    try {
+      await bridge.registerSession('conv-ckpt', {resetContinuations: true});
+      const mgr = await bridge.requireManager('conv-ckpt');
+      const entry = {checkpointCursor: undefined as string | null | undefined};
+      const setCursor = vi.spyOn(mgr.state, 'setCursor');
+
+      // First write goes through and is cached.
+      await (mgr as any).checkpointCursor(entry, 'w1', 'c1');
+      expect(entry.checkpointCursor).toBe('c1');
+      expect(setCursor).toHaveBeenCalledTimes(1);
+      expect(mgr.state.getCursor('w1')).toBe('c1');
+
+      // Same cursor is a no-op.
+      await (mgr as any).checkpointCursor(entry, 'w1', 'c1');
+      expect(setCursor).toHaveBeenCalledTimes(1);
+
+      // A failed write drops the cache so the next identical cursor retries.
+      setCursor.mockRejectedValueOnce(new Error('disk gone'));
+      await (mgr as any).checkpointCursor(entry, 'w1', 'c2');
+      expect(entry.checkpointCursor).toBeUndefined();
+      await (mgr as any).checkpointCursor(entry, 'w1', 'c2');
+      expect(entry.checkpointCursor).toBe('c2');
+      expect(mgr.state.getCursor('w1')).toBe('c2');
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it('adopts the orphan whose newest file (not watches.json) is latest', async () => {
+    const NUL = String.fromCharCode(0);
+    const cfgPath = join(dir, 'mcp-events.json');
+    writeStdioConfig(cfgPath);
+    const dataDir = join(dir, 'data-adopt-mtime');
+    const homeDir = join(dir, 'home');
+    const stateRoot = join(dataDir, 'state');
+    mkdirSync(stateRoot, {recursive: true});
+    const watchesDoc = (id: string) => ({
+      v: 1,
+      watches: [{id, server: 'example', name: 'example.changed', arguments: {channel: 'a'}, mode: 'push', phase: 'active', status: 'active'}],
+    });
+    const cursorsDoc = {v: 1, cursors: {}};
+    const pendingDoc = {v: 1, items: [], nextSeq: 0};
+    const orphan1 = join(stateRoot, `${createHash('sha256').update(`${cfgPath}${NUL}orphan-1`).digest('hex')}.seat`);
+    const orphan2 = join(stateRoot, `${createHash('sha256').update(`${cfgPath}${NUL}orphan-2`).digest('hex')}.seat`);
+    mkdirSync(orphan1, {recursive: true});
+    writeFileSync(join(orphan1, 'watches.json'), JSON.stringify(watchesDoc('w-old')));
+    writeFileSync(join(orphan1, 'cursors.json'), JSON.stringify(cursorsDoc));
+    writeFileSync(join(orphan1, 'pending.json'), JSON.stringify(pendingDoc));
+    await new Promise(r => setTimeout(r, 25));
+    mkdirSync(orphan2, {recursive: true});
+    writeFileSync(join(orphan2, 'watches.json'), JSON.stringify(watchesDoc('w-new')));
+    writeFileSync(join(orphan2, 'cursors.json'), JSON.stringify(cursorsDoc));
+    writeFileSync(join(orphan2, 'pending.json'), JSON.stringify(pendingDoc));
+    // Touch orphan-1's pending.json so its newest file beats orphan-2's watches.json.
+    await new Promise(r => setTimeout(r, 25));
+    writeFileSync(join(orphan1, 'pending.json'), JSON.stringify({...pendingDoc, nextSeq: 7}));
+
+    const bridge = new BridgeManager({dataDir, envConfig: cfgPath, homeDir});
+    try {
+      await bridge.registerSession('conv-fresh', {resetContinuations: true});
+      const mgr = await bridge.requireManager('conv-fresh');
+      expect(mgr.watches.has('w-old')).toBe(true);
+      expect(mgr.watches.has('w-new')).toBe(false);
+    } finally {
+      await bridge.close();
+    }
+  });
+
   it('no webhook config means no webhook receiver', async () => {
     const cfgPath = join(dir, 'mcp-events.json');
     writeStdioConfig(cfgPath);

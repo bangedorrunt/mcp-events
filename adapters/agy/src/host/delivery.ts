@@ -105,6 +105,7 @@ export class Delivery {
   private parkedWaiters = 0;
   private closed = false;
   private tail: Promise<void> = Promise.resolve();
+  private renewalTimer?: NodeJS.Timeout;
 
   constructor(private readonly state: SessionState, options: DeliveryOptions = {}) {
     this.scope = options.scope ?? 'default';
@@ -218,16 +219,53 @@ export class Delivery {
     }
   }
 
-  /** Offers the head batch without removing it; the caller acks after the host takes it. */
+  /**
+   * Offers the head batch without removing it; the caller acks after the host
+   * takes it. A memoized offered batch is re-served only while its core claim is
+   * still live; a lapsed claim is dropped so a bridge that took over never gets
+   * a duplicate delivery from us. Renewal covers the whole offer-to-ack hold.
+   */
   async offerHead(): Promise<Batch | undefined> {
     return this.serialize(async () => {
-      if (this.offered) return this.offered;
+      if (this.offered) {
+        const live = new Set(await this.state.claimedIds(this.owner, this.claimCeilingMs));
+        if (this.offered.coreIds.every(id => live.has(id))) return this.offered;
+        this.offered = undefined;
+      }
       const batch = await this.claimHead(MAX_BATCH_ITEMS);
-      if (!batch) return undefined;
+      if (!batch) {
+        this.updateRenewal();
+        return undefined;
+      }
       this.offered = batch;
+      this.updateRenewal();
       this.onChange?.();
       return this.offered;
     });
+  }
+
+  /**
+   * Keeps the owner's claims alive while a batch is offered, claimed, or held.
+   * Without this a relay holding a batch past the claim ceiling would let another
+   * bridge claim and deliver the same items.
+   */
+  private updateRenewal(): void {
+    const outstanding = this.offered !== undefined || this.claimed.size > 0;
+    if (!outstanding || this.closed) {
+      if (this.renewalTimer !== undefined) {
+        clearInterval(this.renewalTimer);
+        this.renewalTimer = undefined;
+      }
+      return;
+    }
+    if (this.renewalTimer !== undefined) return;
+    const intervalMs = Math.max(10, Math.min(Math.floor(this.claimCeilingMs / 3), 30_000));
+    this.renewalTimer = setInterval(() => {
+      void this.state.renewOwner(this.owner).catch(() => {});
+    }, intervalMs);
+    if (typeof this.renewalTimer === 'object' && 'unref' in this.renewalTimer) {
+      (this.renewalTimer as unknown as {unref(): void}).unref();
+    }
   }
 
   /** Moves the offered batch to `claimed`. Removal happens in `ack`. */
@@ -236,6 +274,7 @@ export class Delivery {
     if (batch?.batchId !== batchId) return false;
     this.offered = undefined;
     this.claimed.set(batchId, batch);
+    this.updateRenewal();
     this.onChange?.();
     return true;
   }
@@ -247,6 +286,7 @@ export class Delivery {
     if (!done) return false;
     await this.state.acknowledgeItems(done.coreIds);
     this.claimed.delete(batchId);
+    this.updateRenewal();
     this.schedule();
     return true;
   }
@@ -260,6 +300,7 @@ export class Delivery {
     if (this.offered?.batchId === batchId) {
       this.held.push(...zipClaimed(this.offered));
       this.offered = undefined;
+      this.updateRenewal();
       this.schedule();
       return true;
     }
@@ -267,6 +308,7 @@ export class Delivery {
     if (!batch) return false;
     this.claimed.delete(batchId);
     this.held.push(...zipClaimed(batch));
+    this.updateRenewal();
     this.schedule();
     return true;
   }
@@ -296,7 +338,7 @@ export class Delivery {
   async nextForRelay(waitMs: number, signal?: AbortSignal): Promise<{batch?: Batch; notices: string[]}> {
     const deadline = Date.now() + Math.max(0, waitMs);
     while (!this.closed && !signal?.aborted) {
-      if (this.offered || this.held.length > 0) await this.state.renewOwner(this.owner);
+      this.updateRenewal();
       const batch = await this.offerForRelay();
       if (batch) return {batch, notices: this.takeNotices()};
       const remaining = deadline - Date.now();
@@ -319,7 +361,7 @@ export class Delivery {
     const deadline = Date.now() + Math.max(0, waitMs);
     try {
       while (!this.closed && !signal?.aborted) {
-        if (this.offered || this.held.length > 0) await this.state.renewOwner(this.owner);
+        this.updateRenewal();
         const batch = await this.drain();
         if (batch) return {batch, notices: this.takeNotices()};
         const remaining = deadline - Date.now();
@@ -345,8 +387,12 @@ export class Delivery {
     const cap = maxEvents === undefined ? MAX_BATCH_ITEMS : Math.max(1, Math.min(MAX_BATCH_ITEMS, Math.floor(maxEvents)));
     return this.serialize(async () => {
       const batch = await this.claimHead(cap);
-      if (!batch) return undefined;
+      if (!batch) {
+        this.updateRenewal();
+        return undefined;
+      }
       await this.state.acknowledgeItems(batch.coreIds);
+      this.updateRenewal();
       this.onChange?.();
       return batch;
     });
@@ -354,6 +400,7 @@ export class Delivery {
 
   close() {
     this.closed = true;
+    this.updateRenewal();
     this.schedule();
   }
 }

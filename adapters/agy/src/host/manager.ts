@@ -294,7 +294,15 @@ export class ConversationWatchManager {
     const sig = ids.length ? canonical(ids) : undefined;
     let progress = 0;
     let mtimeMs = 0;
-    try { mtimeMs = statSync(join(dir, 'watches.json')).mtimeMs; } catch { /* ignore */ }
+    try {
+      for (const name of readdirSync(dir)) {
+        if (name === 'locks' || name.endsWith('.adopted')) continue;
+        try {
+          const st = statSync(join(dir, name));
+          if (st.isFile()) mtimeMs = Math.max(mtimeMs, st.mtimeMs);
+        } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
     try {
       const cursors = JSON.parse(readFileSync(join(dir, 'cursors.json'), 'utf8')) as {cursors?: Record<string, unknown>};
       for (const value of Object.values(cursors.cursors ?? {})) {
@@ -465,6 +473,24 @@ export class ConversationWatchManager {
       }
     }
     if (removed) await this.retainKeys();
+  }
+
+  /**
+   * Persist a stream-position checkpoint, best effort. Heartbeats arrive every
+   * poll interval; persisting every one would serialize the client's notification
+   * queue behind file IO until the wire backlog trips and the stream disconnects,
+   * so unchanged cursors are skipped (setCursor writes through; the next accept
+   * reloads checkpoints anyway). The cache is set only after a successful write
+   * and dropped on failure, so a failed write is retried next time.
+   */
+  async checkpointCursor(entry: SessionWatch, key: string, cursor: string | null): Promise<void> {
+    if (entry.checkpointCursor === cursor) return;
+    try {
+      await this.state.setCursor(key, cursor);
+      entry.checkpointCursor = cursor;
+    } catch {
+      entry.checkpointCursor = undefined;
+    }
   }
 
   private async save(entry: SessionWatch, override = false): Promise<void> {
@@ -815,22 +841,7 @@ export class ConversationWatchManager {
             ttlMs: this.state.mode !== 'persistent' && configured.ttlMs === null ? undefined : configured.ttlMs,
           },
           accept(catchingUp),
-          cursor => {
-            if (this.closed) {
-              throw new WatchRequestError('The event session has closed.');
-            }
-            // Heartbeats arrive every poll interval; persisting every one would
-            // serialize the client's notification queue behind file IO until the
-            // wire backlog trips and the stream disconnects. Persist only on change
-            // (setCursor writes through; the next accept reloads checkpoints anyway).
-            if (entry.checkpointCursor === cursor) return Promise.resolve();
-            entry.checkpointCursor = cursor;
-            return (async () => {
-              try {
-                await this.state.setCursor(key, cursor);
-              } catch { /* best effort */ }
-            })();
-          },
+          cursor => this.checkpointCursor(entry, key, cursor),
           catchingUp
             ? {until: entry.definition!.expiresAt!, maxPages: CATCH_UP_MAX_PAGES, maxMs: CATCH_UP_MAX_MS}
             : undefined,

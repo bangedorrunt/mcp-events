@@ -12,7 +12,7 @@ const agyBridge = join(root, 'adapters/agy/plugins/mcp-events/dist/bridge.mjs');
 const claudeBridge = join(root, 'adapters/claude/plugins/mcp-events/dist/bridge.mjs');
 const opencodeDist = join(root, 'adapters/opencode/dist');
 const piDist = join(root, 'adapters/pi/dist');
-const httpFixtureMod = join(root, 'adapters/agy/test/fixtures/http-events-server.mjs');
+const httpFixtureMod = process.env.E2E_LOG_FIXTURE === '1' ? '/tmp/http-events-logging.mjs' : join(root, 'adapters/agy/test/fixtures/http-events-server.mjs');
 const legacyRoot = join(root, 'packages/core/test/fixtures/legacy');
 
 const DIRS: string[] = [];
@@ -332,7 +332,8 @@ const projectDir = process.env.PROJECT_DIR;
 const deliveries = process.env.DELIVERIES;
 mkdirSync(stateDir, {recursive: true});
 try { appendFileSync(deliveries + '.log', 'runner boot\\n'); } catch {}
-writeLoadMarker(stateDir, {package: 'opencode-mcp-events', version: '0.0.0', rev: 'e2e'});
+setInterval(() => { try { appendFileSync(deliveries + '.log', 'tick\\n'); } catch {} }, 1000);
+try { writeLoadMarker(stateDir, {package: 'opencode-mcp-events', version: '0.0.0', rev: 'e2e'}); } catch (e) { try { appendFileSync(deliveries + '.log', 'marker FAIL ' + String(e?.stack || e).slice(0, 500) + '\\n'); } catch {} throw e; }
 const storeFile = j(stateDir, 'kv.json');
 const load = () => { try { return new Map(Object.entries(JSON.parse(rf(storeFile, 'utf8')))); } catch { return new Map(); } };
 const save = (m) => wf(storeFile, JSON.stringify(Object.fromEntries(m)));
@@ -349,12 +350,23 @@ const session = {
   async synthetic(input) { appendFileSync(deliveries, JSON.stringify({text: input.text, sessionID: input.sessionID, ts: Date.now()}) + '\\n'); return {id: 'msg_1'}; },
 };
 try { appendFileSync(deliveries + '.log', 'session ready\\n'); } catch {}
-const manager = new WatchManager({servers: {example: {transport: 'http', url}}, watches: [], client: {heartbeatMs: 200, pollFloorMs: 20, retryMs: 20, maxRetries: 0}, stateDir}, projectDir, {storage, session});
+const manager = new WatchManager({servers: {example: {transport: 'http', url}}, watches: [], stateDir}, projectDir, {storage, session});
 try { appendFileSync(deliveries + '.log', 'manager constructed\\n'); } catch {}
 await manager.start();
 try { appendFileSync(deliveries + '.log', 'manager started\\n'); } catch {}
 await manager.create({server: 'example', name: 'http.changed', arguments: {channel: 'alpha'}, mode: 'push', sessionID: 'ses_1', sessionDelivery: 'queue'});
 try { appendFileSync(deliveries + '.log', 'watch created\\n'); } catch {}
+setInterval(async () => {
+  try {
+    const ws = [...manager.watches.values()].map((w) => { const s = w.store; const d = w; return {id: s?.definition?.id, status: s?.status, diag: d.diagnostic, pending: s?.pendingCount}; });
+    appendFileSync(deliveries + '.log', 'tick watches=' + JSON.stringify(ws) + ' warnings=' + JSON.stringify(manager.warnings).slice(0, 300) + '\\n');
+  } catch {}
+  try {
+    const res = await fetch(url, {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({jsonrpc: '2.0', id: 7, method: 'events/poll', params: {name: 'http.changed', arguments: {channel: 'alpha'}, cursor: '0', maxEvents: 50}})});
+    const msg = await res.json();
+    appendFileSync(deliveries + '.log', 'direct-poll n=' + (msg.result?.events?.length ?? 'ERR') + '\\n');
+  } catch (e) { try { appendFileSync(deliveries + '.log', 'direct-poll FAIL\\n'); } catch {} }
+}, 15000);
 setInterval(() => {}, 100000);
 `);
     const runOnce = () => {
@@ -362,20 +374,37 @@ setInterval(() => {}, 100000);
         env: {...process.env, URL: url, STATE_DIR: stateDir, PROJECT_DIR: projectDir, DELIVERIES: deliveries},
         stdio: ['ignore', 'pipe', 'pipe'],
       });
-      // Drain pipes: an unread pipe blocks the child once full.
+      // Drain stdout; stderr goes to the runner log so startup crashes are visible.
       c.stdout?.on('data', () => {});
-      c.stderr?.on('data', () => {});
+      try {
+        const errLogPath = deliveries + '.log';
+        c.stderr?.on('data', (d: any) => { try { appendFileSync(errLogPath, 'STDERR: ' + String(d).slice(0, 6000)); } catch {} });
+      } catch {}
       try { appendFileSync(join(dir, 'parent.log'), `spawned pid=${c.pid} exit=${c.exitCode} signal=${c.signalCode}\n`); } catch {}
       c.on('error', (e) => { try { appendFileSync(join(dir, 'parent.log'), `child error ${String(e).slice(0, 200)}\n`); } catch {} });
       c.on('exit', (code, sig) => { try { appendFileSync(join(dir, 'parent.log'), `child exit code=${code} sig=${sig}\n`); } catch {} });
       return c;
     };
     let child = runOnce();
-    const debugLog = () => { try { const p = deliveries + '.log'; if (existsSync(p)) console.log('OC-RUNNER-LOG-TAIL:', readFileSync(p, 'utf8').slice(-800)); } catch {} try { const p = join(dir, 'parent.log'); if (existsSync(p)) console.log('OC-PARENT-LOG:', readFileSync(p, 'utf8').slice(-800)); } catch {} };
+    const debugLog = () => { try { const p = deliveries + '.log'; if (existsSync(p)) console.log('OC-RUNNER-LOG-FULL:\n' + readFileSync(p, 'utf8').slice(-4000)); } catch {} try { const p = join(dir, 'parent.log'); if (existsSync(p)) console.log('OC-PARENT-LOG:', readFileSync(p, 'utf8').slice(-800)); } catch {} try { console.log('OC-CHILD-STATUS:', JSON.stringify({pid: child.pid, exitCode: child.exitCode, signal: child.signalCode, killed: child.killed})); } catch (e) { console.log('OC-CHILD-STATUS-ERR', String(e).slice(0, 100)); } };
+    const waitForLog = (substr: string, times: number) => waitFor(() => {
+      const p = deliveries + '.log';
+      if (!existsSync(p)) return false;
+      return readFileSync(p, 'utf8').split(substr).length - 1 >= times;
+    }, 90000);
     await waitFor(() => existsSync(join(stateDir, 'load-marker.json')), 90000).catch((e) => { debugLog(); throw e; });
-    await new Promise(r => setTimeout(r, 2000));
+    // Emit only after the watch is subscribed: a null cursor reads from
+    // latest, so pre-subscribe events would be missed, not redelivered.
+    await waitForLog('watch created', 1).catch((e) => { debugLog(); throw e; });
+    // Let the push stream warm up under load before emitting.
+    await new Promise(r => setTimeout(r, 5000));
     fx.emit('alpha', 1); fx.emit('alpha', 2); fx.emit('alpha', 3);
-    await waitFor(() => existsSync(deliveries) && readFileSync(deliveries, 'utf8').includes('"value":1'), 90000).catch((e) => { debugLog(); throw e; });
+    try {
+      const probe = await fetch(url, {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({jsonrpc: '2.0', id: 999, method: 'events/poll', params: {name: 'http.changed', arguments: {channel: 'alpha'}, cursor: '0', maxEvents: 50}})});
+      const probeMsg: any = await probe.json();
+      console.log('OC-FIXTURE-PROBE events=' + JSON.stringify(probeMsg?.result?.events?.length) + ' cursor=' + JSON.stringify(probeMsg?.result?.cursor));
+    } catch (e) { console.log('OC-FIXTURE-PROBE-ERR ' + String(e).slice(0, 200)); }
+    await waitFor(() => existsSync(deliveries) && readFileSync(deliveries, 'utf8').includes('"value":1'), 45000).catch((e) => { debugLog(); throw e; });
     await waitFor(() => existsSync(deliveries) && readFileSync(deliveries, 'utf8').includes('"value":3'), 90000).catch((e) => { debugLog(); throw e; });
     fx.emit('alpha', 4); fx.emit('alpha', 5);
     await new Promise(r => setTimeout(r, 800));
@@ -383,7 +412,8 @@ setInterval(() => {}, 100000);
     await new Promise(r => setTimeout(r, 500));
     child = runOnce();
     await waitFor(() => existsSync(join(stateDir, 'load-marker.json')), 90000);
-    await new Promise(r => setTimeout(r, 2000));
+    await waitForLog('watch created', 2).catch((e) => { debugLog(); throw e; });
+    await new Promise(r => setTimeout(r, 500));
     fx.emit('alpha', 6);
     await waitFor(() => existsSync(deliveries) && readFileSync(deliveries, 'utf8').includes('"value":6'), 90000);
     await new Promise(r => setTimeout(r, 800));

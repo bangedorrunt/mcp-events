@@ -1,4 +1,4 @@
-import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync} from 'node:fs';
+import {mkdirSync, mkdtempSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {z} from 'zod';
@@ -168,78 +168,11 @@ export class SessionState {
       await store.initialize();
       // Do not clobber a fallback store that accepted writes while init was in flight.
       if (!this.store) this.store = store;
-      this.migrateLegacy(dir);
     } catch (error) {
       const e = error instanceof EventsClientError ? error
         : new EventsClientError(ErrorCode.StateReadFailed, 'Could not open MCP Events state', {cause: error});
       this.degrade(e, 'read');
     }
-  }
-
-  /**
-   * Best-effort upgrade from the legacy per-conversation files (<dir>.json,
-   * <dir>.json.cursors.json, <dir>.json.watches.json, <dir>.json.webhooks.json).
-   * Migrated files are renamed to *.migrated so a retry never duplicates.
-   */
-  private migrateLegacy(dir: string): void {
-    if (!this.store || !this.stateDir || dir !== this.stateDir) return;
-    const legacyBase = `${this.stateDir}.json`;
-    if (!existsSync(legacyBase)) return;
-    try {
-      const raw = JSON.parse(readFileSync(legacyBase, 'utf8')) as {items?: InboxItem[]};
-      const items = Array.isArray(raw.items) ? raw.items : [];
-      const store = this.store;
-      const migrate = (async () => {
-        for (const item of items) {
-          if (!item || typeof item.watch !== 'string' || !item.observation) continue;
-          try {
-            await store.storeBeforeAck({
-              watchKey: item.watch,
-              observation: toStored(item) as never,
-              ...(item.observation.type === 'event'
-                ? {seenEventId: item.observation.event.eventId, ...(item.observation.event.cursor !== undefined ? {cursor: item.observation.event.cursor} : {})}
-                : {}),
-            });
-          } catch { /* best effort; keep the rest */ }
-        }
-        try {
-          const cursors = JSON.parse(readFileSync(`${legacyBase}.cursors.json`, 'utf8')) as {cursors?: Array<[string, string]>};
-          if (Array.isArray(cursors.cursors)) {
-            for (const [key, cursor] of cursors.cursors) {
-              if (typeof key === 'string' && typeof cursor === 'string') {
-                try { await store.setCursor(key, cursor); } catch { /* best effort */ }
-              }
-            }
-          }
-        } catch { /* best effort */ }
-        try {
-          const watches = JSON.parse(readFileSync(`${legacyBase}.watches.json`, 'utf8')) as {watches?: WatchDefinition[]; overrides?: Record<string, string>};
-          if (Array.isArray(watches.watches)) {
-            const reverse = new Map<string, string>();
-            for (const [configuredId, id] of Object.entries(watches.overrides ?? {})) reverse.set(id, configuredId);
-            for (const watch of watches.watches) {
-              try {
-                const parsed = watchDefinition.parse(watch);
-                await store.saveWatch(toWatchRecord({...parsed, configuredId: reverse.get(parsed.id) ?? parsed.configuredId}, 'active'));
-              } catch { /* best effort */ }
-            }
-          }
-        } catch { /* best effort */ }
-        try {
-          const from = `${legacyBase}.webhooks.json`;
-          const to = join(dir, 'webhook-identities.json');
-          if (existsSync(from) && !existsSync(to)) {
-            copyFileSync(from, to);
-            try { this.identities = new WebhookIdentities(to); } catch { /* best effort */ }
-          }
-        } catch { /* best effort */ }
-      });
-      void migrate().then(() => {
-        for (const suffix of ['', '.cursors.json', '.watches.json', '.webhooks.json']) {
-          try { if (existsSync(`${legacyBase}${suffix}`)) renameSync(`${legacyBase}${suffix}`, `${legacyBase}${suffix}.migrated`); } catch { /* ignore */ }
-        }
-      }).catch(() => {});
-    } catch { /* ignore unreadable legacy state */ }
   }
 
   private static readonly TRANSIENT_SYSTEM_CODES = new Set([
@@ -359,26 +292,6 @@ export class SessionState {
         ? {seenEventId: eventId, ...(observation.type === 'event' && observation.event.cursor !== undefined ? {cursor: observation.event.cursor} : {})}
         : {}),
     }).then(() => undefined));
-  }
-
-  async acknowledge(count: number): Promise<void> {
-    await this.initialize();
-    const items = this.requireStore().readPending().items;
-    if (!Number.isInteger(count) || count < 0 || count > items.length) {
-      throw new EventsClientError(ErrorCode.InvalidOptions, 'Inbox acknowledgement must be a valid prefix count');
-    }
-    if (count === 0) return;
-    await this.acknowledgeItems(items.slice(0, count).map(i => i.id));
-  }
-
-  async acknowledgeRange(start: number, count: number): Promise<void> {
-    await this.initialize();
-    const items = this.requireStore().readPending().items;
-    if (!Number.isInteger(start) || start < 0 || !Number.isInteger(count) || count < 0 || start + count > items.length) {
-      throw new EventsClientError(ErrorCode.InvalidOptions, 'Inbox acknowledgement range must be within queued items');
-    }
-    if (count === 0) return;
-    await this.acknowledgeItems(items.slice(start, start + count).map(i => i.id));
   }
 
   async acknowledgeItems(ids: readonly string[]): Promise<void> {

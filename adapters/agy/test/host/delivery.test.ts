@@ -101,6 +101,47 @@ describe('Delivery', () => {
     expect(state.size).toBe(0);
   }, 30000);
 
+  it('renews a held offer past the claim ceiling so no second bridge can take it', async () => {
+    const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
+    const first = new Delivery(state, {scope: 'conv-hold-a', coalesceMs: 10, claimCeilingMs: 100});
+    const second = new Delivery(state, {scope: 'conv-hold-b', coalesceMs: 10, claimCeilingMs: 100});
+    await state.accept(makeEvent(1));
+
+    const offered = (await first.offerForRelay())!;
+    expect(offered.events).toHaveLength(1);
+
+    // The hold outlives the ceiling, but renewal keeps the claim live.
+    await new Promise(resolve => setTimeout(resolve, 350));
+    expect(await second.offerForRelay()).toBeUndefined();
+
+    // Once acked the items are gone for everyone.
+    expect(await first.ack(offered.batchId)).toBe(true);
+    expect(state.size).toBe(0);
+    expect(await second.offerForRelay()).toBeUndefined();
+    first.close();
+    second.close();
+  }, 30000);
+
+  it('drops an offered batch whose core claim lapsed and claims fresh instead', async () => {
+    const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
+    const delivery = new Delivery(state, {scope: 'conv-stale', coalesceMs: 10, claimCeilingMs: 100});
+    await state.accept(makeEvent(1));
+
+    const offered = (await delivery.offerForRelay())!;
+    expect(offered.events).toHaveLength(1);
+    // Freeze renewal so the claim lapses; the next offer must not re-serve the
+    // stale batch (another bridge may have taken the items meanwhile).
+    const timer = (delivery as unknown as {renewalTimer?: unknown}).renewalTimer;
+    if (timer !== undefined) clearInterval(timer as NodeJS.Timeout);
+    (delivery as unknown as {renewalTimer?: unknown}).renewalTimer = undefined;
+    await new Promise(resolve => setTimeout(resolve, 250));
+    const fresh = (await delivery.offerForRelay())!;
+    expect(fresh.events).toHaveLength(1);
+    expect(await delivery.ack(fresh.batchId)).toBe(true);
+    expect(state.size).toBe(0);
+    delivery.close();
+  }, 30000);
+
   it('caps batches at 100 items or 256 KiB, always taking at least 1 oversized item', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
     const delivery = new Delivery(state, {scope: 'conv-cap', coalesceMs: 10});
