@@ -3,9 +3,10 @@ import {existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync,
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {afterEach, describe, expect, it} from 'vitest';
+import {afterAll, afterEach, describe, expect, it} from 'vitest';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
+import {killChild, leakedChildCount, reapChildren, trackChild} from './child-reap.js';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const agyBridge = join(root, 'adapters/agy/plugins/mcp-events/dist/bridge.mjs');
@@ -18,8 +19,16 @@ const legacyRoot = join(root, 'packages/core/test/fixtures/legacy');
 const DIRS: string[] = [];
 const SERVERS: Array<{close: () => Promise<void>}> = [];
 afterEach(async () => {
+  // Reap runner children first: a test that times out or throws between
+  // spawn and kill must not leave runners alive for hours.
+  await reapChildren();
   for (const s of SERVERS.splice(0)) { try { await s.close(); } catch {} }
   for (const d of DIRS.splice(0)) { try { rmSync(d, {recursive: true, force: true}); } catch {} }
+});
+afterAll(async () => {
+  const survivors = await reapChildren();
+  expect(survivors, `runner children outlived the suite (pids ${survivors.join(',')})`).toEqual([]);
+  expect(leakedChildCount(), 'runner children had to be reaped after a test').toBe(0);
 });
 function tdir(prefix: string) { const d = mkdtempSync(join(tmpdir(), prefix)); DIRS.push(d); return d; }
 
@@ -292,11 +301,13 @@ for (;;) {
       const c = spawn(process.execPath, [runner], {
         env: {...process.env, URL: url, STATE_DIR: stateDir, DELIVERIES: deliveries},
         stdio: ['ignore', 'pipe', 'pipe'],
+        // Own process group so the reap kills the whole group, not just pid.
+        detached: true,
       });
       // Drain pipes: an unread pipe blocks the child once full.
       c.stdout?.on('data', () => {});
       c.stderr?.on('data', () => {});
-      return c;
+      return trackChild(c, {group: true});
     };
 let child = runOnce();
     const debugLog = () => { try { const p = deliveries + '.log'; if (existsSync(p)) console.log('RUNNER-LOG-TAIL:', readFileSync(p, 'utf8').slice(-800)); } catch {} };
@@ -307,13 +318,13 @@ let child = runOnce();
     await waitFor(() => existsSync(deliveries) && readFileSync(deliveries, 'utf8').includes('"value":3'), 90000);
     fx.emit('alpha', 4); fx.emit('alpha', 5);
     await new Promise(r => setTimeout(r, 800));
-    child.kill('SIGKILL');
+    killChild(child);
     await new Promise(r => setTimeout(r, 500));
     child = runOnce();
     fx.emit('alpha', 6);
     await waitFor(() => existsSync(deliveries) && readFileSync(deliveries, 'utf8').includes('"value":6'), 90000);
     await new Promise(r => setTimeout(r, 800));
-    child.kill('SIGKILL');
+    killChild(child);
     const text = readFileSync(deliveries, 'utf8');
     expectAtMostOnceExceptWindow(text, ['1', '2', '3', '4', '5', '6']);
     const marker = expectV1Marker(join(stateDir, 'state', 'load-marker.json'));
@@ -376,6 +387,8 @@ setInterval(() => {}, 100000);
       const c = spawn(process.execPath, [runner], {
         env: {...process.env, URL: url, STATE_DIR: stateDir, PROJECT_DIR: projectDir, DELIVERIES: deliveries, MCP_EVENTS_DELIVERY_LOG: join(dir, "delivery-log.jsonl")},
         stdio: ['ignore', 'pipe', 'pipe'],
+        // Own process group so the reap kills the whole group, not just pid.
+        detached: true,
       });
       // Drain stdout; stderr goes to the runner log so startup crashes are visible.
       c.stdout?.on('data', () => {});
@@ -386,7 +399,7 @@ setInterval(() => {}, 100000);
       try { appendFileSync(join(dir, 'parent.log'), `spawned pid=${c.pid} exit=${c.exitCode} signal=${c.signalCode}\n`); } catch {}
       c.on('error', (e) => { try { appendFileSync(join(dir, 'parent.log'), `child error ${String(e).slice(0, 200)}\n`); } catch {} });
       c.on('exit', (code, sig) => { try { appendFileSync(join(dir, 'parent.log'), `child exit code=${code} sig=${sig}\n`); } catch {} });
-      return c;
+      return trackChild(c, {group: true});
     };
     let child = runOnce();
     const debugLog = () => { try { const p = deliveries + ".log"; if (existsSync(p)) console.log("OC-RUNNER-LOG-FULL:", readFileSync(p, "utf8").slice(-500)); } catch {} try { console.log("OC-CHILD-STATUS:", JSON.stringify({pid: child.pid, exitCode: child.exitCode, signal: child.signalCode, killed: child.killed})); } catch (e) {} try { console.log("OC-STATEDIR:", JSON.stringify(readdirSync(join(stateDir, "state")))); const pj = join(stateDir, "state", "pending.json"); if (existsSync(pj)) console.log("OC-PENDING:", readFileSync(pj, "utf8").slice(0, 2000)); const cj = join(stateDir, "state", "cursors.json"); if (existsSync(cj)) console.log("OC-CURSORS:", readFileSync(cj, "utf8").slice(0, 1000)); } catch (e2) { console.log("OC-STATEDIR-ERR", String(e2).slice(0, 120)); } };
@@ -411,7 +424,7 @@ setInterval(() => {}, 100000);
     await waitFor(() => existsSync(deliveries) && readFileSync(deliveries, 'utf8').includes('"value":3'), 90000).catch((e) => { debugLog(); throw e; });
     fx.emit('alpha', 4); fx.emit('alpha', 5);
     await new Promise(r => setTimeout(r, 800));
-    child.kill('SIGKILL');
+    killChild(child);
     await new Promise(r => setTimeout(r, 500));
     child = runOnce();
     await waitFor(() => existsSync(join(stateDir, 'state', 'load-marker.json')), 90000);
@@ -420,7 +433,7 @@ setInterval(() => {}, 100000);
     fx.emit('alpha', 6);
     await waitFor(() => existsSync(deliveries) && readFileSync(deliveries, 'utf8').includes('"value":6'), 90000);
     await new Promise(r => setTimeout(r, 800));
-    child.kill('SIGKILL');
+    killChild(child);
     const text = readFileSync(deliveries, 'utf8');
     expectAtMostOnceExceptWindow(text, ['1', '2', '3', '4', '5', '6']);
     const marker = expectV1Marker(join(stateDir, 'state', 'load-marker.json'));

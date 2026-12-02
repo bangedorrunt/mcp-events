@@ -371,6 +371,7 @@ class StateStoreImpl implements StateStore {
           this.writeCursors();
         }
       }
+      input._afterStoreBeforeAck?.({id: item.id, watchKey: input.watchKey});
       return {accepted: true, duplicate: false, itemId};
     });
   }

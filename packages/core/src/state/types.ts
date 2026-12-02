@@ -195,6 +195,13 @@ export interface StoreBeforeAckInput {
   observation: ObservationV1;
   cursor?: string | null;
   seenEventId?: string;
+  /**
+   * Test-only crash hook, called synchronously after the item is durably
+   * stored and before the result returns (mirrors the lock's
+   * _beforeTakeoverRename). Lets restart tests kill mid-batch deterministically
+   * instead of sleeping and hoping the window was in flight.
+   */
+  _afterStoreBeforeAck?: (item: {id: string; watchKey: string}) => void;
 }
 
 export interface StoreBeforeAckResult {
