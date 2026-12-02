@@ -14,6 +14,7 @@ import {renderEventMessage} from './message-renderer.js';
 import {watchDefinition, type WatchDefinition} from './watch-definitions.js';
 import {canonical, normalizeTimestampOffset, selectDeliveryMode} from '@mcp-events/core';
 import {SessionState} from './session-state.js';
+import {resolveSessionStateDir} from './state-dir.js';
 import type {WebhookReceiver} from '@mcp-events/core';
 import {EventsWire} from '@mcp-events/core';
 
@@ -86,9 +87,9 @@ export default function mcpEvents(pi: ExtensionAPI) {
       const config = readConfig(configPath);
 
       const persistent = ctx.sessionManager.getSessionFile() !== undefined;
-      const directory = config.stateDir ? resolve(dirname(configPath), config.stateDir) : join(getAgentDir(), 'mcp-events');
+      const directory = resolveSessionStateDir(config.stateDir, configPath, join(getAgentDir(), 'mcp-events'));
       if (persistent) {
-        session.path = join(directory, hash(`${configPath}\0${ctx.sessionManager.getSessionId()}`));
+        session.path = directory;
       }
       const state = new SessionState(session.path, {onWarning: () => session.delivery?.schedule()});
       await state.initialize();

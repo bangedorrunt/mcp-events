@@ -9,6 +9,7 @@ import {
   WebhookReceiver, selectDeliveryMode, type EventsConfig, type Observation, type Watch, type WatchOptions,
 } from './core/index.js';
 import {readLocalConfig} from './config.js';
+import {resolveSessionStateDir} from './state-dir.js';
 import {canonical, eventTime} from './canonical.js';
 import {recordDelivery} from './delivery-log.js';
 import type {z} from 'zod';
@@ -93,8 +94,7 @@ export class WatchManager {
   constructor(private readonly options: ManagerOptions) {
     this.config = readLocalConfig(options.configPath);
     if (options.sessionId) {
-      const directory = this.config.stateDir ? resolve(dirname(options.configPath), this.config.stateDir) : options.stateRoot;
-      this.statePath = join(directory, hash(`${options.configPath}\0${options.sessionId}`));
+      this.statePath = resolveSessionStateDir(this.config.stateDir, options.configPath, options.stateRoot);
     }
     this.state = new SessionState(this.statePath, {inbox: INBOX_LIMITS, onWarning: warning => this.delivery?.notice(`${warning.message} Event state: ${this.statePath}`)});
     const {clock, newBatchId, trace} = options.services;
