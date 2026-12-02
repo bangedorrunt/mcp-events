@@ -224,7 +224,7 @@ export function createServer(bridge: BridgeManager) {
           if (args.maxEvents !== undefined && (!Number.isSafeInteger(args.maxEvents) || (args.maxEvents as number) < 1)) {
             throw new ToolError('maxEvents must be a positive integer.');
           }
-          const batch = manager.delivery.drain(args.maxEvents as number | undefined);
+          const batch = await manager.delivery.drain(args.maxEvents as number | undefined);
           const notices = manager.delivery.takeNotices();
           const offered = manager.delivery.offeredCount;
           const onTheirWay = offered

@@ -84,6 +84,7 @@ type SessionWatch = {
   timer?: NodeJS.Timeout;
   accepting?: boolean;
   stopped?: boolean;
+  checkpointCursor?: string | null;
   warning?: string;
   watch?: Watch;
   start?: () => Promise<void>;
@@ -194,7 +195,7 @@ export function resolveStateRoot(dataDir?: string, envStateDir = process.env.MCP
 export class ConversationWatchManager {
   readonly delivery: Delivery;
   readonly state: SessionState;
-  readonly statePath: string;
+  readonly stateDir: string;
   readonly configPath: string;
   readonly conversationId: string;
   private readonly config: EventsConfig;
@@ -205,8 +206,6 @@ export class ConversationWatchManager {
   private hub?: WebhookHub;
   private stopping?: Promise<void>;
   private seatMode = false;
-  private seatLockRelease?: () => void;
-  private seatSkipEvent = false;
   closed = false;
 
   static exists(configPath: string): boolean {
@@ -223,15 +222,15 @@ export class ConversationWatchManager {
     this.seatMode = Boolean(process.env.MCP_EVENTS_STATE_DIR?.trim());
     if (this.seatMode) {
       const sig = this.configSubscriptionSignature();
-      this.statePath = join(directory, `${sha256(`${options.configPath}\0seat\0${sig}`)}.json`);
+      this.stateDir = join(directory, `${sha256(`${options.configPath}\0seat\0${sig}`)}.seat`);
     } else {
-      this.statePath = join(directory, `${sha256(`${options.configPath}\0${options.conversationId}`)}.json`);
-      this.migrateLegacyState(directory);
+      this.stateDir = join(directory, `${sha256(`${options.configPath}\0${options.conversationId}`)}.seat`);
     }
-    this.state = new SessionState(this.statePath, {
+      this.adoptPriorSeat(directory, this.stateDir, options.protectedStateBases ?? new Set<string>());
+    this.state = new SessionState(this.stateDir, {
       inbox: INBOX_LIMITS,
       onWarning: warning => {
-        this.delivery?.notice(`${warning.message} Event state: ${this.statePath}`);
+        this.delivery?.notice(`${warning.message} Event state: ${this.stateDir}`);
         this.options.onChange?.();
       },
     });
@@ -241,7 +240,7 @@ export class ConversationWatchManager {
       onChange: () => this.options.onChange?.(),
     });
     if (this.state.warning) {
-      this.delivery.notice(`${this.state.warning.message} Event state: ${this.statePath}`);
+      this.delivery.notice(`${this.state.warning.message} Event state: ${this.stateDir}`);
     }
     this.receiver = this.ensureWebhookReceiver();
   }
@@ -251,89 +250,62 @@ export class ConversationWatchManager {
     return ids.length ? canonical(ids) : 'none';
   }
 
-  private migrateLegacyState(directory: string): void {
-    if (existsSync(this.statePath)) return;
+  /**
+   * Adopt a prior conversation's v1 seat dir with the same subscription signature,
+   * so a new conversation resumes cursors instead of replaying history. The winner
+   * (highest cursor progress, then newest) is renamed to this conversation's dir;
+   * same-signature losers are tombstoned. Live siblings stay protected.
+   */
+  private adoptPriorSeat(directory: string, mine: string, protectedBases: ReadonlySet<string>): void {
+    if (existsSync(mine)) return;
     let entries: string[];
     try { entries = readdirSync(directory); } catch { return; }
-    const stableBase = this.statePath;
-    const candidates = entries
-      .filter(name => /^[0-9a-f]{64}\.json$/.test(name))
-      .map(name => join(directory, name))
-      .filter(path => path !== this.statePath);
-    if (candidates.length === 0) return;
-
-    const scored = candidates.map(path => this.scoreStateCandidate(path)).filter((c): c is ScoredStateCandidate => c !== null);
+    const scored: Array<{dir: string; sig?: string; progress: number; mtimeMs: number}> = [];
+    for (const name of entries) {
+      if (!name.endsWith('.seat') || name.endsWith('.adopted')) continue;
+      const full = join(directory, name);
+      if (full === mine || protectedBases.has(full)) continue;
+      let st;
+      try { st = statSync(full); } catch { continue; }
+      if (!st.isDirectory()) continue;
+      const candidate = this.scoreSeatDir(full);
+      if (candidate) scored.push(candidate);
+    }
     if (scored.length === 0) return;
-
-    const protectedBases = this.options.protectedStateBases ?? new Set<string>();
-    const related = this.relatedCandidates(scored).filter(c => !protectedBases.has(c.base));
+    const sigs = new Set(scored.map(c => c.sig).filter((v): v is string => v !== undefined));
+    const related = sigs.size === 1 ? scored.filter(c => c.sig === [...sigs][0]) : [];
     if (related.length === 0) return;
-
     related.sort((a, b) => b.progress - a.progress || b.mtimeMs - a.mtimeMs);
     const winner = related[0]!;
     const losers = related.slice(1);
-
-    this.adoptStateFiles(winner.base, stableBase);
+    try { renameSync(winner.dir, mine); } catch { return; }
     for (const loser of losers) {
-      if (!protectedBases.has(loser.base)) this.tombstoneStateFiles(loser.base);
+      if (protectedBases.has(loser.dir)) continue;
+      try { renameSync(loser.dir, loser.dir + '.adopted'); } catch { /* best effort */ }
     }
   }
 
-  private relatedCandidates(candidates: ScoredStateCandidate[]): ScoredStateCandidate[] {
-    if (candidates.length === 1) return candidates;
-    const sigs = new Set(candidates.map(c => c.subscriptionSig).filter(Boolean) as string[]);
-    if (sigs.size === 1) {
-      const sig = [...sigs][0];
-      return candidates.filter(c => c.subscriptionSig === sig);
-    }
-    return [];
-  }
-
-  private scoreStateCandidate(basePath: string): ScoredStateCandidate | null {
-    try { statSync(basePath); } catch { return null; }
-    const watchesPath = `${basePath}.watches.json`;
-    const cursorsPath = `${basePath}.cursors.json`;
-    let subscriptionSig: string | undefined;
+  private scoreSeatDir(dir: string): {dir: string; sig?: string; progress: number; mtimeMs: number} | null {
+    let watches: {watches?: Array<{server?: unknown; name?: unknown; arguments?: unknown; mode?: unknown}>};
+    try {
+      watches = JSON.parse(readFileSync(join(dir, 'watches.json'), 'utf8')) as typeof watches;
+    } catch { return null; }
+    const ids = (watches.watches ?? []).map(w => canonical([w.server, w.name, w.arguments, w.mode ?? null])).sort();
+    const sig = ids.length ? canonical(ids) : undefined;
     let progress = 0;
     let mtimeMs = 0;
-    for (const p of [basePath, watchesPath, cursorsPath]) {
-      try { mtimeMs = Math.max(mtimeMs, statSync(p).mtimeMs); } catch { /* ignore */ }
-    }
+    try { mtimeMs = statSync(join(dir, 'watches.json')).mtimeMs; } catch { /* ignore */ }
     try {
-      const watches = JSON.parse(readFileSync(watchesPath, 'utf8')) as {watches?: Array<{server?: string; name?: string; arguments?: unknown; mode?: string}>};
-      const ids = (watches.watches ?? []).map(w => canonical([w.server, w.name, w.arguments, w.mode])).sort();
-      subscriptionSig = ids.length ? JSON.stringify(ids) : undefined;
-    } catch { /* ignore */ }
-    try {
-      const raw = JSON.parse(readFileSync(cursorsPath, 'utf8')) as {cursors?: unknown};
-      const entries = Array.isArray(raw.cursors)
-        ? raw.cursors as Array<[string, string]>
-        : Object.entries((raw.cursors ?? {}) as Record<string, string>);
-      for (const [, c] of entries) {
-        const n = Number(c);
-        if (Number.isFinite(n)) progress = Math.max(progress, n);
+      const cursors = JSON.parse(readFileSync(join(dir, 'cursors.json'), 'utf8')) as {cursors?: Record<string, unknown>};
+      for (const value of Object.values(cursors.cursors ?? {})) {
+        const seq = typeof value === 'object' && value !== null ? (value as {seq?: unknown}).seq : Number(value);
+        if (typeof seq === 'number' && Number.isFinite(seq)) progress = Math.max(progress, seq);
       }
     } catch { /* ignore */ }
-    if (!subscriptionSig && progress === 0) return null;
-    return {base: basePath, subscriptionSig, progress, mtimeMs};
+    if (!sig && progress === 0) return null;
+    return {dir, sig, progress, mtimeMs};
   }
 
-  private adoptStateFiles(fromBase: string, toBase: string): void {
-    for (const suffix of ['', '.cursors.json', '.watches.json', '.webhooks.json']) {
-      const from = `${fromBase}${suffix}`;
-      const to = `${toBase}${suffix}`;
-      if (!existsSync(from) || existsSync(to)) continue;
-      try { renameSync(from, to); } catch { /* best effort */ }
-    }
-  }
-
-  private tombstoneStateFiles(base: string): void {
-    for (const suffix of ['', '.cursors.json', '.watches.json', '.webhooks.json']) {
-      const path = `${base}${suffix}`;
-      if (!existsSync(path)) continue;
-      try { renameSync(path, `${path}.adopted`); } catch { /* best effort */ }
-    }
-  }
 
   get persistence() {
     return this.state.mode;
@@ -470,7 +442,7 @@ export class ConversationWatchManager {
     return HISTORY_LIMIT - [...this.watches.values()].filter(entry => !entry.definition).length;
   }
 
-  private retainKeys() {
+  private async retainKeys(): Promise<void> {
     const keys = [...this.watches].map(([id, entry]) => this.identity({
       id,
       server: entry.server,
@@ -478,11 +450,11 @@ export class ConversationWatchManager {
       name: entry.name,
       arguments: entry.options.arguments,
     }));
-    this.state.retainCursors(keys);
-    this.state.retainWebhookIdentities(keys);
+    await this.state.retainCursors(keys);
+    await this.state.retainWebhookIdentities(keys);
   }
 
-  private pruneHistory() {
+  private async pruneHistory(): Promise<void> {
     const retained = new Set(this.state.watches.map(watch => watch.id));
     let removed = false;
     for (const [id, entry] of this.watches) {
@@ -492,18 +464,18 @@ export class ConversationWatchManager {
         removed = true;
       }
     }
-    if (removed) this.retainKeys();
+    if (removed) await this.retainKeys();
   }
 
-  private save(entry: SessionWatch, override = false) {
+  private async save(entry: SessionWatch, override = false): Promise<void> {
     if (entry.definition) {
-      this.state.saveWatch(
+      await this.state.saveWatch(
         compactObject(entry.definition),
         override ? entry.definition.configuredId : undefined,
         this.historyCapacity(),
       );
     }
-    this.pruneHistory();
+    await this.pruneHistory();
   }
 
   private define(id: string, entry: SessionWatch): WatchDefinition {
@@ -535,7 +507,9 @@ export class ConversationWatchManager {
     entry.warning = text;
     if (entry.definition) {
       entry.definition.warning = text;
-      this.save(entry);
+      void this.save(entry).catch(error => {
+        this.report(`MCP Events could not save watch "${entry.definition?.id}". ${failureDiagnostic(error)}`);
+      });
     }
     this.report(text);
   }
@@ -612,7 +586,7 @@ export class ConversationWatchManager {
     const def = this.define(id, entry);
     if (def.phase !== 'expired') def.phase = 'stopped';
     const current = this.currentOverride(entry);
-    this.save(entry, persistOverride && (current === undefined || current === id));
+    await this.save(entry, persistOverride && (current === undefined || current === id));
     await entry.watch?.stop();
     await entry.starting;
     await entry.watch?.stop();
@@ -699,42 +673,28 @@ export class ConversationWatchManager {
       if (observation.type === 'gap') {
         this.warn(entry, `MCP Events watch "${configured.id}" reported a replay gap. Events may have been missed; delivery continues.`);
       }
-      if (observation.type === 'event' && this.seatMode) {
-        if (!this.seatLockRelease) this.seatLockRelease = this.state.lockCheckpoints();
+      // Core storeBeforeAck persists seen+pending under one lock and drops duplicates by
+      // event id, so the seat-wide dedup the lockCheckpoints dance used to do is atomic here.
+      // The client awaits the returned promise (backpressure); do not fire-and-forget it.
+      return (async () => {
         try {
-          this.state.reloadCheckpoints();
-          if (this.state.hasDelivered(observation.event.eventId)) {
-            this.seatSkipEvent = true;
-            return; // lock held for checkpoint
+          if (this.closed || !entry.accepting) return;
+          await this.state.accept({server: configured.server, watch: configured.id, observation});
+          if (observation.type === 'event') {
+            recordDelivery({
+              ts: observation.event.timestamp,
+              watch: configured.id,
+              name: observation.event.name,
+              event_id: observation.event.eventId,
+              cursor: observation.event.cursor ?? null,
+            });
           }
-          this.seatSkipEvent = false;
-          this.state.markDelivered(observation.event.eventId);
-          this.state.flushCheckpoints();
+          if (observation.type === 'event') entry.sourceDiagnostic = undefined;
+          this.delivery.schedule();
         } catch (error) {
-          if (this.seatLockRelease) { this.seatLockRelease(); this.seatLockRelease = undefined; }
-          throw error;
+          this.report(`MCP Events could not save an event for watch "${configured.id}". ${failureDiagnostic(error)}`);
         }
-      }
-      try {
-        this.state.accept({server: configured.server, watch: configured.id, observation});
-        if (observation.type === 'event') {
-          recordDelivery({
-            ts: observation.event.timestamp,
-            watch: configured.id,
-            name: observation.event.name,
-            event_id: observation.event.eventId,
-            cursor: observation.event.cursor ?? null,
-          });
-        }
-        if (observation.type === 'event') entry.sourceDiagnostic = undefined;
-        this.delivery.schedule();
-      } catch (error) {
-        if (this.seatMode && observation.type === 'event' && this.seatLockRelease) {
-          this.seatLockRelease();
-          this.seatLockRelease = undefined;
-        }
-        throw error;
-      }
+      })();
     };
 
     const launch = async () => {
@@ -748,7 +708,7 @@ export class ConversationWatchManager {
       }
       if (catchingUp && entry.definition) {
         entry.definition.phase = 'catching-up';
-        this.save(entry);
+        await this.save(entry);
       }
 
       const restarting = entry.watch !== undefined || entry.failure !== undefined;
@@ -773,6 +733,7 @@ export class ConversationWatchManager {
 
       if (this.closed || entry.stopped || entry.definition?.phase === 'stopped') return;
 
+      await this.state.reloadCheckpoints().catch(() => {});
       let resolvedMode = entry.mode ?? configured.mode;
       if (!resolvedMode) {
         const desc = client.list().find(event => event.name === configured.name);
@@ -848,7 +809,7 @@ export class ConversationWatchManager {
             onWebhookSecretRotated: replayMode === 'webhook'
               ? rotated => { this.state.setWebhookIdentity(key, rotated); }
               : undefined,
-            cursor: (this.seatMode && (this.state.reloadCheckpoints(), true), this.state.getCursor(key)),
+            cursor: this.state.getCursor(key),
             maxEvents: configured.maxEvents,
             maxAgeMs: configured.maxAgeMs,
             ttlMs: this.state.mode !== 'persistent' && configured.ttlMs === null ? undefined : configured.ttlMs,
@@ -856,21 +817,19 @@ export class ConversationWatchManager {
           accept(catchingUp),
           cursor => {
             if (this.closed) {
-              if (this.seatLockRelease) { this.seatLockRelease(); this.seatLockRelease = undefined; }
               throw new WatchRequestError('The event session has closed.');
             }
-            try {
-              if (this.seatMode) {
-                try { this.state.reloadCheckpoints(); } catch { /* best effort */ }
-                this.state.setCursor(key, cursor);
-                try { this.state.flushCheckpoints(); } catch { /* best effort */ }
-              } else {
-                this.state.setCursor(key, cursor);
-              }
-            } finally {
-              this.seatSkipEvent = false;
-              if (this.seatLockRelease) { this.seatLockRelease(); this.seatLockRelease = undefined; }
-            }
+            // Heartbeats arrive every poll interval; persisting every one would
+            // serialize the client's notification queue behind file IO until the
+            // wire backlog trips and the stream disconnects. Persist only on change
+            // (setCursor writes through; the next accept reloads checkpoints anyway).
+            if (entry.checkpointCursor === cursor) return Promise.resolve();
+            entry.checkpointCursor = cursor;
+            return (async () => {
+              try {
+                await this.state.setCursor(key, cursor);
+              } catch { /* best effort */ }
+            })();
           },
           catchingUp
             ? {until: entry.definition!.expiresAt!, maxPages: CATCH_UP_MAX_PAGES, maxMs: CATCH_UP_MAX_MS}
@@ -901,7 +860,7 @@ export class ConversationWatchManager {
             if (!watch.replayComplete) {
               this.warn(entry, `MCP Events watch "${configured.id}" expired. Bounded catch-up ended; completeness is unknown and events may have been missed.`);
             } else {
-              this.save(entry);
+              await this.save(entry);
               this.report(`MCP Events watch "${configured.id}" expired. Available polling pages have been drained; accepted events remain queued for delivery.`);
             }
           }
@@ -1006,7 +965,7 @@ export class ConversationWatchManager {
           if (input.expiresAt === undefined) delete definition.expiresAt;
           else definition.expiresAt = input.expiresAt;
           if (input.payload !== undefined) definition.payload = input.payload;
-          this.save(old, true);
+          await this.save(old, true);
           old.armExpiry?.();
           this.options.onChange?.();
         }
@@ -1032,8 +991,8 @@ export class ConversationWatchManager {
         replaces: replacing,
       });
 
-      this.state.saveWatch(definition, undefined, this.historyCapacity());
-      this.pruneHistory();
+      await this.state.saveWatch(definition, undefined, this.historyCapacity());
+      await this.pruneHistory();
 
       if (
         old
@@ -1049,23 +1008,23 @@ export class ConversationWatchManager {
           arguments: old.options.arguments,
         });
         const oldCursor = old.watch?.cursor ?? this.state.getCursor(oldKey);
-        this.state.setCursor(this.identity(this.configuredFrom(definition)), oldCursor);
+        await this.state.setCursor(this.identity(this.configuredFrom(definition)), oldCursor);
       }
 
       const entry = this.register(this.configuredFrom(definition), definition);
       await entry.start!();
       if (entry.failure || entry.watch?.status !== 'active') {
         await this.stopWatchInternal(definition.id, false);
-        this.state.removeWatch(definition.id);
+        await this.state.removeWatch(definition.id);
         this.watches.delete(definition.id);
-        this.pruneHistory();
+        await this.pruneHistory();
         throw new WatchRequestError(`${entry.diagnostic ?? 'Subscription did not become ready.'} The original watch, if any, is unchanged.`);
       }
 
       if (old && replacing) {
         await this.stopWatchInternal(replacing, false);
         delete definition.replaces;
-        this.save(entry, true);
+        await this.save(entry, true);
       }
       this.options.onChange?.();
       return {
@@ -1103,7 +1062,7 @@ export class ConversationWatchManager {
       }
       this.register(this.configuredFrom(saved), saved);
     }
-    this.retainKeys();
+    await this.retainKeys();
 
     await Promise.all(defaults.map(({id}) => this.watches.get(id)!.start!()));
     await Promise.all([...this.watches].map(async ([id, entry]) => {
@@ -1132,7 +1091,7 @@ export class ConversationWatchManager {
           const oldId = entry.definition.replaces;
           if (this.watches.has(oldId)) await this.stopWatch(oldId, false);
           delete entry.definition.replaces;
-          this.save(entry, true);
+          await this.save(entry, true);
         }
       }
     }));
@@ -1155,7 +1114,7 @@ export class ConversationWatchManager {
           throw new WatchRequestError(`Watch "${id}" has expired. Start a new watch with a future expiry.`);
         }
         entry.definition.phase = 'active';
-        this.save(entry, entry.definition.configuredId !== undefined);
+        await this.save(entry, entry.definition.configuredId !== undefined);
       }
       // Force catalog refresh on restart even if entry was previously stopped cleanly.
       entry.failure = entry.failure ?? 'failed';
@@ -1212,7 +1171,6 @@ export class ConversationWatchManager {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    if (this.seatLockRelease) { try { this.seatLockRelease(); } catch { /* ignore */ } this.seatLockRelease = undefined; }
     const lifecycles: Promise<void>[] = [];
     for (const entry of this.watches.values()) {
       entry.accepting = false;
@@ -1330,7 +1288,7 @@ export class BridgeManager {
     const protectedStateBases = new Set<string>();
     for (const other of this.conversations.values()) {
       if (other === record || !other.configPath) continue;
-      protectedStateBases.add(join(this.stateRoot, `${sha256(`${other.configPath}\0${other.conversationId}`)}.json`));
+      protectedStateBases.add(join(this.stateRoot, `${sha256(`${other.configPath}\0${other.conversationId}`)}.seat`));
     }
 
     let manager: ConversationWatchManager;
@@ -1511,7 +1469,7 @@ export class BridgeManager {
     if (params.hookEvent === 'post-invocation' && record.postInvocationContinuations >= MAX_POST_INVOCATION_CONTINUATIONS) {
       return {batch: null, notices: [], continuationsRemaining: 0};
     }
-    const batch = manager.delivery.claimForHook();
+    const batch = await manager.delivery.claimForHook();
     const notices = manager.delivery.takeNotices();
     if (batch && params.hookEvent === 'post-invocation') {
       record.postInvocationContinuations++;
@@ -1566,7 +1524,7 @@ export class BridgeManager {
           const idx = (start + offset) % eligible.length;
           const record = eligible[idx]!;
           const manager = record.manager!;
-          const batch: Batch | undefined = manager.delivery.offerForRelay();
+          const batch: Batch | undefined = await manager.delivery.offerForRelay();
           if (batch) {
             this.relayRoundRobinIndex = (idx + 1) % eligible.length;
             return {
@@ -1598,12 +1556,12 @@ export class BridgeManager {
     return {batch: null, notices: []};
   }
 
-  relayAck(params: {conversationId: string; batchId: string; delivered: boolean}): {ok: boolean} {
+  async relayAck(params: {conversationId: string; batchId: string; delivered: boolean}): Promise<{ok: boolean}> {
     const record = this.conversations.get(params.conversationId);
     const manager = record?.manager;
     if (!record || !manager || manager.closed) return {ok: false};
     const ok = params.delivered
-      ? manager.delivery.ack(params.batchId)
+      ? await manager.delivery.ack(params.batchId)
       : manager.delivery.release(params.batchId);
     if (params.delivered) {
       record.relayDeferUntil = 0;

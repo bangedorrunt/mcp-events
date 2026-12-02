@@ -1,16 +1,28 @@
-import {mkdirSync, writeFileSync} from 'node:fs';
-import {join} from 'node:path';
+import { existsSync, readFileSync } from "node:fs"
+import { fileURLToPath } from "node:url"
+import { writeLoadMarkerV1, readLoadMarker as readCoreMarker, type LoadMarker } from "@mcp-events/core"
 
-export interface LoadMarker {
-  package: string;
-  pid: number;
-  ppid: number;
+export type { LoadMarker }
+
+function coreRev(): string {
+  try {
+    const revPath = fileURLToPath(new URL("./REVISION", import.meta.url))
+    if (existsSync(revPath)) return readFileSync(revPath, "utf8").trim() || "unknown"
+  } catch {}
+  return "unknown"
 }
 
-const MARKER = 'load-marker.json';
+/**
+ * Stamp the v1 load marker via core (atomic temp+fsync+rename, 0600). No runtime
+ * package.json read: in a bundle import.meta.url is the bundle, so the version
+ * would silently become 0.0.0 (see 470e195); the version comes from core's
+ * build-time define and rev from our dist/REVISION.
+ */
+export function writeLoadMarker(directory: string, _marker: { package: string }): void {
+  void _marker
+  writeLoadMarkerV1({stateDir: directory, adapter: "agy", rev: coreRev()})
+}
 
-export function writeLoadMarker(directory: string, marker: Omit<LoadMarker, 'pid' | 'ppid'>): void {
-  mkdirSync(directory, {recursive: true, mode: 0o700});
-  const stamped: LoadMarker = {...marker, pid: process.pid, ppid: process.ppid};
-  writeFileSync(join(directory, MARKER), `${JSON.stringify(stamped)}\n`, {mode: 0o600});
+export function readLoadMarker(directory: string): LoadMarker | undefined {
+  return readCoreMarker(directory)
 }

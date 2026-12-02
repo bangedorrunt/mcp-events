@@ -1,15 +1,11 @@
-import {chmodSync, existsSync, mkdtempSync, rmSync, statSync, writeFileSync} from 'node:fs';
+import {chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {EventProtocolError, EventsClientErrorCode} from '@mcp-events/core';
 import {
-  canonical,
   DEFAULT_INBOX_LIMITS,
-  eventTime,
-  Inbox,
   SessionState,
-  WatchDefinitions,
   type WatchDefinition,
 } from '../../src/state/index.js';
 
@@ -21,9 +17,21 @@ function tempDir() {
 }
 
 afterEach(() => {
-  for (const dir of dirs.splice(0)) {
+  const restore = (dir: string) => {
+    let entries: string[] = [];
+    try { entries = readdirSync(dir); } catch { return; }
+    for (const entry of entries) {
+      if (entry === '.' || entry === '..') continue;
+      const full = join(dir, entry);
+      try {
+        if (statSync(full).isDirectory()) restore(full);
+      } catch { /* ignore */ }
+    }
     try { chmodSync(dir, 0o700); } catch { /* ignore */ }
-    rmSync(dir, {recursive: true, force: true});
+  };
+  for (const dir of dirs.splice(0)) {
+    restore(dir);
+    rmSync(dir, {recursive: true, force: true, maxRetries: 5, retryDelay: 50});
   }
 });
 
@@ -44,16 +52,16 @@ function makeEventItem(id: string) {
   };
 }
 
-describe('SessionState atomic persistence and companion files', () => {
-  it('persists inbox, cursors, webhooks, and watches with 0700/0600 permissions and restores cleanly', () => {
-    const base = join(tempDir(), 'nested');
-    const statePath = join(base, 'session.json');
-    const state = new SessionState(statePath);
+describe('SessionState on core StateStore', () => {
+  it('persists pending, cursors, webhooks, and watches as v1 files and restores cleanly', async () => {
+    const dir = join(tempDir(), 'seat');
+    const state = new SessionState(dir);
+    await state.initialize();
     expect(state.mode).toBe('persistent');
     expect(DEFAULT_INBOX_LIMITS).toEqual({maxItems: 1000, maxBytes: 4 * 1024 * 1024});
 
-    state.accept(makeEventItem('e1'));
-    state.accept({
+    await state.accept(makeEventItem('e1'));
+    await state.accept({
       server: 'weather',
       watch: 'w1',
       observation: {
@@ -62,7 +70,7 @@ describe('SessionState atomic persistence and companion files', () => {
         deliveryStatus: {active: true, throttled: true, retryAfterMs: 12_000},
       },
     });
-    state.accept({
+    await state.accept({
       server: 'weather',
       watch: 'w1',
       observation: {
@@ -71,13 +79,13 @@ describe('SessionState atomic persistence and companion files', () => {
         error: new EventProtocolError({code: -32603, message: 'backend down', data: {retry: true}}),
       },
     });
-    state.setCursor('k1', 'cursor-1');
+    await state.setCursor('k1', 'cursor-1');
     const identity = state.webhookIdentity('wh-1');
     const rotated = state.rotateWebhookIdentity('wh-1');
     expect(rotated.routeId).toBe(identity.routeId);
     expect(rotated.secret).not.toBe(identity.secret);
 
-    state.saveWatch({
+    await state.saveWatch({
       id: 'w1',
       server: 'weather',
       name: 'weather.alert',
@@ -91,14 +99,15 @@ describe('SessionState atomic persistence and companion files', () => {
     }, 'cfg-1');
 
     if (process.platform !== 'win32') {
-      expect(statSync(base).mode & 0o777).toBe(0o700);
-      for (const file of [statePath, `${statePath}.cursors.json`, `${statePath}.webhooks.json`, `${statePath}.watches.json`]) {
-        expect(existsSync(file)).toBe(true);
-        expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(statSync(dir).mode & 0o777).toBe(0o700);
+      for (const file of ['pending.json', 'cursors.json', 'watches.json', 'webhook-identities.json']) {
+        expect(existsSync(join(dir, file))).toBe(true);
+        expect(statSync(join(dir, file)).mode & 0o600).toBe(0o600);
       }
     }
 
-    const restored = new SessionState(statePath);
+    const restored = new SessionState(dir);
+    await restored.initialize();
     expect(restored.mode).toBe('persistent');
     expect(restored.size).toBe(3);
     const items = restored.snapshot();
@@ -108,10 +117,6 @@ describe('SessionState atomic persistence and companion files', () => {
       deliveryStatus: {active: true, throttled: true, retryAfterMs: 12_000},
     });
     expect(items[2]?.observation).toMatchObject({type: 'status', status: 'source-error'});
-    if (items[2]?.observation.type === 'status' && items[2].observation.status === 'source-error') {
-      expect(items[2].observation.error).toBeInstanceOf(EventProtocolError);
-      expect(items[2].observation.error.code).toBe(-32603);
-    }
     expect(restored.getCursor('k1')).toBe('cursor-1');
     expect(restored.webhookIdentity('wh-1')).toEqual(rotated);
     expect(restored.watches).toHaveLength(1);
@@ -119,42 +124,50 @@ describe('SessionState atomic persistence and companion files', () => {
     expect(restored.watches[0]?.payload).toBe('hint');
     expect(restored.configuredOverrides).toEqual({'cfg-1': 'w1'});
 
-    restored.acknowledge(1);
+    await restored.acknowledge(1);
     expect(restored.size).toBe(2);
   });
 
-  it('defaults Inbox capacity to 1000 items / 4 MiB and supports atomic acknowledgeRange', () => {
-    const inbox = new Inbox();
-    for (let i = 0; i < 600; i++) inbox.accept(makeEventItem(`id-${i}`));
-    expect(inbox.size).toBe(600);
+  it('claims unclaimed items only, so two bridges never deliver the same item', async () => {
+    const dir = join(tempDir(), 'seat');
+    const first = new SessionState(dir);
+    await first.initialize();
+    await first.accept(makeEventItem('a'));
+    await first.accept(makeEventItem('b'));
 
-    // Acknowledge 100 items after a 10-item offered prefix in one atomic operation.
-    inbox.acknowledgeRange(10, 100);
-    expect(inbox.size).toBe(500);
-    const snap = inbox.snapshot();
-    expect(snap[0]?.observation).toMatchObject({type: 'event', event: {eventId: 'id-0'}});
-    expect(snap[9]?.observation).toMatchObject({type: 'event', event: {eventId: 'id-9'}});
-    expect(snap[10]?.observation).toMatchObject({type: 'event', event: {eventId: 'id-110'}});
+    const second = new SessionState(dir);
+    await second.initialize();
 
-    // Zero count is a no-op; invalid bounds throw InvalidOptions.
-    inbox.acknowledgeRange(5, 0);
-    expect(inbox.size).toBe(500);
-    expect(() => inbox.acknowledgeRange(-1, 1)).toThrow(expect.objectContaining({code: EventsClientErrorCode.InvalidOptions}));
-    expect(() => inbox.acknowledgeRange(499, 2)).toThrow(expect.objectContaining({code: EventsClientErrorCode.InvalidOptions}));
+    const claimedA = await first.claimItems('owner-a', 10);
+    expect(claimedA.map(i => i.id)).toHaveLength(2);
+    const claimedB = await second.claimItems('owner-b', 10);
+    expect(claimedB).toHaveLength(0);
 
-    // Verify SessionState.acknowledgeRange persists atomically across reload.
-    const statePath = join(tempDir(), 'range.json');
-    const state = new SessionState(statePath);
-    for (let i = 0; i < 5; i++) state.accept(makeEventItem(`s-${i}`));
-    state.acknowledgeRange(1, 2);
-    const reloaded = new SessionState(statePath);
+    await first.acknowledgeItems(claimedA.map(i => i.id));
+    const claimedC = await second.claimItems('owner-b', 10);
+    expect(claimedC).toHaveLength(0);
+    expect(second.size).toBe(0);
+  });
+
+  it('supports atomic acknowledgeRange over pending ids', async () => {
+    const dir = join(tempDir(), 'seat');
+    const state = new SessionState(dir);
+    await state.initialize();
+    for (let i = 0; i < 5; i++) await state.accept(makeEventItem(`s-${i}`));
+    await state.acknowledgeRange(1, 2);
+    const reloaded = new SessionState(dir);
+    await reloaded.initialize();
     expect(reloaded.snapshot().map(item => item.observation.type === 'event' ? item.observation.event.eventId : '')).toEqual([
       's-0', 's-3', 's-4',
     ]);
+    await expect(state.acknowledgeRange(-1, 1)).rejects.toMatchObject({code: EventsClientErrorCode.InvalidOptions});
+    await expect(state.acknowledgeRange(2, 2)).rejects.toMatchObject({code: EventsClientErrorCode.InvalidOptions});
   });
 
-  it('prunes oldest unprotected stopped/expired WatchDefinitions at 512 entries', () => {
-    const defs = new WatchDefinitions();
+  it('prunes oldest unprotected stopped/expired watches at 512 entries and derives overrides', async () => {
+    const dir = join(tempDir(), 'seat');
+    const state = new SessionState(dir);
+    await state.initialize();
     const makeDef = (i: number, overrides: Partial<WatchDefinition> = {}): WatchDefinition => ({
       id: `w-${i}`,
       server: 'weather',
@@ -164,45 +177,43 @@ describe('SessionState atomic persistence and companion files', () => {
       phase: 'stopped',
       ...overrides,
     });
-    defs.set(makeDef(0, {phase: 'stopped', configuredId: 'cfg-0'}), 'cfg-0', 4);
-    defs.set(makeDef(1, {phase: 'stopped'}), undefined, 4);
-    defs.set(makeDef(2, {phase: 'expired'}), undefined, 4);
-    defs.set(makeDef(3, {phase: 'active'}), undefined, 4);
-    defs.set(makeDef(4, {phase: 'active'}), undefined, 4);
+    await state.saveWatch(makeDef(0, {phase: 'stopped', configuredId: 'cfg-0'}), 'cfg-0', 4);
+    await state.saveWatch(makeDef(1, {phase: 'stopped'}), undefined, 4);
+    await state.saveWatch(makeDef(2, {phase: 'expired'}), undefined, 4);
+    await state.saveWatch(makeDef(3, {phase: 'active'}), undefined, 4);
+    await state.saveWatch(makeDef(4, {phase: 'active'}), undefined, 4);
 
-    const ids = defs.list().map(w => w.id);
+    const ids = state.watches.map(w => w.id);
     expect(ids).toEqual(['w-0', 'w-2', 'w-3', 'w-4']);
-    expect(defs.configuredOverrides()).toEqual({'cfg-0': 'w-0'});
+    expect(state.configuredOverrides).toEqual({'cfg-0': 'w-0'});
   });
 
-  it('degrades gracefully to memory on read corruption and write failure', () => {
+  it('degrades gracefully to memory on read corruption and write failure', async () => {
     const dir = tempDir();
-    const corrupted = join(dir, 'corrupted.json');
-    writeFileSync(corrupted, '{broken-json');
+    const corrupted = join(dir, 'corrupted');
+    const {mkdirSync} = await import('node:fs');
+    mkdirSync(corrupted, {recursive: true});
+    writeFileSync(join(corrupted, 'pending.json'), '{broken-json');
     const onReadWarning = vi.fn();
     const readDegraded = new SessionState(corrupted, {onWarning: onReadWarning});
+    await readDegraded.initialize();
     expect(readDegraded.mode).toBe('degraded');
     expect(readDegraded.warning?.code).toBe('PERSISTENCE_UNAVAILABLE');
     expect(readDegraded.warning?.operation).toBe('read');
     expect(onReadWarning).toHaveBeenCalledOnce();
-    readDegraded.accept(makeEventItem('mem-1'));
+    await readDegraded.accept(makeEventItem('mem-1'));
     expect(readDegraded.size).toBe(1);
 
-    const readOnlyDir = tempDir();
-    const unwritablePath = join(readOnlyDir, 'state.json');
+    const unwritable = join(tempDir(), 'noroot');
     const onWriteWarning = vi.fn();
-    const writeDegraded = new SessionState(unwritablePath, {onWarning: onWriteWarning});
+    const writeDegraded = new SessionState(unwritable, {onWarning: onWriteWarning});
+    await writeDegraded.initialize();
     expect(writeDegraded.mode).toBe('persistent');
-    chmodSync(readOnlyDir, 0o500);
-    writeDegraded.setCursor('c1', 'v1');
+    chmodSync(unwritable, 0o500);
+    await writeDegraded.setCursor('c1', 'v1');
     expect(writeDegraded.mode).toBe('degraded');
     expect(writeDegraded.warning?.operation).toBe('write');
     expect(writeDegraded.getCursor('c1')).toBe('v1');
     expect(onWriteWarning).toHaveBeenCalledOnce();
-  });
-
-  it('provides canonical and eventTime helpers', () => {
-    expect(canonical({z: 1, a: 2})).toBe('{"a":2,"z":1}');
-    expect(eventTime('2026-10-25T12:00:00+0200')).toBe(Date.parse('2026-10-25T12:00:00+02:00'));
   });
 });

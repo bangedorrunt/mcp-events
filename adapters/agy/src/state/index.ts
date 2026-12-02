@@ -2,12 +2,15 @@ export {canonical, eventTime} from './canonical.js';
 export {encodeState, decodeState, readState, writeState} from './state-file.js';
 export {
   DEFAULT_INBOX_LIMITS,
-  Inbox,
-  Checkpoints,
+  SessionState,
+  watchDefinition,
+  type ClaimedInboxItem,
   type InboxItem,
   type InboxOptions,
-  type CheckpointOptions,
-} from './inbox.js';
+  type PersistenceWarning,
+  type SessionStateOptions,
+  type WatchDefinition,
+} from './session-state.js';
 export {
   WebhookIdentities,
   webhookIdentitySchema,
@@ -17,6 +20,4 @@ export {
   rotateWebhookSecret,
   type WebhookIdentity,
 } from './webhook-identities.js';
-export {watchDefinition, WatchDefinitions, type WatchDefinition} from './watch-definitions.js';
-export {SessionState, type SessionStateOptions, type PersistenceWarning} from './session-state.js';
 export {WebhookHub, type HubOptions} from './webhook-hub.js';

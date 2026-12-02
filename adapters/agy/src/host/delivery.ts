@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {canonical, DEFAULT_INBOX_LIMITS, type InboxItem, type SessionState} from '../state/index.js';
+import {canonical, DEFAULT_INBOX_LIMITS, type ClaimedInboxItem, type InboxItem, type SessionState} from '../state/index.js';
 import {renderBatch, type PayloadResolver} from './render.js';
 
 export type Batch = {
@@ -7,6 +7,8 @@ export type Batch = {
   count: number;
   events: readonly InboxItem[];
   text: string;
+  /** Durable core pending ids backing this batch (internal). */
+  coreIds: readonly string[];
 };
 
 export type DeliveryOptions = {
@@ -14,19 +16,25 @@ export type DeliveryOptions = {
   coalesceMs?: number;
   resolvePayload?: PayloadResolver;
   onChange?: () => void;
+  /** Core claim ceiling override (tests shorten it to observe expiry redelivery). */
+  claimCeilingMs?: number;
 };
 
 export const INBOX_LIMITS = DEFAULT_INBOX_LIMITS;
 export const MAX_BATCH_ITEMS = 100;
 export const MAX_BATCH_BYTES = 256 * 1024;
 export const DEFAULT_COALESCE_MS = 100;
+/** Claim ceiling shorter than the core default so abandoned batches recycle quickly. */
+export const CLAIM_CEILING_MS = 60_000;
+/** Renewal slice so a parked waiter never lets a held claim expire. */
+const RENEW_SLICE_MS = 30_000;
 const MAX_NOTICES = 50;
 
 function itemByteLength(item: InboxItem): number {
   return Buffer.byteLength(JSON.stringify(item), 'utf8');
 }
 
-function batchPrefix(queued: readonly InboxItem[], maxItems = MAX_BATCH_ITEMS): readonly InboxItem[] {
+function batchPrefix(queued: readonly ClaimedInboxItem[], maxItems = MAX_BATCH_ITEMS): readonly ClaimedInboxItem[] {
   const limit = Math.max(1, Math.min(MAX_BATCH_ITEMS, maxItems));
   let bytes = 0;
   let count = 0;
@@ -36,6 +44,10 @@ function batchPrefix(queued: readonly InboxItem[], maxItems = MAX_BATCH_ITEMS): 
     count++;
   }
   return queued.slice(0, count);
+}
+
+function zipClaimed(batch: Batch): ClaimedInboxItem[] {
+  return batch.events.map((event, i) => ({...event, id: batch.coreIds[i]!}));
 }
 
 function itemKey(item: InboxItem, index: number): unknown {
@@ -68,28 +80,39 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 /**
- * Per-conversation delivery queue over SessionState's Inbox.
+ * Per-conversation delivery queue over core StateStore pending items.
  * Enforces a 3-state atomic lifecycle (`offered` -> `claimed` -> `done`) with deterministic
  * batch IDs, status-only filtering, burst coalescing, and parked-waiter priority so hooks
  * and the optional relay do not steal batches while `wait_events` is parked.
+ *
+ * Cross-bridge safety comes from core claimPending: every drain claims unclaimed items
+ * first, so two bridges on one seat never deliver the same item. Acknowledge (drop from
+ * pending) happens only after the host takes the batch; abandoned claims expire via the
+ * claim ceiling and redeliver once through the host-ack window.
  */
 export class Delivery {
   private readonly scope: string;
   private readonly coalesceMs: number;
   private readonly resolvePayload: PayloadResolver;
   private readonly onChange?: () => void;
+  private readonly owner: string;
+  private readonly claimCeilingMs: number;
+  private held: ClaimedInboxItem[] = [];
   private offered?: Batch;
   private readonly claimed = new Map<string, Batch>();
   private readonly waiters = new Set<() => void>();
   private readonly notices: string[] = [];
   private parkedWaiters = 0;
   private closed = false;
+  private tail: Promise<void> = Promise.resolve();
 
   constructor(private readonly state: SessionState, options: DeliveryOptions = {}) {
     this.scope = options.scope ?? 'default';
     this.coalesceMs = options.coalesceMs ?? DEFAULT_COALESCE_MS;
     this.resolvePayload = options.resolvePayload ?? 'full';
     this.onChange = options.onChange;
+    this.owner = `agy:${process.pid}:${this.scope}`;
+    this.claimCeilingMs = options.claimCeilingMs ?? CLAIM_CEILING_MS;
   }
 
   notice(text: string) {
@@ -124,6 +147,12 @@ export class Delivery {
     this.onChange?.();
   }
 
+  private serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.tail.then(fn, fn);
+    this.tail = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
   private waitForSignal(timeoutMs: number, signal?: AbortSignal): Promise<void> {
     if (timeoutMs <= 0 || this.closed || signal?.aborted) return Promise.resolve();
     return new Promise<void>(resolve => {
@@ -139,54 +168,97 @@ export class Delivery {
     });
   }
 
-  private buildBatch(events: readonly InboxItem[], rawCount: number): Batch {
+  private buildBatch(events: readonly InboxItem[], coreIds: readonly string[], rawCount: number): Batch {
     const batchId = computeBatchId(this.scope, events);
     return {
       batchId,
       count: rawCount,
       events,
       text: renderBatch(events, batchId, this.resolvePayload),
+      coreIds,
     };
   }
 
-  /** Strips leading status-only observations and freezes an offered batch at the inbox head. */
-  private offerHead(): Batch | undefined {
-    if (this.offered) return this.offered;
-    while (this.state.size > 0) {
-      const taken = batchPrefix(this.state.snapshot());
-      const events = taken.filter(({observation}) => observation.type !== 'status');
-      if (!events.length) {
-        this.state.acknowledge(taken.length);
-        continue;
+  /**
+   * Serves the head batch from locally held claimed items first, then claims up to
+   * `cap` unclaimed pending items. Status-only items are dropped immediately. The
+   * served prefix is byte-trimmed; leftovers stay held (still core-claimed) for the
+   * next drain. Status-only rounds loop until events arrive or nothing remains.
+   */
+  private async claimHead(cap: number): Promise<Batch | undefined> {
+    let droppedStatus = 0;
+    for (;;) {
+      if (this.held.length > 0) {
+        // Drop held items our live claim no longer covers (expired and possibly
+        // re-claimed elsewhere); serving them would double-deliver.
+        const live = new Set(await this.state.claimedIds(this.owner, this.claimCeilingMs));
+        const before = this.held.length;
+        this.held = this.held.filter(item => live.has(item.id));
+        if (this.held.length === 0 && before > 0) continue;
       }
-      this.offered = this.buildBatch(events, taken.length);
-      return this.offered;
+      if (this.held.length === 0) {
+        const fresh = await this.state.claimItems(this.owner, cap, this.claimCeilingMs);
+        if (!fresh.length) return undefined;
+        const statusIds = fresh.filter(({observation}) => observation.type === 'status').map(item => item.id);
+        if (statusIds.length) await this.state.acknowledgeItems(statusIds);
+        this.held.push(...fresh.filter(({observation}) => observation.type !== 'status'));
+        droppedStatus += statusIds.length;
+        if (!this.held.length) continue;
+      }
+      let bytes = 0;
+      let take = 0;
+      for (const item of this.held) {
+        bytes += itemByteLength(item);
+        if (take > 0 && bytes > MAX_BATCH_BYTES) break;
+        take++;
+      }
+      const taken = this.held.slice(0, take);
+      this.held = this.held.slice(take);
+      return this.buildBatch(taken, taken.map(item => item.id), taken.length + droppedStatus);
     }
-    return undefined;
   }
 
-  /** Moves the offered batch to `claimed` and removes its prefix from SessionState's inbox. */
+  /** Offers the head batch without removing it; the caller acks after the host takes it. */
+  async offerHead(): Promise<Batch | undefined> {
+    return this.serialize(async () => {
+      if (this.offered) return this.offered;
+      const batch = await this.claimHead(MAX_BATCH_ITEMS);
+      if (!batch) return undefined;
+      this.offered = batch;
+      this.onChange?.();
+      return this.offered;
+    });
+  }
+
+  /** Moves the offered batch to `claimed`. Removal happens in `ack`. */
   claim(batchId: string): boolean {
     const batch = this.offered;
     if (batch?.batchId !== batchId) return false;
     this.offered = undefined;
-    this.state.acknowledge(batch.count);
     this.claimed.set(batchId, batch);
     this.onChange?.();
     return true;
   }
 
   /** Completes delivery of an `offered` or `claimed` batch (`done`). */
-  ack(batchId: string): boolean {
+  async ack(batchId: string): Promise<boolean> {
     this.claim(batchId);
-    const done = this.claimed.delete(batchId);
-    if (done) this.schedule();
-    return done;
+    const done = this.claimed.get(batchId);
+    if (!done) return false;
+    await this.state.acknowledgeItems(done.coreIds);
+    this.claimed.delete(batchId);
+    this.schedule();
+    return true;
   }
 
-  /** Releases an `offered` batch in place or returns a `claimed` batch to the inbox. */
+  /**
+   * Release an `offered` batch in place or forget a `claimed` batch. Forgotten items
+   * stay core-claimed and are served again from the held list (prompt same-process
+   * retry); if the claim lapses they redeliver through the host-ack window.
+   */
   release(batchId: string): boolean {
     if (this.offered?.batchId === batchId) {
+      this.held.push(...zipClaimed(this.offered));
       this.offered = undefined;
       this.schedule();
       return true;
@@ -194,15 +266,7 @@ export class Delivery {
     const batch = this.claimed.get(batchId);
     if (!batch) return false;
     this.claimed.delete(batchId);
-    let returned = 0;
-    try {
-      for (const item of batch.events) {
-        this.state.accept(item);
-        returned++;
-      }
-    } catch {
-      this.notice(`MCP Events could not return ${batch.events.length - returned} event(s) to a full inbox; they were not delivered.`);
-    }
+    this.held.push(...zipClaimed(batch));
     this.schedule();
     return true;
   }
@@ -211,19 +275,19 @@ export class Delivery {
    * Synchronous claim for Antigravity lifecycle hooks (`PreInvocation`, `PostInvocation`, `Stop`).
    * Yields to any parked `wait_events` waiter or active relay offer to avoid duplicate delivery.
    */
-  claimForHook(): Batch | undefined {
+  async claimForHook(): Promise<Batch | undefined> {
     if (this.closed || this.parkedWaiters > 0 || this.offered) return undefined;
-    const batch = this.offerHead();
+    const batch = await this.offerHead();
     if (!batch) return undefined;
-    this.ack(batch.batchId);
+    await this.ack(batch.batchId);
     return batch;
   }
 
   /**
-   * Offers the head batch to the optional push relay without removing it from disk until acked.
+   * Offers the head batch to the optional push relay without removing it until acked.
    * Yields while any `wait_events` waiter is parked.
    */
-  offerForRelay(): Batch | undefined {
+  async offerForRelay(): Promise<Batch | undefined> {
     if (this.closed || this.parkedWaiters > 0) return undefined;
     return this.offerHead();
   }
@@ -232,11 +296,12 @@ export class Delivery {
   async nextForRelay(waitMs: number, signal?: AbortSignal): Promise<{batch?: Batch; notices: string[]}> {
     const deadline = Date.now() + Math.max(0, waitMs);
     while (!this.closed && !signal?.aborted) {
-      const batch = this.offerForRelay();
+      if (this.offered || this.held.length > 0) await this.state.renewOwner(this.owner);
+      const batch = await this.offerForRelay();
       if (batch) return {batch, notices: this.takeNotices()};
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
-      await this.waitForSignal(remaining, signal);
+      await this.waitForSignal(Math.min(RENEW_SLICE_MS, remaining), signal);
       if (!this.closed && !signal?.aborted && !this.offered && this.parkedWaiters === 0 && this.state.size > 0) {
         await sleepAbortable(Math.min(this.coalesceMs, Math.max(0, deadline - Date.now())), signal);
       }
@@ -254,11 +319,12 @@ export class Delivery {
     const deadline = Date.now() + Math.max(0, waitMs);
     try {
       while (!this.closed && !signal?.aborted) {
-        const batch = this.drain();
+        if (this.offered || this.held.length > 0) await this.state.renewOwner(this.owner);
+        const batch = await this.drain();
         if (batch) return {batch, notices: this.takeNotices()};
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
-        await this.waitForSignal(remaining, signal);
+        await this.waitForSignal(Math.min(RENEW_SLICE_MS, remaining), signal);
         if (!this.closed && !signal?.aborted && this.state.size > (this.offered?.count ?? 0)) {
           await sleepAbortable(Math.min(this.coalesceMs, Math.max(0, deadline - Date.now())), signal);
         }
@@ -271,36 +337,19 @@ export class Delivery {
   }
 
   /**
-   * Drains up to `maxEvents` pending items for `read_events` (or a waking `wait_events` caller),
-   * skipping any `offered` prefix without disturbing it.
+   * Drains up to `maxEvents` pending items for `read_events` (or a waking `wait_events` caller).
+   * Claims unclaimed items first so two bridges never drain the same item, then acknowledges
+   * them once the host takes the batch.
    */
-  drain(maxEvents?: number): Batch | undefined {
+  async drain(maxEvents?: number): Promise<Batch | undefined> {
     const cap = maxEvents === undefined ? MAX_BATCH_ITEMS : Math.max(1, Math.min(MAX_BATCH_ITEMS, Math.floor(maxEvents)));
-    if (!this.offered) {
-      while (this.state.size > 0) {
-        const taken = batchPrefix(this.state.snapshot(), cap);
-        const events = taken.filter(({observation}) => observation.type !== 'status');
-        this.state.acknowledge(taken.length);
-        if (!events.length) continue;
-        this.onChange?.();
-        return this.buildBatch(events, taken.length);
-      }
-      return undefined;
-    }
-
-    while (true) {
-      const offered = this.offered;
-      if (!offered) return this.drain(cap);
-      const queued = this.state.snapshot();
-      const tail = queued.slice(offered.count);
-      if (!tail.length) return undefined;
-      const taken = batchPrefix(tail, cap);
-      this.state.acknowledgeRange(offered.count, taken.length);
-      const events = taken.filter(({observation}) => observation.type !== 'status');
-      if (!events.length) continue;
+    return this.serialize(async () => {
+      const batch = await this.claimHead(cap);
+      if (!batch) return undefined;
+      await this.state.acknowledgeItems(batch.coreIds);
       this.onChange?.();
-      return this.buildBatch(events, taken.length);
-    }
+      return batch;
+    });
   }
 
   close() {

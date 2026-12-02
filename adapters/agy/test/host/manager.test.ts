@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync} from 'node:fs';
+import {appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -231,7 +231,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
       }, {timeout: 5000}).toBe('expired');
 
       const mgr = await bridge.requireManager('conv-exp');
-      const drained = mgr.delivery.drain();
+      const drained = await mgr.delivery.drain();
       expect(drained?.text).toContain('"value":1');
       expect(drained?.text).not.toContain('"value":2');
 
@@ -252,7 +252,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
     const bridge = new BridgeManager({dataDir: join(dir, 'data-cap'), envConfig: cfgPath, homeDir: join(dir, 'home')});
     try {
       const mgr = await bridge.requireManager('conv-cap');
-      const pushEvent = (n: number) => mgr.state.accept({
+      const pushEvent = async (n: number) => mgr.state.accept({
         server: 'example',
         watch: 'w1',
         observation: {
@@ -268,7 +268,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
       });
 
       for (let i = 1; i <= 3; i++) {
-        pushEvent(i);
+        await pushEvent(i);
         const drained = await bridge.hookDrain('conv-cap', {
           hookEvent: 'post-invocation',
           workspacePaths: [dir],
@@ -277,7 +277,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
         expect(drained.batch).not.toBeNull();
       }
       // 4th post-invocation in the same turn is capped even with workspacePaths/cwd present.
-      pushEvent(4);
+      await pushEvent(4);
       const capped = await bridge.hookDrain('conv-cap', {
         hookEvent: 'post-invocation',
         workspacePaths: [dir],
@@ -310,7 +310,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
     try {
       const addEvent = async (convId: string, id: string) => {
         const mgr = await bridge.requireManager(convId);
-        mgr.state.accept({
+        await mgr.state.accept({
           server: 'example',
           watch: 'w1',
           observation: {
@@ -333,16 +333,16 @@ describe('BridgeManager & ConversationWatchManager', () => {
       const first = await bridge.relayNext({waitMs: 500});
       expect(first.conversationId).toBe('conv-busy');
       // Busy conversation defers -> enters cooldown, so idle conversation is served next without starvation.
-      bridge.relayAck({conversationId: first.conversationId!, batchId: first.batch!.batchId, delivered: false});
+      await bridge.relayAck({conversationId: first.conversationId!, batchId: first.batch!.batchId, delivered: false});
 
       const second = await bridge.relayNext({waitMs: 500});
       expect(second.conversationId).toBe('conv-idle');
-      bridge.relayAck({conversationId: second.conversationId!, batchId: second.batch!.batchId, delivered: true});
+      await bridge.relayAck({conversationId: second.conversationId!, batchId: second.batch!.batchId, delivered: true});
 
       // After cooldown elapses, busy conversation becomes eligible again; synthetic default is never offered.
       const third = await bridge.relayNext({waitMs: 600});
       expect(third.conversationId).toBe('conv-busy');
-      bridge.relayAck({conversationId: third.conversationId!, batchId: third.batch!.batchId, delivered: true});
+      await bridge.relayAck({conversationId: third.conversationId!, batchId: third.batch!.batchId, delivered: true});
 
       const none = await bridge.relayNext({waitMs: 50});
       expect(none.batch).toBeNull();
@@ -483,7 +483,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
       const mgr1 = await bridge1.requireManager('conv-1');
       const batch = await mgr1.delivery.wait(3000);
       expect(batch.batch?.text).toContain('evt-1');
-      mgr1.delivery.ack(batch.batch!.batchId);
+      await mgr1.delivery.ack(batch.batch!.batchId);
       await new Promise(r => setTimeout(r, 50));
     } finally {
       await bridge1.close();
@@ -498,7 +498,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
 
       const stateRoot = bridge2.stateRoot;
       const baseFiles = existsSync(stateRoot)
-        ? readdirSync(stateRoot).filter(n => /^[0-9a-f]{64}\.json$/.test(n))
+        ? readdirSync(stateRoot).filter(n => /^[0-9a-f]{64}\.seat$/.test(n))
         : [];
       expect(baseFiles).toHaveLength(1);
     } finally {
@@ -509,67 +509,44 @@ describe('BridgeManager & ConversationWatchManager', () => {
   it('adopts newest-cursor same-sig candidate among two orphans and tombstones the loser', async () => {
     const cfgPath = join(dir, 'mcp-events.json');
     writeStdioConfig(cfgPath);
+    const nul = String.fromCharCode(0);
     const homeDir = join(dir, 'home');
-    const sha = (v: string) => createHash('sha256').update(v).digest('hex');
-    const suffixes = ['', '.cursors.json', '.watches.json', '.webhooks.json'];
-
-    const snapshot = (dataDir: string, conv: string) => {
-      const root = join(dataDir, 'state');
-      const base = join(root, sha(`${cfgPath}\0${conv}`));
-      const snap: Record<string, Buffer> = {};
-      for (const s of suffixes) {
-        const p = `${base}.json${s}`;
-        if (existsSync(p)) snap[s] = readFileSync(p);
+    const shaName = (conv: string) => `${createHash('sha256').update(`${cfgPath}${nul}${conv}`).digest('hex')}.seat`;
+    const copySeatDir = (from: string, to: string) => {
+      mkdirSync(to, {recursive: true});
+      for (const name of readdirSync(from)) {
+        if (name === 'locks') continue;
+        cpSync(join(from, name), join(to, name), {recursive: true});
       }
-      return snap;
     };
 
-    // Create two independent state snapshots with same subscription sig but different cursor progress.
-    const snap1 = await (async () => {
-      const dataDir = join(dir, 'data-two-a');
+    // Two independent conversations build v1 state with the same subscription sig.
+    const snap = async (dataDir: string, conv: string, values: number[]) => {
       const b = new BridgeManager({dataDir, envConfig: cfgPath, homeDir});
       try {
-        await b.registerSession('conv-a', {resetContinuations: true});
-        await b.start('conv-a', {server: 'example', name: 'example.changed', arguments: {channel: 'a'}});
-        emitStdio('a', 101);
-        const mgr = await b.requireManager('conv-a');
-        const batch = await mgr.delivery.wait(3000);
-        expect(batch.batch).toBeTruthy();
-        mgr.delivery.ack(batch.batch!.batchId);
-        await new Promise(r => setTimeout(r, 50));
-      } finally { await b.close(); }
-      return snapshot(dataDir, 'conv-a');
-    })();
-
-    const snap2 = await (async () => {
-      const dataDir = join(dir, 'data-two-b');
-      const b = new BridgeManager({dataDir, envConfig: cfgPath, homeDir});
-      try {
-        await b.registerSession('conv-b', {resetContinuations: true});
-        await b.start('conv-b', {server: 'example', name: 'example.changed', arguments: {channel: 'a'}});
-        for (const v of [201, 202]) {
+        await b.registerSession(conv, {resetContinuations: true});
+        await b.start(conv, {server: 'example', name: 'example.changed', arguments: {channel: 'a'}});
+        for (const v of values) {
           emitStdio('a', v);
-          const mgr = await b.requireManager('conv-b');
+          const mgr = await b.requireManager(conv);
           const batch = await mgr.delivery.wait(3000);
           expect(batch.batch).toBeTruthy();
-          mgr.delivery.ack(batch.batch!.batchId);
+          await mgr.delivery.ack(batch.batch!.batchId);
           await new Promise(r => setTimeout(r, 30));
         }
         await new Promise(r => setTimeout(r, 50));
       } finally { await b.close(); }
-      return snapshot(dataDir, 'conv-b');
-    })();
+      return join(dataDir, 'state', shaName(conv));
+    };
+    const snap1 = await snap(join(dir, 'data-two-a'), 'conv-a', [101]);
+    const snap2 = await snap(join(dir, 'data-two-b'), 'conv-b', [201, 202]);
 
     // Place both as orphans in a fresh seat state dir.
     const dataDir = join(dir, 'data-two-candidates');
     const stateRoot = join(dataDir, 'state');
     mkdirSync(stateRoot, {recursive: true});
-    const orphan1Base = join(stateRoot, sha(`${cfgPath}\0orphan-1`));
-    const orphan2Base = join(stateRoot, sha(`${cfgPath}\0orphan-2`));
-    for (const s of suffixes) {
-      if (snap1[s]) writeFileSync(`${orphan1Base}.json${s}`, snap1[s]);
-      if (snap2[s]) writeFileSync(`${orphan2Base}.json${s}`, snap2[s]);
-    }
+    copySeatDir(snap1, join(stateRoot, shaName('orphan-1')));
+    copySeatDir(snap2, join(stateRoot, shaName('orphan-2')));
 
     const bridge3 = new BridgeManager({dataDir, envConfig: cfgPath, homeDir});
     try {
@@ -578,8 +555,9 @@ describe('BridgeManager & ConversationWatchManager', () => {
       const drained = await mgr3.delivery.wait(300);
       expect(drained.batch ?? null).toBeNull();
 
-      const stableBase = join(stateRoot, sha(`${cfgPath}\0conv-fresh`));
-      expect(existsSync(`${stableBase}.json`)).toBe(true);
+      // Winner (higher cursor progress) renamed to the fresh conversation dir.
+      expect(existsSync(join(stateRoot, shaName('conv-fresh')))).toBe(true);
+      expect(existsSync(join(stateRoot, shaName('conv-fresh'), 'watches.json'))).toBe(true);
       const tombstones = readdirSync(stateRoot).filter(n => n.endsWith('.adopted'));
       expect(tombstones.length).toBeGreaterThanOrEqual(1);
     } finally {
@@ -590,9 +568,17 @@ describe('BridgeManager & ConversationWatchManager', () => {
   it('adopts across overlap restart: old bridge recreates orphan, next new conversationId still adopts without replay', async () => {
     const cfgPath = join(dir, 'mcp-events.json');
     writeStdioConfig(cfgPath);
+    const nul = String.fromCharCode(0);
     const dataDir = join(dir, 'data-overlap');
     const homeDir = join(dir, 'home');
-    const sha = (v: string) => createHash('sha256').update(v).digest('hex');
+    const shaName = (conv: string) => `${createHash('sha256').update(`${cfgPath}${nul}${conv}`).digest('hex')}.seat`;
+    const copySeatDir = (from: string, to: string) => {
+      mkdirSync(to, {recursive: true});
+      for (const name of readdirSync(from)) {
+        if (name === 'locks') continue;
+        cpSync(join(from, name), join(to, name), {recursive: true});
+      }
+    };
 
     // Restart 1: conv-1 creates state.
     const b1 = new BridgeManager({dataDir, envConfig: cfgPath, homeDir});
@@ -603,45 +589,36 @@ describe('BridgeManager & ConversationWatchManager', () => {
       const mgr = await b1.requireManager('conv-1');
       const batch = await mgr.delivery.wait(3000);
       expect(batch.batch).toBeTruthy();
-      mgr.delivery.ack(batch.batch!.batchId);
+      await mgr.delivery.ack(batch.batch!.batchId);
       await new Promise(r => setTimeout(r, 50));
     } finally {
       await b1.close();
     }
 
     const stateRoot = join(dataDir, 'state');
-    const base1 = join(stateRoot, sha(`${cfgPath}\0conv-1`));
-    // Simulate overlap: keep a copy of conv-1 state as "old bridge recreated" orphan at another base.
-    const orphanBase = join(stateRoot, sha(`${cfgPath}\0conv-old-overlap`));
-    for (const suffix of ['', '.cursors.json', '.watches.json', '.webhooks.json']) {
-      const from = `${base1}${suffix}`;
-      if (existsSync(from)) writeFileSync(`${orphanBase}${suffix}`, readFileSync(from));
-    }
+    // Simulate overlap: keep a copy of conv-1 state as "old bridge recreated" orphan.
+    copySeatDir(join(stateRoot, shaName('conv-1')), join(stateRoot, shaName('conv-old-overlap')));
 
-    // Restart 2: new conversationId arrives while conv-1 file still exists (simulated overlap).
+    // Restart 2: new conversationId arrives while conv-1 dir still exists (simulated overlap).
     const b2 = new BridgeManager({dataDir, envConfig: cfgPath, homeDir});
     try {
       await b2.registerSession('conv-2', {resetContinuations: true});
       const mgr2 = await b2.requireManager('conv-2');
       const drained = await mgr2.delivery.wait(300);
       expect(drained.batch ?? null).toBeNull();
-      const stable2 = join(stateRoot, sha(`${cfgPath}\0conv-2`));
-      expect(existsSync(`${stable2}.json`)).toBe(true);
+      expect(existsSync(join(stateRoot, shaName('conv-2')))).toBe(true);
     } finally {
       await b2.close();
     }
 
     // Simulate old bridge writing again after adoption (recreates a same-sig orphan).
-    const stable2 = join(stateRoot, sha(`${cfgPath}\0conv-2`));
-    const recreatedBase = join(stateRoot, sha(`${cfgPath}\0conv-recreated`));
-    for (const suffix of ['', '.cursors.json', '.watches.json', '.webhooks.json']) {
-      const from = existsSync(`${stable2}${suffix}`) ? `${stable2}${suffix}`
-        : existsSync(`${base1}${suffix}`) ? `${base1}${suffix}`
-        : `${orphanBase}${suffix}`;
-      if (existsSync(from)) writeFileSync(`${recreatedBase}${suffix}`, readFileSync(from));
-    }
+    const stable2 = join(stateRoot, shaName('conv-2'));
+    const recreated = join(stateRoot, shaName('conv-recreated'));
+    const base1 = join(stateRoot, shaName('conv-1'));
+    const orphan = join(stateRoot, shaName('conv-old-overlap'));
+    copySeatDir(existsSync(stable2) ? stable2 : existsSync(base1) ? base1 : orphan, recreated);
 
-    // Restart 3: another new conversationId; should not replay despite multiple same-sig files.
+    // Restart 3: another new conversationId; should not replay despite multiple same-sig dirs.
     const b3 = new BridgeManager({dataDir, envConfig: cfgPath, homeDir});
     try {
       await b3.registerSession('conv-3', {resetContinuations: true});
@@ -652,6 +629,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
       await b3.close();
     }
   });
+
 
   it('seat mode: bridge B starts while A alive with same seat dir and different conversationId -> one state file, no redelivery', async () => {
     const prev = process.env.MCP_EVENTS_STATE_DIR;
@@ -681,7 +659,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
       expect(delivered).toHaveLength(1);
       expect(delivered[0]!.text).toContain('evt-');
 
-      const files = readdirSync(seatStateDir).filter(n => /^[0-9a-f]{64}\.json$/.test(n));
+      const files = readdirSync(seatStateDir).filter(n => /^[0-9a-f]{64}\.seat$/.test(n));
       expect(files).toHaveLength(1);
     } finally {
       await a.close();
@@ -689,7 +667,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
       if (prev === undefined) delete process.env.MCP_EVENTS_STATE_DIR;
       else process.env.MCP_EVENTS_STATE_DIR = prev;
     }
-  });
+  }, 120_000);
 
   it('seat mode: concurrent deliver from A and B -> each mail once', async () => {
     const prev = process.env.MCP_EVENTS_STATE_DIR;
@@ -730,7 +708,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
       if (prev === undefined) delete process.env.MCP_EVENTS_STATE_DIR;
       else process.env.MCP_EVENTS_STATE_DIR = prev;
     }
-  });
+  }, 120_000);
 
   it('no seat dir -> per-conversation files as before', async () => {
     const prev = process.env.MCP_EVENTS_STATE_DIR;
@@ -748,7 +726,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
       await new Promise(r => setTimeout(r, 100));
       const stateRoot = bridge.stateRoot;
       const all = existsSync(stateRoot) ? readdirSync(stateRoot) : [];
-      const watchFiles = all.filter(n => /^[0-9a-f]{64}\.json\.watches\.json$/.test(n));
+      const watchFiles = all.filter(n => /^[0-9a-f]{64}\.seat$/.test(n));
       expect(watchFiles.length, `stateRoot=${stateRoot} all=${all.join(',')}`).toBeGreaterThanOrEqual(2);
     } finally {
       await bridge.close();

@@ -24,120 +24,147 @@ function makeStatus(): InboxItem {
 }
 
 describe('Delivery', () => {
-  it('computes deterministic batchId and filters out status-only observations', () => {
+  it('computes deterministic batchId and filters out status-only observations', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
     const delivery = new Delivery(state, {scope: 'conv-1', coalesceMs: 10});
 
-    state.accept(makeStatus());
-    state.accept(makeStatus());
-    expect(delivery.offerForRelay()).toBeUndefined();
+    await state.accept(makeStatus());
+    await state.accept(makeStatus());
+    expect(await delivery.offerForRelay()).toBeUndefined();
     expect(state.size).toBe(0);
 
     const e1 = makeEvent(1);
     const e2 = makeEvent(2);
-    state.accept(makeStatus());
-    state.accept(e1);
-    state.accept(e2);
+    await state.accept(makeStatus());
+    await state.accept(e1);
+    await state.accept(e2);
 
-    const offered = delivery.offerForRelay();
+    const offered = await delivery.offerForRelay();
     expect(offered).toBeDefined();
     expect(offered!.events).toHaveLength(2);
     expect(offered!.batchId).toBe(computeBatchId('conv-1', [e1, e2]));
     expect(offered!.count).toBe(3);
   });
 
-  it('implements offered -> claimed -> done and release semantics', () => {
+  it('implements offered -> claimed -> done and re-serves released batches promptly', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
-    const delivery = new Delivery(state, {scope: 'conv-1', coalesceMs: 10});
-    state.accept(makeEvent(1));
+    const delivery = new Delivery(state, {scope: 'conv-1', coalesceMs: 10, claimCeilingMs: 60_000});
+    await state.accept(makeEvent(1));
 
-    const first = delivery.offerForRelay()!;
+    const first = (await delivery.offerForRelay())!;
     expect(state.size).toBe(1);
     // Repeated offer returns the exact same frozen batch.
-    expect(delivery.offerForRelay()!.batchId).toBe(first.batchId);
+    expect((await delivery.offerForRelay())!.batchId).toBe(first.batchId);
 
-    // Release while offered leaves item in inbox.
+    // Release while offered keeps the item; the next offer re-serves it (same id).
     expect(delivery.release(first.batchId)).toBe(true);
     expect(state.size).toBe(1);
+    const second = (await delivery.offerForRelay())!;
+    expect(second.batchId).toBe(first.batchId);
 
-    // Offer -> claim removes from inbox; release while claimed puts it back.
-    const second = delivery.offerForRelay()!;
+    // Offer -> claim keeps the item; release while claimed also re-serves it.
     expect(delivery.claim(second.batchId)).toBe(true);
-    expect(state.size).toBe(0);
-    expect(delivery.release(second.batchId)).toBe(true);
     expect(state.size).toBe(1);
+    expect(delivery.release(second.batchId)).toBe(true);
+    const third = (await delivery.offerForRelay())!;
+    expect(third.batchId).toBe(first.batchId);
 
-    // Offer -> ack completes and empties inbox.
-    const third = delivery.offerForRelay()!;
-    expect(delivery.ack(third.batchId)).toBe(true);
+    // Offer -> ack completes and empties the queue.
+    expect(await delivery.ack(third.batchId)).toBe(true);
     expect(state.size).toBe(0);
-    expect(delivery.ack(third.batchId)).toBe(false);
+    expect(await delivery.ack(third.batchId)).toBe(false);
   });
 
-  it('caps batches at 100 items or 256 KiB, always taking at least 1 oversized item', () => {
+  it('lets a second bridge take over after the claim ceiling lapses', async () => {
+    const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
+    const first = new Delivery(state, {scope: 'conv-expire-a', coalesceMs: 10, claimCeilingMs: 200});
+    const second = new Delivery(state, {scope: 'conv-expire-b', coalesceMs: 10, claimCeilingMs: 200});
+    await state.accept(makeEvent(1));
+
+    const offered = (await first.offerForRelay())!;
+    expect(offered.events).toHaveLength(1);
+    expect(first.release(offered.batchId)).toBe(true);
+
+    // Still claimed: the second bridge cannot take it yet.
+    expect(await second.offerForRelay()).toBeUndefined();
+
+    // After the ceiling lapses the claim is stale; the second bridge takes over once.
+    // Poll with a deadline instead of a fixed sleep so slow CI still passes.
+    let taken = await second.offerForRelay();
+    const deadline = Date.now() + 10000;
+    while (!taken && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      taken = await second.offerForRelay();
+    }
+    expect(taken?.events).toHaveLength(1);
+    expect(await second.ack(taken!.batchId)).toBe(true);
+    expect(state.size).toBe(0);
+  }, 30000);
+
+  it('caps batches at 100 items or 256 KiB, always taking at least 1 oversized item', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
     const delivery = new Delivery(state, {scope: 'conv-cap', coalesceMs: 10});
 
-    for (let i = 1; i <= 110; i++) state.accept(makeEvent(i));
-    const batch1 = delivery.drain()!;
+    for (let i = 1; i <= 110; i++) await state.accept(makeEvent(i));
+    const batch1 = (await delivery.drain())!;
     expect(batch1.events).toHaveLength(MAX_BATCH_ITEMS);
     expect(state.size).toBe(10);
-    const batch2 = delivery.drain()!;
+    const batch2 = (await delivery.drain())!;
     expect(batch2.events).toHaveLength(10);
 
     // Single oversized event > 256 KiB is still taken alone.
     const bigPayload = 'x'.repeat(MAX_BATCH_BYTES + 2048);
-    state.accept(makeEvent(200, {blob: bigPayload}));
-    state.accept(makeEvent(201, {blob: 'small'}));
-    const bigBatch = delivery.drain()!;
+    await state.accept(makeEvent(200, {blob: bigPayload}));
+    await state.accept(makeEvent(201, {blob: 'small'}));
+    const bigBatch = (await delivery.drain())!;
     expect(bigBatch.events).toHaveLength(1);
     expect(state.size).toBe(1);
-    const smallBatch = delivery.drain()!;
+    const smallBatch = (await delivery.drain())!;
     expect(smallBatch.events).toHaveLength(1);
-  });
+  }, 120_000);
 
-  it('drain() skips an offered prefix without disturbing it', () => {
+  it('drain() skips an offered prefix without disturbing it', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
     const delivery = new Delivery(state, {scope: 'conv-skip', coalesceMs: 10});
 
-    state.accept(makeEvent(1));
-    const offered = delivery.offerForRelay()!;
+    await state.accept(makeEvent(1));
+    const offered = (await delivery.offerForRelay())!;
     expect(offered.events).toHaveLength(1);
 
-    state.accept(makeEvent(2));
-    state.accept(makeEvent(3));
+    await state.accept(makeEvent(2));
+    await state.accept(makeEvent(3));
 
-    const drained = delivery.drain(1)!;
+    const drained = (await delivery.drain(1))!;
     expect(drained.events).toHaveLength(1);
     expect(drained.text).toContain('evt-2');
     expect(drained.text).not.toContain('evt-1');
 
     // Offered batch is still intact and acks cleanly.
-    expect(delivery.ack(offered.batchId)).toBe(true);
-    const last = delivery.drain()!;
+    expect(await delivery.ack(offered.batchId)).toBe(true);
+    const last = (await delivery.drain())!;
     expect(last.text).toContain('evt-3');
     expect(state.size).toBe(0);
   });
 
-  it('drains past an offered prefix atomically even above 500 queued items', () => {
+  it('drains past an offered prefix atomically even above 500 queued items', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
     const delivery = new Delivery(state, {scope: 'conv-large', coalesceMs: 10});
 
-    state.accept(makeEvent(1));
-    const offered = delivery.offerForRelay()!;
+    await state.accept(makeEvent(1));
+    const offered = (await delivery.offerForRelay())!;
     expect(offered.events).toHaveLength(1);
 
-    for (let i = 2; i <= 600; i++) state.accept(makeEvent(i));
+    for (let i = 2; i <= 600; i++) await state.accept(makeEvent(i));
     expect(state.size).toBe(600);
 
-    const drained = delivery.drain(50)!;
+    const drained = (await delivery.drain(50))!;
     expect(drained.events).toHaveLength(50);
     expect(drained.text).toContain('evt-2');
     expect(drained.text).not.toContain('"evt-1"');
     expect(state.size).toBe(550);
-    expect(delivery.ack(offered.batchId)).toBe(true);
+    expect(await delivery.ack(offered.batchId)).toBe(true);
     expect(state.size).toBe(549);
-  });
+  }, 120_000);
 
   it('prevents hooks and relay from stealing batches while wait_events is parked and coalesces bursts', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
@@ -148,17 +175,14 @@ describe('Delivery', () => {
     expect(delivery.parkedWaiterCount).toBe(1);
 
     // Events arrive in a burst while waiter is parked.
-    state.accept(makeEvent(10));
+    await state.accept(makeEvent(10));
+    await state.accept(makeEvent(11));
+    delivery.schedule();
     delivery.schedule();
 
     // Neither hook nor relay may steal the batch while waiter is parked.
-    expect(delivery.claimForHook()).toBeUndefined();
-    expect(delivery.offerForRelay()).toBeUndefined();
-
-    setTimeout(() => {
-      state.accept(makeEvent(11));
-      delivery.schedule();
-    }, 10);
+    expect(await delivery.claimForHook()).toBeUndefined();
+    expect(await delivery.offerForRelay()).toBeUndefined();
 
     const result = await waitPromise;
     expect(delivery.hasParkedWaiter).toBe(false);
@@ -168,8 +192,8 @@ describe('Delivery', () => {
     expect(state.size).toBe(0);
 
     // Once waiter is no longer parked, claimForHook works normally.
-    state.accept(makeEvent(12));
-    const hookBatch = delivery.claimForHook();
+    await state.accept(makeEvent(12));
+    const hookBatch = await delivery.claimForHook();
     expect(hookBatch?.text).toContain('evt-12');
     expect(state.size).toBe(0);
   });

@@ -9,7 +9,7 @@ import {
   webhookSecretSchema,
   type WebhookIdentity,
 } from '@mcp-events/core';
-import type {CheckpointOptions} from './inbox.js';
+type CheckpointOptions = {maxEntries?: number; maxBytes?: number};
 import {encodeState, readState, writeState} from './state-file.js';
 
 export {
