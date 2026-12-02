@@ -1,4 +1,3 @@
-import {createHash} from 'node:crypto';
 import {
   EventsInterpreter,
   systemTimers,
@@ -43,25 +42,6 @@ export const DEFAULT_COALESCE_MS = 100;
 /** Claim ceiling shorter than the core default so abandoned batches recycle quickly. */
 export const CLAIM_CEILING_MS = 60_000;
 const MAX_NOTICES = 100;
-
-/** A claimed inbox item tagged with the core claim id that covers it. */
-export type HeldItem = InboxItem & {claimId: string};
-
-function itemKey(item: InboxItem, index: number): unknown {
-  if (item.observation.type === 'event') {
-    const {event} = item.observation;
-    return [index, item.server, item.watch, 'event', event.eventId, event.name, event.cursor];
-  }
-  if (item.observation.type === 'gap') {
-    return [index, item.server, item.watch, 'gap', item.observation.cursor];
-  }
-  return [index, item.server, item.watch, 'status', item.observation.status];
-}
-
-export function computeBatchId(scope: string, events: readonly InboxItem[]): string {
-  const keys = events.map((item, idx) => itemKey(item, idx));
-  return createHash('sha256').update(JSON.stringify([scope, keys])).digest('hex');
-}
 
 /**
  * Per-conversation delivery queue over core StateStore, driven by the Phase B
