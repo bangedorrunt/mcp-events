@@ -770,3 +770,38 @@ describe('setCursor seq (core review C7)', () => {
     expect(item2!.seq).toBeGreaterThan(50);
   });
 });
+
+describe('v1 file schemas (core review C8)', () => {
+  async function rejectsOn(file: string, value: unknown) {
+    const dir = tempDir();
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
+    await store.initialize();
+    writeFileSync(join(storeDirForSeat(dir), file), JSON.stringify(value) + '\n');
+    const reopened = openStateStore({seatDir: dir, adapter: 'pi'});
+    await expect(reopened.initialize()).rejects.toMatchObject({code: 'INVALID_STATE'});
+  }
+  it('rejects pending items without id/watchKey', async () => {
+    // Old asPending checked only v and Array, then cast: garbage items were
+    // accepted and exploded downstream instead of failing loudly here.
+    await rejectsOn('pending.json', {v: 1, nextSeq: 0, items: [{watchKey: 'w1'}, {id: 'x'}]});
+  });
+  it('rejects watch entries without id', async () => {
+    await rejectsOn('watches.json', {v: 1, watches: [{server: 's'}]});
+  });
+  it('rejects event observations without an event payload', async () => {
+    await rejectsOn('pending.json', {v: 1, nextSeq: 0, items: [{id: 'a', watchKey: 'w1', observation: {type: 'event'}, enqueuedAt: '2026-01-01T00:00:00Z'}]});
+  });
+  it('still accepts adapter-shaped watch entries and wrapped observations', async () => {
+    // pi/claude share these files until P1: entries with only an id, and
+    // non-observation wrapper objects, must keep loading.
+    const dir = tempDir();
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
+    await store.initialize();
+    writeFileSync(join(storeDirForSeat(dir), 'watches.json'), JSON.stringify({v: 1, watches: [{id: 'w1', server: 's'}]}) + '\n');
+    writeFileSync(join(storeDirForSeat(dir), 'pending.json'), JSON.stringify({v: 1, nextSeq: 0, items: [{id: 'a', watchKey: 'w1', observation: {server: 's', watch: 'w1'}, enqueuedAt: '2026-01-01T00:00:00Z'}]}) + '\n');
+    const reopened = openStateStore({seatDir: dir, adapter: 'pi'});
+    await reopened.initialize();
+    expect(reopened.readWatches().watches).toHaveLength(1);
+    expect(reopened.readPending().items).toHaveLength(1);
+  });
+});

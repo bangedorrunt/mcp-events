@@ -8,6 +8,7 @@ import type {
 import {DEFAULT_STATE_LIMITS} from './types.js';
 import {ensureStateDir, readJsonFile, statePaths, storeDirForSeat, writeJsonFileAtomic} from './fs.js';
 import {acquireStateLock, pidAlive, type LockOptions} from './lock.js';
+import {parseCursors, parseLayout, parseLoadMarker, parsePending, parseSeenFile, parseWatches, parseWebhooks} from './schema.js';
 import {createSeenSet, type SeenSet} from './seen.js';
 import {migrateLegacyState} from '../compat/migrate.js';
 import {EventsClientError, EventsClientErrorCode, limitExceeded} from '../errors.js';
@@ -119,82 +120,6 @@ function seenMatchesEventId(id: string, eventId: string): boolean {
   return false;
 }
 
-function asLayout(raw: unknown): LayoutV1 {
-  const o = raw as any;
-  if (!o || o.v !== 1 || typeof o.adapter !== 'string' || typeof o.stateDir !== 'string') throw new EventsClientError(EventsClientErrorCode.InvalidState, 'InvalidState: layout.json');
-  return o as LayoutV1;
-}
-function asWatches(raw: unknown): WatchesFileV1 {
-  const o = raw as any;
-  if (!o || o.v !== 1 || !Array.isArray(o.watches)) throw new EventsClientError(EventsClientErrorCode.InvalidState, 'InvalidState: watches.json');
-  return o as WatchesFileV1;
-}
-function normalizeCursorEntry(v: unknown): CursorEntryV1 {
-  if (v === null || typeof v === 'string') return {cursor: v, seq: 0};
-  if (v && typeof v === 'object' && !Array.isArray(v)) {
-    const o = v as any;
-    const cursor = o.cursor === null || typeof o.cursor === 'string' ? o.cursor : null;
-    const seq = typeof o.seq === 'number' && Number.isFinite(o.seq) ? o.seq : 0;
-    return {cursor, seq};
-  }
-  return {cursor: null, seq: 0};
-}
-function asCursors(raw: unknown): CursorsFileV1 {
-  const o = raw as any;
-  if (!o || o.v !== 1 || typeof o.cursors !== 'object' || !o.cursors || Array.isArray(o.cursors)) throw new EventsClientError(EventsClientErrorCode.InvalidState, 'InvalidState: cursors.json');
-  const cursors: Record<string, CursorEntryV1> = {};
-  for (const [k, v] of Object.entries(o.cursors)) cursors[k] = normalizeCursorEntry(v);
-  return {v: 1, cursors};
-}
-function normalizeInflight(raw: unknown): InflightBatchV1[] {
-  if (raw === undefined) return [];
-  const arr = Array.isArray(raw) ? raw : [raw];
-  const out: InflightBatchV1[] = [];
-  for (const x of arr) {
-    const o = x as any;
-    if (!o || !Array.isArray(o.itemIds)) continue;
-    out.push({
-      id: typeof o.id === 'string' ? o.id : `claim-${randomUUID()}`,
-      owner: typeof o.owner === 'string' ? o.owner : 'unknown',
-      pid: typeof o.pid === 'number' ? o.pid : -1,
-      itemIds: o.itemIds.filter((i: any) => typeof i === 'string'),
-      claimedAt: typeof o.claimedAt === 'string' ? o.claimedAt : new Date(0).toISOString(),
-      ...(typeof o.ceilingMs === 'number' && Number.isFinite(o.ceilingMs) && o.ceilingMs > 0 ? {ceilingMs: o.ceilingMs} : {}),
-      ...(typeof o.watchKey === 'string' ? {watchKey: o.watchKey} : {}),
-      ...(o.cursor === null || typeof o.cursor === 'string' ? {cursor: o.cursor} : {}),
-      ...(typeof o.sessionID === 'string' ? {sessionID: o.sessionID} : {}),
-      ...(typeof o.leasedAt === 'string' ? {leasedAt: o.leasedAt} : {}),
-    });
-  }
-  return out;
-}
-function asPending(raw: unknown): PendingFileV1 {
-  const o = raw as any;
-  if (!o || o.v !== 1 || !Array.isArray(o.items)) throw new EventsClientError(EventsClientErrorCode.InvalidState, 'InvalidState: pending.json');
-  const nextSeq = typeof o.nextSeq === 'number' && Number.isFinite(o.nextSeq) ? o.nextSeq : 0;
-  const inflight = normalizeInflight(o.inflight);
-  return {...o, nextSeq, ...(inflight.length ? {inflight} : {})} as PendingFileV1;
-}
-function asWebhooks(raw: unknown): WebhooksFileV1 {
-  const o = raw as any;
-  if (!o || o.v !== 1 || !Array.isArray(o.identities)) throw new EventsClientError(EventsClientErrorCode.InvalidState, 'InvalidState: webhooks.json');
-  return o as WebhooksFileV1;
-}
-function asLoadMarker(raw: unknown): LoadMarkerV1 {
-  const o = raw as any;
-  if (!o || o.v !== 1 || typeof o.adapter !== 'string') throw new EventsClientError(EventsClientErrorCode.InvalidState, 'InvalidState: load-marker.json');
-  return o as LoadMarkerV1;
-}
-
-function asSeenFile(limits: StateLimits) {
-  return (r: unknown): SeenFileV1 => {
-    const o = r as any;
-    if (!o || o.v !== 1 || !Array.isArray(o.ids)) throw new EventsClientError(EventsClientErrorCode.InvalidState, 'InvalidState: seen.json');
-    const max = typeof o.max === 'number' ? o.max : limits.maxSeenIds;
-    return {v: 1, max, ids: o.ids.filter((x: any) => typeof x === 'string')} as SeenFileV1;
-  };
-}
-
 function pendingSizeBytes(items: PendingItemV1[]): number {
   return Buffer.byteLength(JSON.stringify(items), 'utf8');
 }
@@ -254,10 +179,10 @@ class StateStoreImpl implements StateStore {
   }
 
   private loadAll() {
-    this.layout = readJsonFile(this.paths.layout, {parse: asLayout});
-    this.loadMarker = readJsonFile(this.paths.loadMarker, {parse: asLoadMarker});
-    this.watches = readJsonFile(this.paths.watches, {parse: asWatches}) ?? {v: 1, watches: []};
-    this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
+    this.layout = readJsonFile(this.paths.layout, {parse: parseLayout});
+    this.loadMarker = readJsonFile(this.paths.loadMarker, {parse: parseLoadMarker});
+    this.watches = readJsonFile(this.paths.watches, {parse: parseWatches}) ?? {v: 1, watches: []};
+    this.cursors = readJsonFile(this.paths.cursors, {parse: parseCursors}) ?? {v: 1, cursors: {}};
     const seenFile = readJsonFile(this.paths.seen, {parse: (r) => {
       const o = r as any;
       if (!o || o.v !== 1 || !Array.isArray(o.ids)) throw new EventsClientError(EventsClientErrorCode.InvalidState, 'InvalidState: seen.json');
@@ -265,9 +190,9 @@ class StateStoreImpl implements StateStore {
       return {v: 1, max, ids: o.ids.filter((x: any) => typeof x === 'string')} as SeenFileV1;
     }});
     this.seen = createSeenSet(seenFile?.max ?? this.limits.maxSeenIds, seenFile?.ids ?? []);
-    this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: 0};
+    this.pending = readJsonFile(this.paths.pending, {parse: parsePending}) ?? {v: 1, items: [], nextSeq: 0};
     this.nextSeq = Math.max(this.computeNextSeq(this.pending), this.cursorMaxSeq(this.cursors));
-    this.webhooks = readJsonFile(this.paths.webhooks, {parse: asWebhooks});
+    this.webhooks = readJsonFile(this.paths.webhooks, {parse: parseWebhooks});
   }
 
   private writeSeen() { writeJsonFileAtomic(this.paths.seen, this.seen.toJSON()); }
@@ -279,7 +204,7 @@ class StateStoreImpl implements StateStore {
     ensureStateDir(this.stateDir);
     await migrateLegacyState({seatDir: this.seatDir, adapter: this.adapter, now: this.now});
     await this.withLock(() => {
-      const existing = readJsonFile(this.paths.layout, {parse: asLayout});
+      const existing = readJsonFile(this.paths.layout, {parse: parseLayout});
       if (!existing) {
         const layout: LayoutV1 = {v: 1, adapter: this.adapter, stateDir: this.stateDir, createdAt: nowIso(this.now)};
         writeJsonFileAtomic(this.paths.layout, layout);
@@ -310,7 +235,7 @@ class StateStoreImpl implements StateStore {
 
   async saveWatch(watch: WatchRecordV1): Promise<void> {
     await this.withLock(() => {
-      this.watches = readJsonFile(this.paths.watches, {parse: asWatches}) ?? {v: 1, watches: []};
+      this.watches = readJsonFile(this.paths.watches, {parse: parseWatches}) ?? {v: 1, watches: []};
       const idx = this.watches.watches.findIndex(w => w.id === watch.id);
       if (idx >= 0) this.watches.watches[idx] = watch; else this.watches.watches.push(watch);
       this.writeWatches();
@@ -318,7 +243,7 @@ class StateStoreImpl implements StateStore {
   }
   async removeWatch(watchKey: string): Promise<void> {
     await this.withLock(() => {
-      this.watches = readJsonFile(this.paths.watches, {parse: asWatches}) ?? {v: 1, watches: []};
+      this.watches = readJsonFile(this.paths.watches, {parse: parseWatches}) ?? {v: 1, watches: []};
       this.watches.watches = this.watches.watches.filter(w => w.id !== watchKey);
       this.writeWatches();
     });
@@ -328,11 +253,11 @@ class StateStoreImpl implements StateStore {
   async setCursor(watchKey: string, cursor: string | null): Promise<void> {
     await this.withLock(() => {
       this.validateCheckpointsLocked();
-      this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
+      this.cursors = readJsonFile(this.paths.cursors, {parse: parseCursors}) ?? {v: 1, cursors: {}};
       // Reload pending first: another process may have advanced nextSeq on
       // disk, and the new seq must stay ahead of every allocated item seq and
       // every cursor seq (including advances written by another process).
-      this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
+      this.pending = readJsonFile(this.paths.pending, {parse: parsePending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
       this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending), this.cursorMaxSeq(this.cursors));
       const prev = this.cursors.cursors[watchKey]?.seq ?? 0;
       const seq = Math.max(this.nextSeq, prev + 1);
@@ -348,7 +273,7 @@ class StateStoreImpl implements StateStore {
     const keep = new Set(watchKeys);
     await this.withLock(() => {
       this.validateCheckpointsLocked();
-      this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
+      this.cursors = readJsonFile(this.paths.cursors, {parse: parseCursors}) ?? {v: 1, cursors: {}};
       for (const k of Object.keys(this.cursors.cursors)) if (!keep.has(k)) delete this.cursors.cursors[k];
       this.writeCursors();
     });
@@ -374,16 +299,16 @@ class StateStoreImpl implements StateStore {
 
   private validateCheckpointsLocked() {
     // Fail loudly on any unreadable checkpoint file before mutating anything.
-    readJsonFile(this.paths.seen, {parse: asSeenFile(this.limits)});
-    readJsonFile(this.paths.cursors, {parse: asCursors});
-    readJsonFile(this.paths.pending, {parse: asPending});
+    readJsonFile(this.paths.seen, {parse: parseSeenFile(this.limits)});
+    readJsonFile(this.paths.cursors, {parse: parseCursors});
+    readJsonFile(this.paths.pending, {parse: parsePending});
   }
 
   private reloadCheckpointsLocked() {
-    const seenFile = readJsonFile(this.paths.seen, {parse: asSeenFile(this.limits)});
+    const seenFile = readJsonFile(this.paths.seen, {parse: parseSeenFile(this.limits)});
     this.seen = createSeenSet(seenFile?.max ?? this.limits.maxSeenIds, seenFile?.ids ?? []);
-    this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
-    this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: 0};
+    this.cursors = readJsonFile(this.paths.cursors, {parse: parseCursors}) ?? {v: 1, cursors: {}};
+    this.pending = readJsonFile(this.paths.pending, {parse: parsePending}) ?? {v: 1, items: [], nextSeq: 0};
     this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
     this.rollForwardPendingCursors();
   }
@@ -406,7 +331,7 @@ class StateStoreImpl implements StateStore {
   async storeBeforeAck(input: StoreBeforeAckInput): Promise<StoreBeforeAckResult> {
     return this.withLock(() => {
       this.reloadCheckpointsLocked();
-      this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
+      this.pending = readJsonFile(this.paths.pending, {parse: parsePending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
       this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
       if (input.seenEventId && this.hasDelivered(input.seenEventId, input.watchKey)) {
         return {accepted: false, duplicate: true};
@@ -494,7 +419,7 @@ class StateStoreImpl implements StateStore {
     const ceilingMs = options.ceilingMs ?? StateStoreImpl.DEFAULT_CLAIM_CEILING_MS;
     return this.withLock(() => {
       this.validateCheckpointsLocked();
-      this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
+      this.pending = readJsonFile(this.paths.pending, {parse: parsePending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
       this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
       const live = this.liveInflight(this.pending.inflight);
       const claimed = new Set(live.flatMap(c => c.itemIds));
@@ -522,7 +447,7 @@ class StateStoreImpl implements StateStore {
 
   async releaseClaim(claimId: string, owner?: string): Promise<boolean> {
     return this.withLock(() => {
-      this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
+      this.pending = readJsonFile(this.paths.pending, {parse: parsePending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
       this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
       const inflight = this.pending.inflight ?? [];
       const claim = inflight.find(c => c.id === claimId);
@@ -541,7 +466,7 @@ class StateStoreImpl implements StateStore {
   async renewClaim(owner: string, claimId?: string, ceilingMs?: number): Promise<void> {
     await this.withLock(() => {
       this.validateCheckpointsLocked();
-      this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
+      this.pending = readJsonFile(this.paths.pending, {parse: parsePending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
       this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
       const inflight = this.pending.inflight ?? [];
       const now = nowIso(this.now);
@@ -574,7 +499,7 @@ class StateStoreImpl implements StateStore {
     const drop = new Set(itemIds);
     await this.withLock(() => {
       this.validateCheckpointsLocked();
-      this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
+      this.pending = readJsonFile(this.paths.pending, {parse: parsePending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
       if (options?.claimId !== undefined) {
         const claim = this.liveClaim(this.pending.inflight, options.claimId, options.owner);
         for (const id of drop) {
@@ -590,7 +515,7 @@ class StateStoreImpl implements StateStore {
   async acknowledgeClaim(claimId: string, options?: {itemIds?: readonly string[]; owner?: string}): Promise<void> {
     await this.withLock(() => {
       this.validateCheckpointsLocked();
-      this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
+      this.pending = readJsonFile(this.paths.pending, {parse: parsePending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
       const claim = this.liveClaim(this.pending.inflight, claimId, options?.owner);
       const drop = new Set(options?.itemIds ?? claim.itemIds);
       for (const id of drop) {
@@ -604,7 +529,7 @@ class StateStoreImpl implements StateStore {
 
   /** Remove acked items, roll cursors forward by seq, and prune them from every claim. Caller holds the lock. */
   private dropItemsLocked(drop: Set<string>): void {
-    this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
+    this.cursors = readJsonFile(this.paths.cursors, {parse: parseCursors}) ?? {v: 1, cursors: {}};
     this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
     let cursorChanged = false;
     for (const item of this.pending.items) {
@@ -637,7 +562,7 @@ class StateStoreImpl implements StateStore {
    */
   async bindClaimSession(claimId: string, sessionId: string): Promise<boolean> {
     return this.withLock(() => {
-      this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
+      this.pending = readJsonFile(this.paths.pending, {parse: parsePending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
       const inflight = this.pending.inflight ?? [];
       const idx = inflight.findIndex(c => c.id === claimId);
       if (idx < 0) {
@@ -663,8 +588,8 @@ class StateStoreImpl implements StateStore {
   async replacePendingItems(items: PendingItemV1[]): Promise<void> {
     await this.withLock(() => {
       this.validateCheckpointsLocked();
-      const parsed = asPending({v: 1, items});
-      const current = readJsonFile(this.paths.pending, {parse: asPending});
+      const parsed = parsePending({v: 1, items});
+      const current = readJsonFile(this.paths.pending, {parse: parsePending});
       const live = this.liveInflight(current?.inflight);
       if (live.length > 0) {
         throw new EventsClientError(EventsClientErrorCode.InvalidOptions, 'InvalidOptions: cannot replace pending items while a claim is live');
@@ -691,7 +616,7 @@ class StateStoreImpl implements StateStore {
   /** Replace the watches.json overrides map under the store lock. */
   async saveWatchOverrides(overrides: Record<string, string>): Promise<void> {
     await this.withLock(() => {
-      this.watches = readJsonFile(this.paths.watches, {parse: asWatches}) ?? {v: 1, watches: []};
+      this.watches = readJsonFile(this.paths.watches, {parse: parseWatches}) ?? {v: 1, watches: []};
       this.watches = {v: 1, watches: this.watches.watches, overrides: {...overrides}};
       this.writeWatches();
     });
