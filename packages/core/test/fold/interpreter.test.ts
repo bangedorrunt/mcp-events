@@ -151,6 +151,8 @@ type ArmCalls = {
   transportOpenStream: Array<string | null>;
   deliverObservation: unknown[];
   checkpointWrite: Array<string | null>;
+  /** Cross-arm order log for deliver-then-advance proofs. */
+  order: string[];
 };
 
 function recordingArms(): {arms: HostArms; calls: ArmCalls} {
@@ -166,6 +168,7 @@ function recordingArms(): {arms: HostArms; calls: ArmCalls} {
     transportOpenStream: [],
     deliverObservation: [],
     checkpointWrite: [],
+    order: [],
   };
   const arms: HostArms = {
     notifyText: async text => {
@@ -191,15 +194,19 @@ function recordingArms(): {arms: HostArms; calls: ArmCalls} {
     },
     transportFetchPage: async cursor => {
       calls.transportFetchPage.push(cursor);
+      calls.order.push(`fetch:${cursor ?? 'null'}`);
     },
     transportOpenStream: async cursor => {
       calls.transportOpenStream.push(cursor);
+      calls.order.push(`stream:${cursor ?? 'null'}`);
     },
     deliverObservation: async observation => {
       calls.deliverObservation.push(observation);
+      calls.order.push(`deliver:${JSON.stringify(observation)}`);
     },
     checkpointWrite: async cursor => {
       calls.checkpointWrite.push(cursor);
+      calls.order.push(`checkpoint:${cursor ?? 'null'}`);
     },
   };
   return {arms, calls};
@@ -489,5 +496,77 @@ describe('watchSettled', () => {
     const settled = interp.watchSettled('w1', {timeoutMs: 2000});
     interp.close();
     await expect(settled).resolves.toMatchObject({state: 'starting'});
+  });
+});
+
+describe('client loop proof', () => {
+  const evt = (eventId: string, cursor: string, watch = 'w1'): {eventId: string; cursor: string; watch: string; kind: 'event'} => ({
+    eventId,
+    cursor,
+    watch,
+    kind: 'event',
+  });
+
+  it('fetches pages, delivers before advancing, and dedupes by seen id', async () => {
+    const {calls, interp} = setup();
+    await interp.start();
+    await interp.dispatchClient({type: 'poll.page-requested', nowMs: 100});
+    expect(calls.transportFetchPage).toEqual([null]);
+    await interp.dispatchClient({type: 'stream.active', next: 'c1', truncated: false, nowMs: 200});
+    await interp.dispatchClient({type: 'stream.event', event: evt('e1', 'c2')});
+    await interp.dispatchClient({type: 'stream.event', event: evt('e1', 'c3')});
+    // One delivery for e1 despite two sightings; every advance checkpoints.
+    expect(calls.deliverObservation).toHaveLength(1);
+    expect(calls.checkpointWrite).toEqual(['c1', 'c2', 'c3']);
+    const order = calls.order;
+    const deliverIdx = order.findIndex(entry => entry.startsWith('deliver:'));
+    const checkpointIdx = order.findIndex(entry => entry === 'checkpoint:c2');
+    expect(deliverIdx).toBeGreaterThanOrEqual(0);
+    expect(checkpointIdx).toBeGreaterThan(deliverIdx);
+    expect(interp.errors).toEqual([]);
+    interp.close();
+  });
+
+  it('backs off on retryable failure, then reopens the stream on tick', async () => {
+    const {calls, timers, interp, setNow} = setup();
+    await interp.start();
+    await interp.dispatchClient({type: 'poll.page-requested', nowMs: 100});
+    await interp.dispatchClient({type: 'failed', error: 'reset', retryable: true, nowMs: 100, jitter01: 1});
+    expect(calls.notifyStatus.at(-1)).toMatchObject({state: 'retrying'});
+    expect([...timers.pending.values()].some(timer => timer.tag === 'retry')).toBe(true);
+    setNow(5000);
+    timers.fireTag('retry');
+    // A polled page was already fetched, so the retry re-fetches it.
+    await vi.waitFor(() => expect(calls.transportFetchPage).toEqual([null, null]));
+    expect(interp.clientModel.status).toMatchObject({state: 'starting'});
+    expect(interp.errors).toEqual([]);
+    interp.close();
+    expect(timers.pending.size).toBe(0);
+  });
+
+  it('fails terminally on non-retryable errors with no retry timer', async () => {
+    const {calls, timers, interp} = setup();
+    await interp.start();
+    await interp.dispatchClient({type: 'failed', error: 'bad schema', retryable: false, nowMs: 100, jitter01: 0});
+    expect(calls.notifyStatus.at(-1)).toMatchObject({state: 'failed'});
+    expect([...timers.pending.values()]).toHaveLength(0);
+    expect(interp.errors).toEqual([]);
+    interp.close();
+  });
+
+  it('delivers truncated-stream gaps before advancing past them', async () => {
+    const {calls, interp} = setup();
+    await interp.start();
+    await interp.dispatchClient({type: 'stream.active', next: 'c1', truncated: false, nowMs: 100});
+    await interp.dispatchClient({type: 'stream.active', next: 'c9', truncated: true, nowMs: 200});
+    const gap = calls.deliverObservation.find(obs => (obs as {kind: string}).kind === 'gap');
+    expect(gap).toBeDefined();
+    const order = calls.order;
+    const gapIdx = order.findIndex(entry => entry.startsWith('deliver:') && entry.includes('gap'));
+    const checkpointIdx = order.findIndex(entry => entry === 'checkpoint:c9');
+    expect(gapIdx).toBeGreaterThanOrEqual(0);
+    expect(checkpointIdx).toBeGreaterThan(gapIdx);
+    expect(interp.errors).toEqual([]);
+    interp.close();
   });
 });
