@@ -41,18 +41,12 @@ export interface StateStore {
   getCursor(watchKey: string): string | null;
   setCursor(watchKey: string, cursor: string | null): Promise<void>;
   retainCursors(watchKeys: Iterable<string>): Promise<void>;
-  /**
-   * Unscoped fallback (legacy): matches an event id delivered on ANY watch
-   * and suppresses replays everywhere until it ages out. Kept for the pi/claude
-   * pass-through wrappers and conformance no-claim scenarios; making the key
-   * required awaits their interface updates (bd-alfv0 step-3 follow-up).
-   */
-  hasDelivered(eventId: string, watchKey?: string): boolean;
-  /**
-   * Unscoped fallback (legacy): unscoped marks stay bare and suppress every
-   * watch. Removal awaits the same wrapper updates as hasDelivered.
-   */
-  markDelivered(eventId: string, watchKey?: string): Promise<void>;
+  /** True when eventId was delivered on this watch. Bare legacy ids recorded
+   * before the cutover still suppress every watch until they age out of the
+   * FIFO (upgrade rule); only scoped keys are written. */
+  hasDelivered(eventId: string, watchKey: string): boolean;
+  /** Record a delivery as a scoped key. Bare legacy marks are never written. */
+  markDelivered(eventId: string, watchKey: string): Promise<void>;
   storeBeforeAck(input: StoreBeforeAckInput): Promise<StoreBeforeAckResult>;
   claimPending(options: {owner: string; max: number; ceilingMs?: number; watchKey?: string}): Promise<PendingItemV1[]>;
   /** Renew one live, owned claim by id (crash-resume adopts the caller pid).
@@ -111,18 +105,6 @@ export function scopedEventPendingId(watchKey: string, eventId: string): string 
 /** Pending item id for a gap observation, unique per (watch, cursor). */
 export function scopedGapPendingId(watchKey: string, cursor: string | null): string {
   return `gap:${JSON.stringify([watchKey, cursor])}`;
-}
-
-/** True when a seen id (bare legacy or scoped) was recorded for eventId on any watch. */
-function seenMatchesEventId(id: string, eventId: string): boolean {
-  if (id === eventId) return true;
-  if (id.length > eventId.length + 4 && id.startsWith('["')) {
-    try {
-      const pair: unknown = JSON.parse(id);
-      return Array.isArray(pair) && pair.length === 2 && pair[1] === eventId;
-    } catch { return false; }
-  }
-  return false;
 }
 
 function pendingSizeBytes(items: PendingItemV1[]): number {
@@ -282,20 +264,15 @@ class StateStoreImpl implements StateStore {
     });
   }
 
-  hasDelivered(eventId: string, watchKey?: string): boolean {
-    if (watchKey !== undefined) {
-      // Scoped check, with legacy fallback: a bare id recorded before the
-      // cutover suppresses the replay for any watch until it ages out.
-      return this.seen.has(scopedEventSeenKey(watchKey, eventId)) || this.seen.has(eventId);
-    }
-    if (this.seen.has(eventId)) return true;
-    return this.seen.ids().some(id => seenMatchesEventId(id, eventId));
+  hasDelivered(eventId: string, watchKey: string): boolean {
+    // Scoped check, with legacy fallback: a bare id recorded before the
+    // cutover suppresses the replay for any watch until it ages out.
+    return this.seen.has(scopedEventSeenKey(watchKey, eventId)) || this.seen.has(eventId);
   }
-  async markDelivered(eventId: string, watchKey?: string): Promise<void> {
+  async markDelivered(eventId: string, watchKey: string): Promise<void> {
     await this.withLock(() => {
       this.reloadCheckpointsLocked();
-      // Unscoped marks stay bare (legacy form): conservative, suppresses all watches.
-      this.seen.mark(watchKey === undefined ? eventId : scopedEventSeenKey(watchKey, eventId));
+      this.seen.mark(scopedEventSeenKey(watchKey, eventId));
       this.writeSeen();
     });
   }

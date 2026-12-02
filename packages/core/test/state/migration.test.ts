@@ -85,7 +85,7 @@ describe('migrateLegacyState', () => {
 
     const store = openStateStore({seatDir: dir, adapter: 'pi'});
     await store.initialize();
-    expect(store.hasDelivered('e1')).toBe(true);
+    expect(store.hasDelivered('e1', 'wk1')).toBe(true);
     expect(store.getCursor('wk1')).toBe('c100');
   });
 
@@ -98,7 +98,7 @@ describe('migrateLegacyState', () => {
     expect(r.snapshot?.seenIncomplete).toBe(false);
     const store = openStateStore({seatDir: dir, adapter: 'opencode'});
     await store.initialize();
-    expect(store.hasDelivered('e-op-1')).toBe(true);
+    expect(store.hasDelivered('e-op-1', 'abc123')).toBe(true);
     expect(store.getCursor('abc123')).toBe('cur-9');
     expect(store.readPending().items[0]?.id).toBe('event:["abc123","e-op-1"]');
   });
@@ -111,8 +111,8 @@ describe('migrateLegacyState', () => {
     expect(r.migrated).toBe(true);
     const store = openStateStore({seatDir: dir, adapter: 'agy'});
     await store.initialize();
-    expect(store.hasDelivered('e-agy-1')).toBe(true);
-    expect(store.hasDelivered('e-agy-2')).toBe(true);
+    expect(store.hasDelivered('e-agy-1', 'wk_agy_1')).toBe(true);
+    expect(store.hasDelivered('e-agy-2', 'wk_agy_1')).toBe(true);
     expect(store.getCursor('wk_agy_1')).toBe('cur-a');
     expect(store.readWebhooks()?.identities[0]?.key).toBe('wk_agy_1');
   });
@@ -134,8 +134,8 @@ describe('migrateLegacyState', () => {
     expect(r.migrated).toBe(true);
     const store = openStateStore({seatDir: dir, adapter: 'agy'});
     await store.initialize();
-    expect(store.hasDelivered('e-old')).toBe(true); // union
-    expect(store.hasDelivered('e-new')).toBe(true); // union
+    expect(store.hasDelivered('e-old', 'wk')).toBe(true); // union
+    expect(store.hasDelivered('e-new', 'wk')).toBe(true); // union
     expect(store.getCursor('wk')).toBe('20'); // winner by progress
   });
 
@@ -160,7 +160,7 @@ describe('migrateLegacyState', () => {
     expect(r.migrated).toBe(true);
     const store = openStateStore({seatDir: dir, adapter: 'agy'});
     await store.initialize();
-    expect(store.hasDelivered('e1')).toBe(true);
+    expect(store.hasDelivered('e1', 'wk')).toBe(true);
     expect(store.getCursor('wk')).toBe('5');
   });
 
@@ -190,7 +190,7 @@ describe('migrateLegacyState', () => {
     expect(r.migrated).toBe(true);
     const store = openStateStore({seatDir: dir, adapter: 'opencode'});
     await store.initialize();
-    expect(store.hasDelivered('e1')).toBe(true);
+    expect(store.hasDelivered('e1', 'k1')).toBe(true);
     expect(store.getCursor('k1')).toBe('c1');
   });
 
@@ -220,7 +220,7 @@ describe('migration lock shares the store lock', () => {
     // A fresh process starting up must take over, not fail with StateLockTimeout.
     const restarted = openStateStore({seatDir: dir, adapter: 'pi'});
     await restarted.initialize();
-    expect(restarted.hasDelivered('e1')).toBe(true);
+    expect(restarted.hasDelivered('e1', 'w1')).toBe(true);
     expect(restarted.getCursor('w1')).toBe('c1');
     const r = await restarted.storeBeforeAck({
       watchKey: 'w1', seenEventId: 'e2', cursor: 'c2',

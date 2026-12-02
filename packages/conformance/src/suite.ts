@@ -81,7 +81,7 @@ export function defineConformance(shim: ConformanceShim) {
 
         const restarted = openStateStore({seatDir: dir, adapter: shim.adapter});
         await restarted.initialize();
-        expect(restarted.hasDelivered('e1')).toBe(true);
+        expect(restarted.hasDelivered('e1', watchKey)).toBe(true);
         const r = await restarted.storeBeforeAck({watchKey, seenEventId: 'e1', observation: event('e1', 'c1'), cursor: 'c1'});
         expect(r.duplicate).toBe(true);
         expect(r.accepted).toBe(false);
@@ -117,7 +117,7 @@ export function defineConformance(shim: ConformanceShim) {
 
         const restarted = openStateStore({seatDir: dir, adapter: shim.adapter});
         await restarted.initialize();
-        expect(restarted.hasDelivered('e1')).toBe(true);
+        expect(restarted.hasDelivered('e1', watchKey)).toBe(true);
         expect(restarted.getCursor(watchKey)).toBe('c1');
         expect(restarted.readPending().items.map(i => i.id)).toEqual(['event:["w1","e1"]']);
 
@@ -255,7 +255,7 @@ export function defineConformance(shim: ConformanceShim) {
         await reopened.initialize();
         expect(reopened.readLayout()?.stateDir).toBe(storeDirForSeat(dir));
         expect(reopened.getCursor(watchKey)).toBe('c1');
-        expect(reopened.hasDelivered('e1')).toBe(true);
+        expect(reopened.hasDelivered('e1', watchKey)).toBe(true);
       });
     });
 

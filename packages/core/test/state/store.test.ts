@@ -216,7 +216,7 @@ describe('StateStore', () => {
     // simulate crash: no acknowledge, open new store
     const store2 = openStateStore({seatDir: dir, adapter: 'opencode'});
     await store2.initialize();
-    expect(store2.hasDelivered('e1')).toBe(true);
+    expect(store2.hasDelivered('e1', 'w1')).toBe(true);
     expect(store2.getCursor('w1')).toBe('c1');
     expect(store2.readPending().items.map(i => i.id)).toEqual(['event:["w1","e1"]']);
     // replay same event => duplicate
@@ -249,7 +249,7 @@ describe('StateStore', () => {
     expect(results.filter(r => r.duplicate)).toHaveLength(1);
     const final = openStateStore({seatDir: dir, adapter: 'agy'});
     await final.initialize();
-    expect(final.hasDelivered('e1')).toBe(true);
+    expect(final.hasDelivered('e1', 'w1')).toBe(true);
     expect(final.readPending().items.filter(i => i.id === 'event:["w1","e1"]')).toHaveLength(1);
   });
 
@@ -474,7 +474,7 @@ describe('corrupt checkpoints fail loudly and stay byte-identical', () => {
         const before = readFileSync(p);
         const writes: Array<() => Promise<unknown>> = [
           () => store.setCursor('w1', 'c9'),
-          () => store.markDelivered('e9'),
+          () => store.markDelivered('e9', 'w1'),
           () => store.storeBeforeAck({
             watchKey: 'w1', seenEventId: 'e9', cursor: 'c9',
             observation: {type: 'event', event: {eventId: 'e9', name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}},
@@ -538,21 +538,20 @@ describe('per-subscription eventId dedupe (bd-k6cfk item 1)', () => {
     expect(store.hasDelivered('e1', 'w-other')).toBe(false);
   });
 
-  it('legacy bare seen id still suppresses a replay after upgrade, and scoped marks stay scoped', async () => {
+  it('legacy bare seen id still suppresses a scoped replay after upgrade, and scoped marks stay scoped', async () => {
     const dir = tempDir();
     writeFileSync(join(dir, 'seen.json'), JSON.stringify({v: 1, max: 8192, ids: ['e-old']}) + '\n');
     const store = openStateStore({seatDir: dir, adapter: 'pi'});
     await store.initialize();
-    expect(store.hasDelivered('e-old')).toBe(true);
     expect(store.hasDelivered('e-old', 'w1')).toBe(true);
+    expect(store.hasDelivered('e-old', 'w-any')).toBe(true);
     const r = await store.storeBeforeAck({watchKey: 'w1', seenEventId: 'e-old', cursor: 'c9', observation: evt('e-old')});
     expect(r).toEqual({accepted: false, duplicate: true});
     expect(store.readPending().items).toHaveLength(0);
-    // Write only scoped keys from now on: bare queries still match, other watches do not.
+    // Write only scoped keys from now on: other watches do not match.
     await store.markDelivered('e-new', 'w1');
     expect(store.hasDelivered('e-new', 'w1')).toBe(true);
     expect(store.hasDelivered('e-new', 'w9')).toBe(false);
-    expect(store.hasDelivered('e-new')).toBe(true);
     const raw = JSON.parse(readFileSync(statePaths(storeDirForSeat(dir)).seen, 'utf8'));
     expect(raw.ids).toContain('["w1","e-new"]');
     expect(raw.ids).not.toContain('e-new');
@@ -807,20 +806,5 @@ describe('v1 file schemas (core review C8)', () => {
     await reopened.initialize();
     expect(reopened.readWatches().watches).toHaveLength(1);
     expect(reopened.readPending().items).toHaveLength(1);
-  });
-});
-
-describe('unscoped dedupe legacy fallback (core review C11)', () => {
-  it('unscoped reads still see scoped and bare ids until the key is required', async () => {
-    // Pins the deprecated contract step 3 removes: unscoped has() matches an
-    // id delivered on any watch; bare marks suppress every watch.
-    const dir = tempDir();
-    const store = openStateStore({seatDir: dir, adapter: 'pi'});
-    await store.initialize();
-    await store.markDelivered('e1', 'w1');
-    expect(store.hasDelivered('e1')).toBe(true);
-    expect(store.hasDelivered('e1', 'w2')).toBe(false);
-    await store.markDelivered('e2');
-    expect(store.hasDelivered('e2', 'w1')).toBe(true);
   });
 });
