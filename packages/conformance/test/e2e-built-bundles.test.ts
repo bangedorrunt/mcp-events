@@ -429,9 +429,7 @@ setInterval(() => {}, 100000);
     expect(Date.parse(marker.startedAt), 'stale marker').toBeGreaterThanOrEqual(t0 - 60_000);
   }, 240000);
 
-  // AmberGorge-owned: the agy bridge does not restore watches after a restart
-  // (verified with graceful close too), so kill-restart redelivery cannot pass
-  // yet. Kept as it.fails so it turns red-to-green when fixed, not silently absent.
+  // AmberGorge-owned: agy restore watches on restart (verified live).
   it('agy bridge (built dist): kill mid-stream, restart, watches restore and delivery resumes', async () => {
     expect(existsSync(agyBridge)).toBe(true);
     const dir = tdir('mcp-events-e2e-agy-kill-');
