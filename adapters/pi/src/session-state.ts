@@ -3,8 +3,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {
   ConsumerError, EventsClientError, EventsClientErrorCode as ErrorCode,
-  WebhookIdentities, openStateStore, pluginLoadMarker, scopedEventPendingId, scopedEventSeenKey, scopedGapPendingId,
-  type Observation, type StateStore, type PendingItemV1, type WatchRecordV1,
+  WebhookIdentities, degradeToTmpStore, openStateStore, pluginLoadMarker, scopedEventPendingId, scopedEventSeenKey, scopedGapPendingId,
+  type DegradedStoreItem, type Observation, type ObservationV1, type StateStore, type PendingItemV1, type WatchRecordV1,
 } from '@mcp-events/core';
 
 import type {WatchDefinition} from './watch-definitions.js';
@@ -35,6 +35,17 @@ function scopedIdOf(item: InboxItem): string | undefined {
   }
   if (obs?.type === 'gap') return scopedGapPendingId(item.watch, obs.cursor ?? null);
   return undefined;
+}
+/** Degrade-migration form of a mem item (bare observations stay bare, so the
+ *  tmp store assigns the same scoped ids the seat store did). */
+function toDegradeItem(item: InboxItem): DegradedStoreItem {
+  const obs: any = item.observation;
+  const eventId = obs?.type === 'event' ? obs.event?.eventId as string | undefined : undefined;
+  return {
+    watchKey: item.watch,
+    observation: item.observation as ObservationV1,
+    ...(eventId === undefined ? {} : {seenEventId: eventId}),
+  };
 }
 function toInboxItem(item: PendingItemV1): InboxItem {
   const obs: any = item.observation;
@@ -335,24 +346,7 @@ export class SessionState {
       message: `${reason} Event delivery will continue in memory for this session. New progress will not be saved; restarting may lose pending events or repeat earlier ones. Check the event state files and storage access before the next session.`,
     });
     try { void Promise.resolve(this.onWarning?.(this.persistenceWarning)).catch(() => {}); } catch {}
-    try {
-      const dir = join(tmpdir(), `pi-mcp-state-${process.pid}-${Date.now()}`);
-      mkdirSync(dir, {recursive: true, mode: 0o700});
-      const store = openStateStore({storeDir: dir, adapter: 'pi'});
-      await store.initialize();
-      this.store = store;
-      const migrate = extra === undefined ? this.memPending : [...this.memPending, extra];
-      for (const item of migrate) {
-        const obs: any = item.observation;
-        const eventId = obs?.type === 'event' ? obs.event?.eventId as string | undefined : undefined;
-        await store.storeBeforeAck({
-          watchKey: item.watch,
-          observation: item.observation as any,
-          ...(eventId === undefined ? {} : {seenEventId: eventId}),
-        });
-      }
-    } catch {
-      this.store = undefined;
-    }
+    const swapped = await degradeToTmpStore('pi', [...this.memPending, ...(extra === undefined ? [] : [extra])].map(toDegradeItem));
+    this.store = swapped ?? undefined;
   }
 }
