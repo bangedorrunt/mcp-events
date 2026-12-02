@@ -5,6 +5,7 @@ import {
   type StateStore,
   type TimerControl,
   type WatchPhase,
+  type WatchRuntimeState,
   type WatchStatus,
 } from '@mcp-events/core';
 import type {InboxItem, SessionState} from './core/index.js';
@@ -51,10 +52,22 @@ export const systemClock: Clock = {
   },
 };
 
+export type WatchArms = {
+  /** Run the open-watch effect for a fold client.start command. */
+  onClientStart?: (watchId: string) => void | Promise<void>;
+  /** Run the close-watch effect for a fold client.stop command. */
+  onClientStop?: (watchId: string) => void | Promise<void>;
+  /** Persist a fold phase/status transition for a watch. */
+  onPersistPhase?: (watchId: string, phase: WatchPhase, status: WatchStatus) => void | Promise<void>;
+};
+
 export type DeliveryOptions = {
   readonly state: SessionState;
   readonly route: DeliveryRoute;
   readonly clock: Clock;
+  /** Watch/client arm implementations (the manager's open/close/persist effects).
+   * Without them the watch fold still decides, but its commands are no-ops. */
+  readonly watch?: WatchArms;
 };
 
 const FLUSH_MS = 100;
@@ -87,9 +100,11 @@ export class Delivery {
   private readonly notices: string[] = [];
   private readonly owner = `claude:${process.pid}`;
   private readonly timers: TimerControl;
+  private readonly watchArms: WatchArms;
 
   constructor(private readonly options: DeliveryOptions) {
     const clock = options.clock;
+    this.watchArms = options.watch ?? {};
     this.timers = {
       schedule: (_tag, ms, fire) => clock.after(ms, fire),
       cancel: cancel => { (cancel as () => void)(); },
@@ -102,6 +117,20 @@ export class Delivery {
     const model = this.interp?.deliveryModel;
     if (!model || model.kind !== 'open' || model.offer.kind === 'none') return 0;
     return model.offer.batch.itemIds.length;
+  }
+
+  /**
+   * The shared interpreter, supervising delivery plus one watch fold per
+   * watch id. Ensures it is started; null when closed or storeless.
+   * The manager drives watch lifecycles through this (dispatchWatch).
+   */
+  async supervisor(): Promise<EventsInterpreter | null> {
+    return this.interpOrNull();
+  }
+
+  /** The fold's watch model, or undefined when no interpreter is running. */
+  watchModel(watchId: string): WatchRuntimeState | undefined {
+    return this.interp?.watchModel(watchId);
   }
 
   private async interpOrNull(): Promise<EventsInterpreter | null> {
@@ -134,9 +163,9 @@ export class Delivery {
           this.pendingRespond = null;
           pending?.(undefined);
         },
-        persistPhase: (_watchId: string, _phase: WatchPhase, _status: WatchStatus) => {},
-        clientStart: (_watchId: string) => {},
-        clientStop: (_watchId: string) => {},
+        persistPhase: (watchId, phase, status) => this.watchArms.onPersistPhase?.(watchId, phase, status),
+        clientStart: watchId => this.watchArms.onClientStart?.(watchId),
+        clientStop: watchId => this.watchArms.onClientStop?.(watchId),
         transportFetchPage: (_cursor: string | null) => {},
         transportOpenStream: (_cursor: string | null) => {},
         deliverObservation: _observation => {},
