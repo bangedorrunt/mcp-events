@@ -72,7 +72,8 @@ export class SessionState {
     if (!this.stateDir) return;
     try {
       mkdirSync(this.stateDir, {recursive: true, mode: 0o755});
-      await this.openStoreWithRetry();
+      this.store = openStateStore({stateDir: this.stateDir, adapter: 'claude'});
+      await this.store.initialize();
       this.identities = new WebhookIdentities(join(this.stateDir, 'webhook-identities.json'));
       this.loadCache();
       await this.stamp();
@@ -80,29 +81,6 @@ export class SessionState {
       const e = error instanceof EventsClientError ? error
         : new EventsClientError(ErrorCode.StateReadFailed, 'Could not open MCP Events state', {cause: error});
       this.degrade(e, 'read');
-    }
-  }
-
-  /**
-   * Open the store, riding out a lock file left half-written by a killed
-   * holder. An unreadable-but-fresh lock only becomes takeover-eligible at the
-   * core stale horizon, so retry until then; a live holder keeps extending its
-   * lease, so this cannot loop forever on a healthy peer. Anything that is not
-   * a lock timeout (bad perms, corrupt state) degrades immediately.
-   */
-  private async openStoreWithRetry(): Promise<void> {
-    const deadline = Date.now() + 35000;
-    for (;;) {
-      this.store = openStateStore({stateDir: this.stateDir!, adapter: 'claude'});
-      try {
-        await this.store.initialize();
-        return;
-      } catch (error) {
-        this.store = undefined;
-        const retryable = error instanceof Error && /StateLockTimeout/.test(error.message);
-        if (!retryable || Date.now() >= deadline) throw error;
-        await new Promise<void>(resolve => setTimeout(resolve, 1000));
-      }
     }
   }
 

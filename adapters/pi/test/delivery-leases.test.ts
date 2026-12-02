@@ -60,9 +60,8 @@ describe('delivery leases', () => {
   });
 
   it('recovers a lock file left half-written by a killed holder instead of degrading', async () => {
-    // A SIGKILL between lock-file create and payload write leaves an empty,
-    // fresh lock file: not takeover-eligible until the core stale horizon, so
-    // open must ride it out instead of permanently degrading to memory.
+    // A SIGKILL between lock-file create and payload write leaves an empty
+    // lock file; once stale, core takes it over at once instead of wedging open.
     const dir = tempDir();
     const paths = statePaths(dir);
     mkdirSync(join(dir, 'locks'), {recursive: true});
@@ -76,9 +75,9 @@ describe('delivery leases', () => {
     expect((await state.claimForDelivery('owner-a', 10)).map(i => i.id)).toHaveLength(1);
   }, 30000);
 
-  it('rides out a lock held across the acquire timeout instead of degrading', async () => {
-    // Hold the store lock validly, start a second initialize past the 5s lock
-    // timeout, then release: the retry loop recovers instead of degrading.
+  it('gives up promptly on a lock held by a live holder instead of hanging', async () => {
+    // A live holder keeps its lease: without a retry loop there is nothing to
+    // wait out, so open fails fast and degrades instead of hanging.
     const dir = tempDir();
     const first = new SessionState(dir);
     await first.initialize();
@@ -86,20 +85,18 @@ describe('delivery leases', () => {
     const held = await acquireStateLock(paths.lock);
     try {
       const second = new SessionState(dir);
-      const pending = second.initialize();
-      await new Promise(r => setTimeout(r, 6000));
-      held.release();
-      await pending;
-      expect(second.mode).toBe('persistent');
-      await second.accept(event('e9', 'c9'));
-      expect((await second.claimForDelivery('owner-b', 10)).map(i => i.id)).toHaveLength(1);
+      const t0 = Date.now();
+      await second.initialize();
+      expect(Date.now() - t0).toBeLessThan(15000);
+      expect(second.mode).toBe('degraded');
+      expect(second.warning).toBeDefined();
     } finally {
-      try { held.release(); } catch {}
+      held.release();
     }
   }, 30000);
 
   it('degrades immediately on deterministic open failures', async () => {
-    // A path that can never become a state dir must not burn the 35s retry budget.
+    // A path that can never become a state dir must fail fast, not hang.
     const dir = tempDir();
     const file = join(dir, 'not-a-dir');
     writeFileSync(file, 'x');
