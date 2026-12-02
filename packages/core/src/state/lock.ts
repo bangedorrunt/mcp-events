@@ -18,6 +18,9 @@ export interface LockOptions {
   /** Refresh the holder's timestamp this often; default staleAfterMs/3 capped
    * at 5 s. 0 disables. The timer is unref'd and stops on release. */
   heartbeatMs?: number;
+  /** Clock for staleness decisions and record timestamps (ms). Defaults to
+   * Date.now; inject a fake in tests so lock timing is deterministic. */
+  now?: () => number;
   /** @internal test hook: called before takeover rename */
   _beforeTakeoverRename?: () => void;
 }
@@ -74,9 +77,9 @@ function isStaleRecord(rec: ObservedLock, staleAfterMs: number, now: number): bo
   return now - ageRef > staleAfterMs;
 }
 
-function tryTakeover(path: string, staleAfterMs: number, beforeRename?: () => void): boolean {
+function tryTakeover(path: string, staleAfterMs: number, now: number, beforeRename?: () => void): boolean {
   const current = observeLock(path);
-  if (!isStaleRecord(current, staleAfterMs, Date.now())) return false;
+  if (!isStaleRecord(current, staleAfterMs, now)) return false;
   const takeover = `${path}.${randomUUID()}.takeover`;
   beforeRename?.();
   try { renameSync(path, takeover); } catch { return false; }
@@ -122,12 +125,13 @@ export async function acquireStateLock(lockPath: string, options: LockOptions = 
   const timeoutMs = options.timeoutMs ?? 5000;
   const staleAfterMs = options.staleAfterMs ?? 30000;
   const pollMs = options.pollMs ?? 25;
+  const now = options.now ?? Date.now;
   const heartbeatMs = options.heartbeatMs ?? Math.min(Math.floor(staleAfterMs / 3), 5000);
   mkdirSync(dirname(lockPath), {recursive: true, mode: 0o755});
-  const deadline = Date.now() + timeoutMs;
+  const deadline = now() + timeoutMs;
   while (true) {
     const token = randomUUID();
-    const acquiredAt = Date.now();
+    const acquiredAt = now();
     const payload = JSON.stringify({pid: process.pid, ts: acquiredAt, token, purpose: 'state-mutation'}) + '\n';
     // Atomic publish: write the owner record to a temp file, fsync, then link
     // it to the lock path (link fails EEXIST like O_EXCL). A killed holder
@@ -145,7 +149,7 @@ export async function acquireStateLock(lockPath: string, options: LockOptions = 
       let beat: ReturnType<typeof setInterval> | undefined;
       const stopBeat = () => { if (beat !== undefined) { clearInterval(beat); beat = undefined; } };
       if (heartbeatMs > 0) {
-        beat = setInterval(() => heartbeatLock(lockPath, token, Date.now()), heartbeatMs);
+        beat = setInterval(() => heartbeatLock(lockPath, token, now()), heartbeatMs);
         beat.unref?.();
       }
       return {
@@ -162,8 +166,8 @@ export async function acquireStateLock(lockPath: string, options: LockOptions = 
       };
     } catch (error: any) {
       if (error?.code !== 'EEXIST') throw error;
-      if (tryTakeover(lockPath, staleAfterMs, options._beforeTakeoverRename)) continue;
-      if (Date.now() >= deadline) {
+      if (tryTakeover(lockPath, staleAfterMs, now(), options._beforeTakeoverRename)) continue;
+      if (now() >= deadline) {
         throw new EventsClientError(EventsClientErrorCode.StateLockTimeout, `StateLockTimeout: could not acquire ${lockPath} within ${timeoutMs}ms`, {details: {path: lockPath, timeoutMs}});
       }
       await sleep(pollMs);

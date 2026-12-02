@@ -452,7 +452,7 @@ class StateStoreImpl implements StateStore {
 
   private claimAgeMs(inflight: InflightBatchV1): number {
     const claimedAt = Date.parse(inflight.claimedAt);
-    return Number.isFinite(claimedAt) ? Date.now() - claimedAt : Infinity;
+    return Number.isFinite(claimedAt) ? this.now().getTime() - claimedAt : Infinity;
   }
 
   private liveInflight(inflight: InflightBatchV1[] | undefined, ceilingMs?: number): InflightBatchV1[] {

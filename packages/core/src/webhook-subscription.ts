@@ -40,6 +40,9 @@ type SubscriptionOptions = {
   webhookUnsubscribeTimeoutMs: number;
   retryMs: number;
   maxRetries: number;
+  /** Clock for grant-expiry math (ms). Defaults to Date.now; inject a fake in
+   * tests so renewal timing is deterministic. */
+  now?: (() => number) | undefined;
 };
 
 type Callbacks = {
@@ -125,6 +128,7 @@ export async function subscribeWebhook(
   let granted = false;
   let noExpiry = false;
   let cleanupError: EventsClientError | undefined;
+  const clock = options.now ?? Date.now;
 
   const cleanup = async () => {
     intake.abort(new EventsClientError(ErrorCode.Stopped, 'Webhook subscription stopped'));
@@ -185,8 +189,13 @@ export async function subscribeWebhook(
       signal.throwIfAborted();
       noExpiry = result.refreshBefore === null;
       if (noExpiry && options.ttlMs !== null) throw new EventsClientError(ErrorCode.InvalidResponse, 'Server granted no expiry without an explicit request');
-      const remaining = result.refreshBefore === null ? Infinity : Date.parse(normalizeTimestampOffset(result.refreshBefore)) - Date.now();
-      if (remaining <= 0) throw new EventsClientError(ErrorCode.InvalidResponse, 'Webhook subscription grant has already expired');
+      const nowMs = clock();
+      const remaining = result.refreshBefore === null ? Infinity : Date.parse(normalizeTimestampOffset(result.refreshBefore)) - nowMs;
+      // A grant already past its refresh point is drift or a skewed server
+      // clock, not a protocol violation: renew soon (with a floor so a
+      // persistently stale grant cannot busy-loop) instead of stopping the
+      // watch with InvalidResponse outside retry.
+      const effectiveRemaining = remaining <= 0 ? Math.min(1000, options.webhookRefreshMs) : remaining;
       try { registration.bind(result.id); }
       catch (error) { throw new EventsClientError(ErrorCode.InvalidResponse, 'Server changed the webhook subscription ID', {cause: error}); }
 
@@ -194,9 +203,9 @@ export async function subscribeWebhook(
       if (rotated && options.onWebhookSecretRotated) {
         await options.onWebhookSecretRotated({routeId: registration.routeId, secret: registration.secret});
       }
-      const renewAt = Date.now() + Math.min(remaining * 0.75, options.webhookRefreshMs);
+      const renewAt = nowMs + Math.min(effectiveRemaining * 0.75, options.webhookRefreshMs);
       queueUpdate(version === deliveryVersion ? result : {...result, checkpoint: false});
-      await delay(Math.max(0, renewAt - Date.now()), {signal});
+      await delay(Math.max(0, renewAt - clock()), {signal});
     }
     signal.throwIfAborted();
   } catch (error) {

@@ -63,6 +63,21 @@ describe('state lock', () => {
     h2.release();
   });
 
+  it('staleness follows the injected clock, not Date.now', async () => {
+    // C6: a pid-less record ages against the injected clock. Old code read
+    // Date.now directly and saw a fresh record where the injected clock sees
+    // an hour-old one.
+    const dir = tempDir();
+    const lockPath = join(dir, 'locks', 'state.lock');
+    mkdirSync(join(dir, 'locks'), {recursive: true});
+    writeFileSync(lockPath, JSON.stringify({ts: Date.now()}) + '\n');
+    const h = await acquireStateLock(lockPath, {
+      timeoutMs: 500, pollMs: 10, staleAfterMs: 30_000, heartbeatMs: 0,
+      now: () => Date.now() + 3_600_000,
+    });
+    h.release();
+  });
+
   it('a live holder never loses the lock by age', async () => {
     // C4: a slow fsync or long migration holds the lock past the stale
     // horizon. Old code treated a live pid as stale by age and handed the
@@ -541,6 +556,21 @@ describe('per-subscription eventId dedupe (bd-k6cfk item 1)', () => {
 });
 
 describe('claim fencing and release (core review C1/C2)', () => {
+  it('claim age follows the injected clock, not Date.now', async () => {
+    // C6: claimedAt ages against the store clock so tests and skewed hosts
+    // decide expiry deterministically. Freeze the clock in the past: by the
+    // store clock the claim is brand new, even though Date.now is far ahead.
+    // Old code read Date.now directly and called it expired.
+    const now = new Date('2026-01-01T00:00:00Z');
+    const dir = tempDir();
+    const store = openStateStore({seatDir: dir, adapter: 'pi', now: () => now});
+    await store.initialize();
+    await store.storeBeforeAck({watchKey: 'w1', seenEventId: 'e1', observation: {type: 'event', event: {eventId: 'e1', name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}}});
+    await store.claimPending({owner: 'A', max: 10});
+    const claimId = store.readPending().inflight![0]!.id;
+    await store.renewClaim('A', claimId);
+    expect(store.readPending().inflight).toHaveLength(1);
+  });
   const evt = (id: string) => ({type: 'event' as const, event: {eventId: id, name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}});
   async function seeded(dir: string, ids: string[]) {
     const store = openStateStore({seatDir: dir, adapter: 'pi'});

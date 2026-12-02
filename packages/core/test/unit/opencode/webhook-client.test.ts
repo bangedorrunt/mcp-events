@@ -385,3 +385,17 @@ describe('webhook subscription cleanup', () => {
     await expect(harness.closed).rejects.toMatchObject({code: ErrorCode.Stopped});
   });
 });
+
+describe('webhook grant expiry (core review C6)', () => {
+  it('renews soon instead of failing when the grant is already past refresh', async () => {
+    // C6: a past refreshBefore is drift or a skewed server clock, not a
+    // protocol violation. Old code threw InvalidResponse and stopped the
+    // watch; now the subscription renews (a second subscribe goes out).
+    const harness = await subscriptionHarness();
+    harness.transport.respond(harness.subscriptions[0]!, {
+      id: 'sub_1', refreshBefore: new Date(Date.now() - 1000).toISOString(),
+      cursor: 'grant', truncated: false,
+    });
+    await vi.waitFor(() => expect(harness.subscriptions).toHaveLength(2), {timeout: 10_000});
+  });
+});
