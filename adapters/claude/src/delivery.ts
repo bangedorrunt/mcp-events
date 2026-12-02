@@ -70,7 +70,7 @@ export class Delivery {
   get pending() { return this.options.state.size; }
   get offeredCount() { return this.model.offered?.events.length ?? 0; }
 
-  private async apply(msg: DeliveryMsg, before?: {items: InboxItem[]; base?: number}): Promise<DeliveryReply> {
+  private async apply(msg: DeliveryMsg, before?: {items: readonly InboxItem[]; base?: number}): Promise<DeliveryReply> {
     const {model, commands, reply} = (this.options.fold ?? step)(this.model, msg);
     this.model = model;
     for (const command of commands) await this.run(command, before);
@@ -80,7 +80,7 @@ export class Delivery {
     return reply;
   }
 
-  private async run(command: DeliveryCommand, before?: {items: InboxItem[]}) {
+  private async run(command: DeliveryCommand, before?: {items: readonly InboxItem[]; base?: number}) {
     switch (command.kind) {
       case 'acknowledge': {
         // Exact ids: the dropped mem prefix resolved against the store, so a
