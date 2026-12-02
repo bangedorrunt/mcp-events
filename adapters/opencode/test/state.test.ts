@@ -104,6 +104,50 @@ describe("WatchStore (core-backed)", () => {
       const store = await WatchStore.create(storage(), watchStateKey(dir, "watch-a"), "/project", definition(), {}, dir)
       await store.setStopped(true)
       expect(store.status).toBe("stopped")
+      await expect(store.setStatus("active")).rejects.toThrow()
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+
+  it("binds one batch session atomically when deliveries race", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "oc-mcp-events-state-"))
+    try {
+      const store = await WatchStore.create(storage(), watchStateKey(dir, "watch-a"), "/project", definition(), {}, dir)
+      await store.accept(event("evt-1"))
+      const lease = await store.beginBatch()
+      const results = await Promise.all([
+        store.bindBatchSessionID(lease!.id, "ses_first"),
+        store.bindBatchSessionID(lease!.id, "ses_other"),
+      ])
+      expect(results.filter(Boolean)).toHaveLength(1)
+      expect((await store.beginBatch())?.sessionID).toBeDefined()
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+
+  it("does not charge dedupe history against the pending-byte budget", async () => {
+    const { writeFileSync } = await import("node:fs")
+    const dir = mkdtempSync(join(tmpdir(), "oc-mcp-events-state-"))
+    try {
+      const key = watchStateKey(dir, "watch-a")
+      await WatchStore.create(storage(), key, "/project", definition(), {}, dir)
+      const seen = Array.from({ length: 4096 }, (_, index) => index.toString(16).padStart(64, "0"))
+      writeFileSync(join(dir, "seen.json"), JSON.stringify({ v: 1, max: 8192, ids: seen }) + "\n")
+      const shared = await WatchStore.openShared(dir, {})
+      const store = await WatchStore.load(storage(), key, {}, dir, shared, "/project")
+      await store?.setCursor("cursor-1")
+      expect(store?.cursor).toBe("cursor-1")
+      expect(store?.pendingCount).toBe(0)
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+
+  it("refuses to overwrite an existing watch key", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "oc-mcp-events-state-"))
+    try {
+      const key = watchStateKey(dir, "watch-a")
+      await WatchStore.create(storage(), key, "/project", definition(), {}, dir)
+      await expect(WatchStore.create(storage(), key, "/project", definition(), {}, dir)).rejects.toThrow("already exists")
+      const shared = await WatchStore.openShared(dir, {})
+      const store = await WatchStore.load(storage(), key, {}, dir, shared, "/project")
+      expect(store?.definition.name).toBe("weather.alert")
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
 

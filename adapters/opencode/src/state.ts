@@ -344,6 +344,7 @@ export class WatchStore {
 
   async setStatus(status: WatchStatus, lastError?: string): Promise<void> {
     await this.serialize(async () => {
+      if (this.stoppedValue && status !== "stopped") throw new StateError("A stopped watch cannot have a live status")
       this.statusValue = status
       this.lastErrorValue = lastError
       await this.persistRecord()
