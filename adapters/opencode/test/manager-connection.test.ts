@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import { parseOptions } from "../src/config.js"
-import { EventsClient } from "@mcp-events/core"
+import { EventsClient, type Watch } from "@mcp-events/core"
 import { WebhookReceiver } from "@mcp-events/core"
 import type { SessionGateway } from "../src/session.js"
 import type { MemoryStorage } from "../src/state.js"
@@ -47,7 +47,7 @@ describe("WatchManager connections", () => {
       replayComplete: false,
       options: {},
       stop: async () => { closed.resolve() },
-    })
+    } as Watch)
     const values = new Map<string, unknown>()
     const storage: MemoryStorage = {
       get: async (key) => values.get(key) as never,

@@ -1,14 +1,15 @@
 {
+  "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "target": "ES2024",
-    "module": "NodeNext",
-    "moduleResolution": "NodeNext",
-    "strict": true,
-    "skipLibCheck": true,
     "noEmit": true,
-    "types": ["node", "vitest/globals"],
     "resolveJsonModule": true,
-    "esModuleInterop": true
+    "esModuleInterop": true,
+    "types": ["node", "vitest/globals"],
+    // noUncheckedIndexedAccess stays off: e2e-built-bundles indexes without
+    // guards (RedGlacier). exactOptionalPropertyTypes stays off: adapter
+    // session-state call sites pass explicit-undefined optionals (RedGlacier).
+    "noUncheckedIndexedAccess": false,
+    "exactOptionalPropertyTypes": false
   },
   "include": ["src", "test", "vitest.config.ts"]
 }

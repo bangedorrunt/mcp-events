@@ -190,7 +190,7 @@ describe('StateStore', () => {
     expect(seen.ids).toContain('["w1","e1"]');
     expect(seen.ids).not.toContain('e1');
     const pending = JSON.parse(readFileSync(paths.pending, 'utf8'));
-    expect(pending.items[0].id).toBe('event:["w1","e1"]');
+    expect(pending.items[0]!.id).toBe('event:["w1","e1"]');
     const cursors = JSON.parse(readFileSync(paths.cursors, 'utf8'));
     expect(cursors.cursors.w1.cursor).toBe('c1');
     expect(typeof cursors.cursors.w1.seq).toBe('number');
@@ -410,7 +410,7 @@ describe('StateStore', () => {
     // Age it near but inside the ceiling, then renew: the lease extends.
     const paths = statePaths(storeDirForSeat(dir));
     const pending = JSON.parse(readFileSync(paths.pending, 'utf8'));
-    pending.inflight[0].claimedAt = new Date(Date.now() - 9*60_000).toISOString();
+    pending.inflight[0]!.claimedAt = new Date(Date.now() - 9*60_000).toISOString();
     writeFileSync(paths.pending, JSON.stringify(pending)+'\n');
     const store2 = openStateStore({seatDir: dir, adapter: 'pi'});
     await store2.initialize();
@@ -420,7 +420,7 @@ describe('StateStore', () => {
     expect(other).toEqual([]);
     // Renewing a lapsed claim is a no-op: the items become reclaimable.
     const pending2 = JSON.parse(readFileSync(paths.pending, 'utf8'));
-    pending2.inflight[0].claimedAt = new Date(Date.now() - 11*60_000).toISOString();
+    pending2.inflight[0]!.claimedAt = new Date(Date.now() - 11*60_000).toISOString();
     writeFileSync(paths.pending, JSON.stringify(pending2)+'\n');
     const store3 = openStateStore({seatDir: dir, adapter: 'pi'});
     await store3.initialize();
@@ -633,10 +633,10 @@ describe('claim fencing and release (core review C1/C2)', () => {
     await store.claimPending({owner: 'A', max: 1});
     const paths = statePaths(storeDirForSeat(dir));
     const pending = JSON.parse(readFileSync(paths.pending, 'utf8'));
-    pending.inflight[0].pid = 99999999; // owner died, claim still within ceiling
-    pending.inflight[0].claimedAt = new Date().toISOString();
+    pending.inflight[0]!.pid = 99999999; // owner died, claim still within ceiling
+    pending.inflight[0]!.claimedAt = new Date().toISOString();
     writeFileSync(paths.pending, JSON.stringify(pending) + '\n');
-    const claimId = pending.inflight[0].id;
+    const claimId = pending.inflight[0]!.id;
     await store.renewClaim('A', claimId);
     const after = store.readPending().inflight!.find(c => c.id === claimId)!;
     expect(after.pid).toBe(process.pid);
@@ -756,7 +756,7 @@ describe('setCursor seq (core review C7)', () => {
     cursors.cursors.w1.seq = 10;
     writeFileSync(paths.cursors, JSON.stringify(cursors) + '\n');
     await store.setCursor('w1', 'c2');
-    expect(store.readCursors().cursors.w1.seq).toBeGreaterThan(10);
+    expect(store.readCursors().cursors.w1!.seq).toBeGreaterThan(10);
     const r = await store.storeBeforeAck({watchKey: 'w1', seenEventId: 'e1', cursor: 'c3', observation: evt('e1')});
     const item = store.readPending().items.find(i => i.id === r.itemId);
     expect(item!.seq).toBeGreaterThan(10);

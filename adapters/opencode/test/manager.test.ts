@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it, vi, type Mock } from "vitest"
 import { parseOptions } from "../src/config.js"
 import { EventsClient } from "@mcp-events/core"
 import { WatchManager } from "../src/manager.js"
@@ -43,7 +43,7 @@ function storage(): MemoryStorage {
   }
 }
 
-function session(synthetic: ReturnType<typeof vi.fn>): SessionGateway {
+function session(synthetic: SessionGateway["synthetic"]): SessionGateway {
   return {
     list: async () => ({ data: [] }),
     get: async ({ sessionID }) => ({
@@ -340,7 +340,7 @@ describe("WatchManager protocol integration", () => {
       watches: [{ id: "watch-a", server: "fixture", name: "test.event", arguments: {}, mode: "poll" }],
       stateDir: dir,
     })
-    const synthetic = vi.fn(async () => ({ id: "msg_test" }))
+    const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
     const manager = new WatchManager(options, "/project", { storage: storage(), session: session(synthetic) })
 
     await expect(manager.start()).rejects.toThrow()
@@ -362,7 +362,7 @@ describe("WatchManager protocol integration", () => {
         watches: [{ id: "watch-a", server: "fixture", name: "test.event", arguments: {}, mode: "poll" }],
         stateDir: dir,
       })
-      const synthetic = vi.fn(async () => ({ id: "msg_test" }))
+      const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
       const manager = new WatchManager(options, "/project", { storage: storage(), session: session(synthetic) })
       await expect(manager.start()).rejects.toThrow(/InvalidState/)
       expect(synthetic).not.toHaveBeenCalled()
@@ -389,20 +389,20 @@ describe("WatchManager protocol integration", () => {
         sessionID: "ses_test",
       }],
     })
-    const firstSynthetic = vi.fn(async () => ({ id: "msg_test" }))
+    const firstSynthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
     const first = new WatchManager(options, "/project", { storage: state, session: session(firstSynthetic) })
     try {
       await first.start()
       await waitFor(() => firstSynthetic.mock.calls.length === 1)
-      expect(firstSynthetic.mock.calls[0]?.[0].text).toContain(mode === "poll" ? "evt-poll" : "evt-push")
-      expect(firstSynthetic.mock.calls[0]?.[0].text).not.toContain("PRIVATE BODY")
+      expect(firstSynthetic.mock.calls[0]?.[0]?.text).toContain(mode === "poll" ? "evt-poll" : "evt-push")
+      expect(firstSynthetic.mock.calls[0]?.[0]?.text).not.toContain("PRIVATE BODY")
       expect(firstSynthetic.mock.calls[0]?.[0]).toMatchObject({ sessionID: "ses_test", delivery: "queue", resume: true })
       expect(first.summary("watch-a")?.cursor).toBe("c2")
     } finally {
       await first.close()
     }
 
-    const secondSynthetic = vi.fn(async () => ({ id: "msg_test" }))
+    const secondSynthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
     const second = new WatchManager(options, "/project", { storage: state, session: session(secondSynthetic) })
     try {
       await second.start()
@@ -495,7 +495,7 @@ describe("WatchManager protocol integration", () => {
         sessionID: "ses_test",
       }],
     })
-    const synthetic = vi.fn(async () => ({ id: "msg_test" }))
+    const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
     const manager = new WatchManager(options, "/project", { storage: storage(), session: session(synthetic) })
     try {
       await manager.start()
@@ -525,7 +525,7 @@ describe("WatchManager protocol integration", () => {
         sessionID: "ses_test",
       }],
     })
-    const synthetic = vi.fn(async () => ({ id: "msg_test" }))
+    const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
     const manager = new WatchManager(options, "/project", { storage: storage(), session: session(synthetic) })
     try {
       await manager.start()
@@ -551,13 +551,13 @@ describe("WatchManager protocol integration", () => {
         sessionID: "ses_test",
       }],
     })
-    const synthetic = vi.fn(async () => ({ id: "msg_test" }))
+    const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
     const manager = new WatchManager(options, "/project", { storage: storage(), session: session(synthetic) })
     try {
       await manager.start()
       await waitFor(() => synthetic.mock.calls.length === 1)
       expect(manager.summary("watch-auto")?.mode).toBe("poll")
-      expect(synthetic.mock.calls[0]?.[0].text).toContain("evt-poll")
+      expect(synthetic.mock.calls[0]?.[0]?.text).toContain("evt-poll")
     } finally {
       await manager.close()
       await fixture.close()
@@ -594,13 +594,13 @@ describe("WatchManager protocol integration", () => {
       },
       stateDir: root,
     })
-    const synthetic = vi.fn(async () => ({ id: "msg_test" }))
+    const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
     const manager = new WatchManager(options, "/project", { storage: state, session: session(synthetic) })
     try {
       await manager.start()
       await waitFor(() => synthetic.mock.calls.length === 1)
-      expect(synthetic.mock.calls[0]?.[0].text).toContain("evt-webhook")
-      expect(synthetic.mock.calls[0]?.[0].text).not.toContain("PRIVATE BODY")
+      expect(synthetic.mock.calls[0]?.[0]?.text).toContain("evt-webhook")
+      expect(synthetic.mock.calls[0]?.[0]?.text).not.toContain("PRIVATE BODY")
       expect(manager.summary("watch-webhook")?.cursor).toBe("c2")
     } finally {
       await manager.close()

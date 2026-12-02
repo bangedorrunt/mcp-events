@@ -111,7 +111,15 @@ function makeCtx(options: unknown, storage: Storage, stateDir: string) {
   }
 }
 
-function snapshots(stateDir: string) {
+type SnapshotValue = {
+  cursor: string | null;
+  seen: unknown[];
+  pending: unknown[];
+  status?: unknown;
+  stopped?: unknown;
+  [key: string]: unknown;
+};
+function snapshots(stateDir: string): Array<{name: string; value: SnapshotValue}> {
   const storeDir = join(stateDir, "state")
   const readJson = (name: string) => {
     try { return JSON.parse(readFileSync(join(storeDir, name), "utf8")) } catch { return undefined }
@@ -186,7 +194,7 @@ describe("reload survival", () => {
         await waitFor(() => server.state.streamOpens === 6, 10_000)
         await waitFor(() => {
           const byKey = new Map(snapshots(stateDir).map((entry) => [entry.name, entry.value]))
-          return byKey.get(keys[0])?.cursor === "c-5" && byKey.get(keys[1])?.cursor === "c-6"
+          return byKey.get(keys[0]!)?.cursor === "c-5" && byKey.get(keys[1]!)?.cursor === "c-6"
         }, 10_000)
 
         expect(server.state.openStreams).toBe(2)
@@ -195,14 +203,14 @@ describe("reload survival", () => {
         const files = snapshots(stateDir)
         expect(files.map((entry) => entry.name).sort()).toEqual([...keys].sort())
         const byKey = new Map(files.map((entry) => [entry.name, entry.value]))
-        const first = byKey.get(keys[0])
-        const second = byKey.get(keys[1])
-        expect(first.cursor).toBe("c-5")
-        expect(second.cursor).toBe("c-6")
-        expect(first.seen).toContain("evt-carry")
-        expect(first.seen).toContain('["mail-a","evt-5"]')
-        expect(second.seen).toContain("evt-carry")
-        expect(second.seen).toContain('["mail-b","evt-6"]')
+        const first = byKey.get(keys[0]!)
+        const second = byKey.get(keys[1]!)
+        expect(first?.cursor).toBe("c-5")
+        expect(second?.cursor).toBe("c-6")
+        expect(first?.seen).toContain("evt-carry")
+        expect(first?.seen).toContain('["mail-a","evt-5"]')
+        expect(second?.seen).toContain("evt-carry")
+        expect(second?.seen).toContain('["mail-b","evt-6"]')
       } finally {
         await lastCleanup!()
       }
@@ -233,8 +241,8 @@ describe("reload survival", () => {
       expect(JSON.stringify(snapshots(stateDir))).toEqual(before)
       const files = snapshots(stateDir)
       expect(files).toHaveLength(1)
-      expect(files[0].value.cursor).toBe("carry-1")
-      expect(files[0].value.seen).toEqual(["evt-carry"])
+      expect(files[0]!.value.cursor).toBe("carry-1")
+      expect(files[0]!.value.seen).toEqual(["evt-carry"])
     } finally {
       await server.close()
       rmSync(stateDir, { recursive: true, force: true })
@@ -343,7 +351,7 @@ describe("reload survival", () => {
 
       const cleanup = await plugin.setup(ctx as never)
       await waitFor(() => snapshots(stateDir)[0]?.value.status === "active")
-      await ctx.handlers.stop({ id: "mail-a" }, {
+      await ctx.handlers.stop!({ id: "mail-a" }, {
         signal: new AbortController().signal,
         error: (_code: unknown, message: string) => { throw new Error(message) },
       })

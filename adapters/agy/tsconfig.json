@@ -1,9 +1,9 @@
 {
+  "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "target": "es2024",
     "module": "nodenext",
     "moduleResolution": "nodenext",
-    "strict": true,
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "skipLibCheck": true,
@@ -13,7 +13,10 @@
     "lib": [
       "es2024",
       "esnext.disposable"
-    ]
+    ],
+    // exactOptionalPropertyTypes stays off until bridge call sites pass
+    // explicit-undefined-free options (AmberGorge).
+    "exactOptionalPropertyTypes": false
   },
   "include": [
     "src",

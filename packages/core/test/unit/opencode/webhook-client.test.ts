@@ -4,7 +4,7 @@ import type {JSONRPCRequest} from '@modelcontextprotocol/client';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {EventsClient, type Observation} from '../../../src/client.ts';
 import {EventsClientError, EventsClientErrorCode as ErrorCode} from '../../../src/errors.ts';
-import {WebhookReceiver} from '../../../src/webhook.ts';
+import {WebhookReceiver, type WebhookDelivery} from '../../../src/webhook.ts';
 import {subscribeWebhook} from '../../../src/webhook-subscription.ts';
 import {EventsWire} from '../../../src/wire.ts';
 import {TestTransport} from './transport.ts';
@@ -56,9 +56,9 @@ async function subscriptionHarness(settings: {
     }
   };
   await wire.connect();
-  let accept!: (body: unknown) => Promise<void> | void;
+  let accept!: (body: WebhookDelivery) => Promise<void> | void;
   let registration!: ReturnType<WebhookReceiver['register']>;
-  const intake = vi.fn((body: unknown) => accept(body));
+  const intake = vi.fn((body: WebhookDelivery) => accept(body));
   const register = receiver.register.bind(receiver);
   vi.spyOn(receiver, 'register').mockImplementation((handler, identity) => {
     accept = handler;
@@ -147,7 +147,7 @@ describe('webhook watches', () => {
   it('does not apply a renewal cursor after a newer delivery is queued', async () => {
     const receiver = new WebhookReceiver({publicUrl: 'https://events.example/hooks', port: 0});
     cleanups.push(() => receiver.close());
-    let accept!: (body: unknown) => Promise<void> | void;
+    let accept!: (body: WebhookDelivery) => Promise<void> | void;
     const register = receiver.register.bind(receiver);
     vi.spyOn(receiver, 'register').mockImplementation((handler, identity) => {
       accept = handler;
@@ -200,7 +200,7 @@ describe('webhook watches', () => {
   it('drains earlier deliveries before applying webhook termination', async () => {
     const receiver = new WebhookReceiver({publicUrl: 'https://events.example/hooks', port: 0});
     cleanups.push(() => receiver.close());
-    let accept!: (body: unknown) => Promise<void> | void;
+    let accept!: (body: WebhookDelivery) => Promise<void> | void;
     const register = receiver.register.bind(receiver);
     vi.spyOn(receiver, 'register').mockImplementation((handler, identity) => {
       accept = handler;

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import { parseOptions } from "../src/config.js"
-import { EventsClient } from "@mcp-events/core"
+import { EventsClient, type Watch } from "@mcp-events/core"
 import type { Observation } from "@mcp-events/core"
 import type { SessionGateway } from "../src/session.js"
 import type { MemoryStorage, StorageJsonValue } from "../src/state.js"
@@ -28,7 +28,7 @@ describe("WatchManager stop drain", () => {
     const { startEventsServer } = await import("./fixtures/events-server.mjs")
     const fixture = await startEventsServer()
     const closed = Promise.withResolvers<void>()
-    let accept: ((observation: Observation) => Promise<void>) | undefined
+    let accept: ((observation: Observation) => Promise<void> | void) | undefined
     vi.spyOn(EventsClient.prototype, "watch").mockImplementation((_options, onObservation) => {
       accept = onObservation
       return {
@@ -51,7 +51,7 @@ describe("WatchManager stop drain", () => {
           })
           closed.resolve()
         },
-      }
+      } as Watch
     })
     const synthetic = vi.fn(async () => ({ id: "msg_test" }))
     const session: SessionGateway = {

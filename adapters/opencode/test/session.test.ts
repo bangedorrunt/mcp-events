@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it, vi, type Mock } from "vitest"
 import { deliverBatch, type SessionGateway, type SessionInfo, type WatchStorePort } from "../src/session.js"
 
 const sessions: SessionInfo[] = [
@@ -82,7 +82,7 @@ function store(sessionID?: string): WatchStorePort {
 
 describe("deliverBatch", () => {
   it("targets the busy root session and admits one queued synthetic message", async () => {
-    const synthetic = vi.fn(async () => ({ id: "msg_test" }))
+    const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
     const gateway: SessionGateway = {
       list: async () => ({ data: sessions }),
       get: async ({ sessionID }) => {
@@ -104,8 +104,8 @@ describe("deliverBatch", () => {
       resume: true,
       metadata: { source: "mcp-events", eventIds: ["evt-1"] },
     })
-    expect(synthetic.mock.calls[0]?.[0].id).toMatch(/^msg_mcp_[a-f0-9]+$/)
-    expect(synthetic.mock.calls[0]?.[0].text).not.toContain("body")
+    expect(synthetic.mock.calls[0]?.[0]?.id).toMatch(/^msg_mcp_[a-f0-9]+$/)
+    expect(synthetic.mock.calls[0]?.[0]?.text).not.toContain("body")
     expect(state.acknowledgeBatch).toHaveBeenCalledWith("a".repeat(64))
   })
 
@@ -113,7 +113,7 @@ describe("deliverBatch", () => {
     const controller = new AbortController()
     const reason = new Error("delivery cancelled")
     controller.abort(reason)
-    const synthetic = vi.fn(async () => ({ id: "msg_test" }))
+    const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
     const gateway: SessionGateway = {
       list: async () => ({ data: sessions }),
       get: async ({ sessionID }) => ({ id: sessionID, time: { updated: 1 }, location: { directory: "/project" } }),
@@ -127,7 +127,7 @@ describe("deliverBatch", () => {
   })
 
   it.each(["deleted", "archived"] as const)("recovers a %s bound session inside the same project", async (kind) => {
-    const synthetic = vi.fn(async () => ({ id: "msg_test" }))
+    const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
     const replacement: SessionInfo = { id: "ses_replacement", time: { updated: 1 }, location: { directory: "/project" } }
     const gateway: SessionGateway = {
       list: async () => ({ data: [replacement] }),
@@ -141,7 +141,7 @@ describe("deliverBatch", () => {
 
     expect(await deliverBatch(gateway, state, "/project", "hint")).toBe("ses_replacement")
     expect(state.replaceSessionID).toHaveBeenCalledWith("ses_unavailable", "ses_replacement")
-    expect(synthetic.mock.calls[0]?.[0].sessionID).toBe("ses_replacement")
+    expect(synthetic.mock.calls[0]?.[0]?.sessionID).toBe("ses_replacement")
   })
 
   it("ignores sessions archived through OpenCode time metadata when selecting", async () => {
@@ -151,7 +151,7 @@ describe("deliverBatch", () => {
       location: { directory: "/project" },
     }
     const available: SessionInfo = { id: "ses_available", time: { updated: 1 }, location: { directory: "/project" } }
-    const synthetic = vi.fn(async () => ({ id: "msg_test" }))
+    const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
     const gateway: SessionGateway = {
       list: async () => ({ data: [archived, available] }),
       get: async ({ sessionID }) => {
@@ -162,7 +162,7 @@ describe("deliverBatch", () => {
     }
 
     expect(await deliverBatch(gateway, store(), "/project", "hint")).toBe(available.id)
-    expect(synthetic.mock.calls[0]?.[0].sessionID).toBe(available.id)
+    expect(synthetic.mock.calls[0]?.[0]?.sessionID).toBe(available.id)
   })
 
   it("recovers a bound session archived through OpenCode time metadata", async () => {
@@ -172,7 +172,7 @@ describe("deliverBatch", () => {
       location: { directory: "/project" },
     }
     const replacement: SessionInfo = { id: "ses_replacement", time: { updated: 2 }, location: { directory: "/project" } }
-    const synthetic = vi.fn(async () => ({ id: "msg_test" }))
+    const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
     const gateway: SessionGateway = {
       list: async () => ({ data: [replacement] }),
       get: async ({ sessionID }) => sessionID === archived.id ? archived : replacement,
@@ -182,7 +182,7 @@ describe("deliverBatch", () => {
 
     expect(await deliverBatch(gateway, state, "/project", "hint")).toBe(replacement.id)
     expect(state.replaceSessionID).toHaveBeenCalledWith(archived.id, replacement.id)
-    expect(synthetic.mock.calls[0]?.[0].sessionID).toBe(replacement.id)
+    expect(synthetic.mock.calls[0]?.[0]?.sessionID).toBe(replacement.id)
   })
 
   it("keeps a tool binding that wins while initial session selection is pending", async () => {
@@ -190,7 +190,7 @@ describe("deliverBatch", () => {
     const release = Promise.withResolvers<void>()
     const selected: SessionInfo = { id: "ses_selected", time: { updated: 1 }, location: { directory: "/project" } }
     const winner: SessionInfo = { id: "ses_tool", time: { updated: 2 }, location: { directory: "/project" } }
-    const synthetic = vi.fn(async () => ({ id: "msg_test" }))
+    const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
     const gateway: SessionGateway = {
       list: async () => {
         entered.resolve()
@@ -211,7 +211,7 @@ describe("deliverBatch", () => {
 
     expect(await delivering).toBe(winner.id)
     expect(state.sessionID).toBe(winner.id)
-    expect(synthetic.mock.calls[0]?.[0].sessionID).toBe(winner.id)
+    expect(synthetic.mock.calls[0]?.[0]?.sessionID).toBe(winner.id)
   })
 
   it("does not overwrite a replacement binding that wins during recovery", async () => {
@@ -219,7 +219,7 @@ describe("deliverBatch", () => {
     const release = Promise.withResolvers<void>()
     const selected: SessionInfo = { id: "ses_selected", time: { updated: 1 }, location: { directory: "/project" } }
     const winner: SessionInfo = { id: "ses_other", time: { updated: 2 }, location: { directory: "/project" } }
-    const synthetic = vi.fn(async () => ({ id: "msg_test" }))
+    const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
     const gateway: SessionGateway = {
       list: async () => {
         entered.resolve()
@@ -241,11 +241,11 @@ describe("deliverBatch", () => {
 
     expect(await delivering).toBe(winner.id)
     expect(state.sessionID).toBe(winner.id)
-    expect(synthetic.mock.calls[0]?.[0].sessionID).toBe(winner.id)
+    expect(synthetic.mock.calls[0]?.[0]?.sessionID).toBe(winner.id)
   })
 
   it("keeps the saved binding when a session lookup fails for another reason", async () => {
-    const synthetic = vi.fn(async () => ({ id: "msg_test" }))
+    const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
     const list = vi.fn(async () => ({ data: sessions }))
     const state = store("ses_saved")
     const gateway: SessionGateway = {
@@ -262,7 +262,7 @@ describe("deliverBatch", () => {
   })
 
   it("refuses to deliver to a saved session that moved to another project", async () => {
-    const synthetic = vi.fn(async () => ({ id: "msg_test" }))
+    const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
     const gateway: SessionGateway = {
       list: async () => ({ data: [] }),
       get: async ({ sessionID }) => ({

@@ -21,8 +21,8 @@ describe('legacy migration readers', () => {
     expect(snap?.seenIncomplete).toBe(false);
     expect(snap?.seen?.ids).toEqual(['e1','e2']);
     expect(snap?.cursors?.cursors.wk1?.cursor).toBe('c100');
-    expect(snap?.watches?.watches[0].id).toBe('w1');
-    expect(snap?.pending?.items[0].id).toBe('event:["w1","e3"]');
+    expect(snap?.watches?.watches[0]!.id).toBe('w1');
+    expect(snap?.pending?.items[0]!.id).toBe('event:["w1","e3"]');
   });
 
   it('reads claude legacy without deliveredIds as seenIncomplete', () => {
@@ -44,7 +44,7 @@ describe('legacy migration readers', () => {
     expect(snap?.adapter).toBe('agy');
     expect(snap?.seenIncomplete).toBe(false);
     expect(snap?.seen?.ids).toEqual(['e1']);
-    expect(snap?.webhooks?.identities[0].key).toBe('k1');
+    expect(snap?.webhooks?.identities[0]!.key).toBe('k1');
   });
 
   it('reads opencode watch.json snapshots', () => {
@@ -59,8 +59,8 @@ describe('legacy migration readers', () => {
     expect(snap?.seenIncomplete).toBe(false);
     expect(snap?.cursors?.cursors['abc123']?.cursor).toBe('c9');
     expect(snap?.seen?.ids).toEqual(['e1']);
-    expect(snap?.pending?.items[0].id).toBe('event:["abc123","e1"]');
-    expect(snap?.watches?.watches[0].id).toBe('ow1');
+    expect(snap?.pending?.items[0]!.id).toBe('event:["abc123","e1"]');
+    expect(snap?.watches?.watches[0]!.id).toBe('ow1');
   });
 });
 

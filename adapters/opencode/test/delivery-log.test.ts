@@ -3,7 +3,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { parseOptions } from "../src/config.js"
-import { EventsClient, type Observation } from "@mcp-events/core"
+import { EventsClient, type Observation, type Watch } from "@mcp-events/core"
 import { recordDelivery, type DeliveryLogRow } from "../src/delivery-log.js"
 import { WatchManager } from "../src/manager.js"
 import type { SessionGateway } from "../src/session.js"
@@ -54,10 +54,10 @@ describe("delivery log", () => {
     let checkpoint: ((cursor: string | null) => Promise<void> | void) | undefined
     let logAtCheckpoint: string | undefined
     vi.spyOn(EventsClient.prototype, "watch").mockImplementation((_options, onObservation, onCheckpoint) => {
-      deliver = (observation) => onObservation(observation, new AbortController().signal)
+      deliver = (observation) => onObservation(observation)
       checkpoint = (cursor) => {
         logAtCheckpoint = existsSync(logPath) ? readFileSync(logPath, "utf8") : undefined
-        return onCheckpoint?.(cursor, new AbortController().signal)
+        return onCheckpoint?.(cursor)
       }
       return {
         ready: Promise.resolve(),
@@ -67,7 +67,7 @@ describe("delivery log", () => {
         replayComplete: false,
         options: {},
         stop: async () => { closed.resolve() },
-      }
+      } as Watch
     })
     const originalAccept = WatchStore.prototype.accept
     vi.spyOn(WatchStore.prototype, "accept").mockImplementation(function (this: WatchStore, observation) {

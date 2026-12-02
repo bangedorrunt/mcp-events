@@ -152,7 +152,7 @@ describe("WatchManager flush retry", () => {
     const state = storage()
     const set = state.set
     state.set = async (key, value) => {
-      if (typeof value === "object" && value !== null && !Array.isArray(value) && value.status === "retrying") throw new Error("status write failed")
+      if (typeof value === "object" && value !== null && !Array.isArray(value) && (value as {status?: unknown}).status === "retrying") throw new Error("status write failed")
       return set(key, value)
     }
     const unhandled: unknown[] = []

@@ -16,7 +16,7 @@ function storage(): MemoryStorage & { values: Map<string, StorageJsonValue> } {
   }
 }
 
-function session(synthetic = vi.fn(async () => ({ id: "msg_test" }))): SessionGateway {
+function session(synthetic: SessionGateway["synthetic"] = vi.fn(async () => ({ id: "msg_test" }))): SessionGateway {
   return {
     list: async () => ({ data: [] }),
     get: async ({ sessionID }) => ({ id: sessionID, time: { updated: 1 }, location: { directory: "/project" } }),

@@ -153,13 +153,13 @@ describe('callback cancellation', () => {
     const {client, transport, requests} = await setup('poll');
     const pending = Promise.withResolvers<void>();
     let callbackSignal: AbortSignal | undefined;
-    const accept = vi.fn((observation: Observation, signal: AbortSignal) => {
+    const accept = vi.fn((observation: Observation, signal?: AbortSignal) => {
       if (target === 'accept' && observation.type === 'event') {
         callbackSignal = signal;
         return pending.promise;
       }
     });
-    const checkpoint = vi.fn((_cursor: string | null, signal: AbortSignal) => {
+    const checkpoint = vi.fn((_cursor: string | null, signal?: AbortSignal) => {
       if (target === 'checkpoint') {
         callbackSignal = signal;
         return pending.promise;
