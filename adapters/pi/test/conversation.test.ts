@@ -45,7 +45,9 @@ it('filters legacy status from mixed batches and acknowledges exactly the origin
   await h.state.accept(status()); await h.state.accept(item('one')); await h.state.accept(status());
   h.sendMessage.mockImplementationOnce(() => { throw new Error('unavailable'); });
   h.delivery.schedule(); await vi.advanceTimersByTimeAsync(100);
-  expect(h.state.size).toBe(3);
+  // Statuses drop at serve (fold dropStatus), not at ack: the failed send
+  // leaves only the event queued, and it is re-claimed fresh.
+  expect(h.state.size).toBe(1);
   await vi.advanceTimersByTimeAsync(100);
   const message = h.sendMessage.mock.calls[1]![0];
   expect(message.details.events).toEqual([item('one')]);
@@ -86,6 +88,26 @@ it('releases the store batch when the send fails and redelivers it fresh', async
   await vi.advanceTimersByTimeAsync(100);
   expect(h.sendMessage).toHaveBeenCalledTimes(2);
   const message = h.sendMessage.mock.calls[1]![0];
+  h.append(message); await vi.advanceTimersByTimeAsync(100);
+  expect(h.state.size).toBe(0);
+});
+
+it('keeps delivering through the fold after the seat store breaks mid-session', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'pi-degraded-')); cleanup.push(() => rmSync(directory, {recursive: true, force: true}));
+  const state = new SessionState(join(directory, 'state'));
+  const h = await setup(state);
+  await h.state.accept(item('one'));
+  // The seat store breaks: the session swaps to a tmp store with the mirror
+  // migrated, and delivery continues through the fold (held-only while the
+  // fold is degraded, fresh claims after the swap).
+  await h.state.noteStoreUnavailable('seat store gone');
+  expect(h.state.mode).toBe('degraded');
+  expect(h.state.size).toBe(1);
+  h.delivery.schedule(); await vi.advanceTimersByTimeAsync(100);
+  expect(h.sendMessage).toHaveBeenCalledTimes(2);
+  expect(h.sendMessage.mock.calls[0]![0]).toMatchObject({customType: STATUS_MESSAGE_TYPE});
+  const message = h.sendMessage.mock.calls[1]![0];
+  expect(message.details.events).toEqual([item('one')]);
   h.append(message); await vi.advanceTimersByTimeAsync(100);
   expect(h.state.size).toBe(0);
 });

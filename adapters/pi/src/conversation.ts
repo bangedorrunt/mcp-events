@@ -1,9 +1,9 @@
-import {randomUUID} from 'node:crypto';
 import {
   EventsInterpreter,
   systemTimers,
   type BatchView,
   type HostArms,
+  type StateStore,
   type TimerControl,
   type WatchPhase,
   type WatchStatus,
@@ -23,23 +23,24 @@ const MAX_BATCH_ITEMS = 1000;
  *  one message; the cap only guards against absurd single batches. */
 const MAX_BATCH_BYTES = 32 * 1024 * 1024;
 
-type Pending = {batchId: string; memItems?: readonly InboxItem[]};
-
 /**
- * Conversation delivery over the core DeliveryFold + store interpreter. The
- * fold owns claiming, renewal, redelivery and drop decisions; this wrapper
- * keeps the pi surface (custom-message send, host-echo confirmation before
- * ack, persistence warning) and wires the interpreter's HostArms to the
- * session state. With no store (memory/degraded mode) it delivers straight
- * from the mem mirror instead: nothing to fence, so no fold needed.
+ * Conversation delivery over the core DeliveryFold + store interpreter — the
+ * only delivery path. The fold owns claiming, renewal, redelivery and drop
+ * decisions (including the degraded held-only serve); this wrapper keeps the
+ * pi surface (custom-message send, host-echo confirmation before ack,
+ * persistence warning) and wires the interpreter's HostArms to the session
+ * state. The session always holds a store (seat dir, else tmp), so there is
+ * no memory-only delivery branch; a total failure to open any store stalls
+ * delivery until restart.
  */
 export class ConversationDelivery {
   private timer?: NodeJS.Timeout | undefined;
   private closed = false;
-  private pending?: Pending | undefined;
+  private pending?: {batchId: string} | undefined;
   private warned = false;
   private deliveryFailed = false;
   private interp: EventsInterpreter | null = null;
+  private interpStore: StateStore | null = null;
   private pendingRespond: ((batch: BatchView | undefined) => void) | null = null;
   private readonly owner = `pi:${process.pid}`;
   private readonly timers: TimerControl;
@@ -56,6 +57,7 @@ export class ConversationDelivery {
     clearTimeout(this.timer);
     this.interp?.close();
     this.interp = null;
+    this.interpStore = null;
   }
 
   private async interpOrNull(): Promise<EventsInterpreter | null> {
@@ -66,10 +68,13 @@ export class ConversationDelivery {
       return null;
     }
     const store = this.state.storeHandle;
-    if (!store) {
+    // A store swap (degrade migrates to tmp) retires the old interpreter:
+    // its fold and claims belong to the abandoned handle.
+    if (!store || store !== this.interpStore) {
       this.interp?.close();
       this.interp = null;
-      return null;
+      this.interpStore = null;
+      if (!store) return null;
     }
     if (!this.interp) {
       const arms: HostArms = {
@@ -101,10 +106,12 @@ export class ConversationDelivery {
         owner: this.owner,
         timers: this.timers,
       });
+      this.interpStore = store;
       try {
         await this.interp.start();
       } catch {
         this.interp = null;
+        this.interpStore = null;
         return null;
       }
     }
@@ -127,17 +134,25 @@ export class ConversationDelivery {
     } finally {
       this.pendingRespond = null;
     }
-    if (responded) this.state.syncMemFromStore();
+    if (responded) {
+      // Best effort: a broken store may refuse reads; the mem mirror is the
+      // truth then, and the next flush retries the sync.
+      try {
+        this.state.syncMemFromStore();
+      } catch {
+        /* A broken store refuses reads; keep the mem mirror as is. */
+      }
+    }
     return responded ? settled : undefined;
   }
 
   /** Mirror a fold degradation into the session: the store really failed
    *  (fenced probe failures never degrade), so degrade to memory exactly
    *  as a failed SessionState write would. Idempotent. */
-  private syncDegraded(interp: EventsInterpreter): void {
+  private async syncDegraded(interp: EventsInterpreter): Promise<void> {
     const model = interp.deliveryModel;
     if (model.kind === 'open' && model.persistence.kind === 'degraded') {
-      this.state.noteStoreUnavailable(model.persistence.warning.message);
+      await this.state.noteStoreUnavailable(model.persistence.warning.message);
     }
   }
 
@@ -155,15 +170,23 @@ export class ConversationDelivery {
       if (pending) {
         if (this.confirmed(pending.batchId)) {
           const interp = await this.interpOrNull();
-          if (interp && pending.memItems === undefined) {
+          if (interp) {
             await interp.dispatchDelivery({type: 'batch.acked', batchId: pending.batchId});
-            this.syncDegraded(interp);
-          } else if (pending.memItems !== undefined) {
-            await this.state.acknowledgeDropped(pending.memItems);
+            await this.syncDegraded(interp);
           }
-          this.state.syncMemFromStore();
+          try {
+            this.state.syncMemFromStore();
+          } catch {
+            /* A broken store refuses reads; keep the mem mirror as is. */
+          }
           this.pending = undefined;
         }
+      }
+      // Degrade before demanding: a swap moves subsequent claims onto the
+      // tmp store instead of hanging probes on the broken handle.
+      {
+        const interp = await this.interpOrNull();
+        if (interp) await this.syncDegraded(interp);
       }
       if (!this.context.isIdle()) return;
       if (this.state.warning && !this.warned) {
@@ -176,37 +199,23 @@ export class ConversationDelivery {
       if (this.pending || !this.state.size) return;
       // A crash replays at most this batch, never from cursor 0.
       const interp = await this.interpOrNull();
-      if (interp) {
-        const batch = await this.drainFold();
-        if (!batch) return;
-        const events = this.state.resolveInbox(batch.itemIds.map(String));
-        if (!events.length) return;
-        this.pending = {batchId: batch.batchId};
-        this.syncDegraded(interp);
-        try {
-          this.send(events, batch.batchId);
-          this.deliveryFailed = false;
-        } catch (error) {
-          await interp.dispatchDelivery({type: 'batch.released', batchId: batch.batchId});
-          this.state.syncMemFromStore();
-          this.pending = undefined;
-          throw error;
-        }
-        return;
-      }
-      // No store (memory/degraded): deliver straight from the mem mirror.
-      const snap = this.state.snapshot();
-      const events = snap.filter(({observation}) => (observation as {type?: unknown}).type !== 'status');
-      if (!events.length) {
-        if (snap.length) await this.state.acknowledgeDropped(snap);
-        return;
-      }
-      const batchId = randomUUID();
-      this.pending = {batchId, memItems: snap};
+      if (!interp) return;
+      const batch = await this.drainFold();
+      if (!batch) return;
+      const events = this.state.resolveInbox(batch.itemIds.map(String));
+      if (!events.length) return;
+      this.pending = {batchId: batch.batchId};
+      await this.syncDegraded(interp);
       try {
-        this.send(events, batchId);
+        this.send(events, batch.batchId);
         this.deliveryFailed = false;
       } catch (error) {
+        await interp.dispatchDelivery({type: 'batch.released', batchId: batch.batchId});
+        try {
+          this.state.syncMemFromStore();
+        } catch {
+          /* A broken store refuses reads; keep the mem mirror as is. */
+        }
         this.pending = undefined;
         throw error;
       }
