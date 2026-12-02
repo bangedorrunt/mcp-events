@@ -130,8 +130,8 @@ export class WatchStore {
     this.lastErrorValue = parsed.lastError
   }
 
-  static async openShared(stateDir: string, limits: StoreLimits = {}): Promise<StateStore> {
-    const store = openStateStore({ seatDir: stateDir, adapter: "opencode", limits: { maxSeenIds: limits.maxSeenEventIds ?? 4096, maxPendingItems: limits.maxPendingItems ?? 100, maxPendingBytes: limits.maxPendingBytes ?? 256 * 1024 } })
+  static async openShared(storeDir: string, limits: StoreLimits = {}): Promise<StateStore> {
+    const store = openStateStore({ storeDir, adapter: "opencode", limits: { maxSeenIds: limits.maxSeenEventIds ?? 4096, maxPendingItems: limits.maxPendingItems ?? 100, maxPendingBytes: limits.maxPendingBytes ?? 256 * 1024 } })
     await store.initialize()
     if (loadMarker) {
       try {

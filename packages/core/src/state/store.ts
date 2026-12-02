@@ -6,7 +6,7 @@ import type {
   WatchRecordV1, WatchesFileV1, WebhooksFileV1,
 } from './types.js';
 import {DEFAULT_STATE_LIMITS} from './types.js';
-import {ensureStateDir, readJsonFile, statePaths, storeDirForSeat, writeJsonFileAtomic} from './fs.js';
+import {ensureStateDir, readJsonFile, statePaths, writeJsonFileAtomic} from './fs.js';
 import {acquireStateLock, pidAlive, type LockOptions} from './lock.js';
 import {parseCursors, parseLayout, parseLoadMarker, parsePending, parseSeenFile, parseWatches, parseWebhooks} from './schema.js';
 import {createSeenSet, type SeenSet} from './seen.js';
@@ -14,8 +14,10 @@ import {migrateLegacyState} from '../compat/migrate.js';
 import {EventsClientError, EventsClientErrorCode, limitExceeded} from '../errors.js';
 
 export interface OpenStateStoreOptions {
-  /** Seat dir. Core places the store itself at <seatDir>/state/ (storeDirForSeat). */
-  seatDir: string;
+  /** The store dir itself: core uses it as is. Files live directly in it
+   * (load-marker.json, layout.json, cursors.json, ...); no extra segment
+   * is appended. */
+  storeDir: string;
   adapter: AdapterId;
   limits?: Partial<StateLimits>;
   lock?: LockOptions;
@@ -24,8 +26,7 @@ export interface OpenStateStoreOptions {
 }
 
 export interface StateStore {
-  readonly seatDir: string;
-  readonly stateDir: string;
+  readonly storeDir: string;
   readonly adapter: AdapterId;
   initialize(): Promise<void>;
   readLayout(): LayoutV1 | undefined;
@@ -112,8 +113,7 @@ function pendingSizeBytes(items: PendingItemV1[]): number {
 }
 
 class StateStoreImpl implements StateStore {
-  readonly seatDir: string;
-  readonly stateDir: string;
+  readonly storeDir: string;
   readonly adapter: AdapterId;
   private readonly paths;
   private readonly limits: StateLimits;
@@ -129,10 +129,9 @@ class StateStoreImpl implements StateStore {
   private nextSeq = 0;
 
   constructor(opts: OpenStateStoreOptions) {
-    this.seatDir = opts.seatDir;
-    this.stateDir = storeDirForSeat(this.seatDir);
+    this.storeDir = opts.storeDir;
     this.adapter = opts.adapter;
-    this.paths = statePaths(this.stateDir);
+    this.paths = statePaths(this.storeDir);
     this.limits = {...DEFAULT_STATE_LIMITS, ...opts.limits};
     this.lockOpts = opts.lock ?? {};
     this.now = opts.now ?? (() => new Date());
@@ -186,12 +185,12 @@ class StateStoreImpl implements StateStore {
   private writeWatches() { writeJsonFileAtomic(this.paths.watches, this.watches); }
 
   async initialize(): Promise<void> {
-    ensureStateDir(this.stateDir);
-    await migrateLegacyState({seatDir: this.seatDir, adapter: this.adapter, now: this.now});
+    ensureStateDir(this.storeDir);
+    await migrateLegacyState({storeDir: this.storeDir, adapter: this.adapter, now: this.now});
     await this.withLock(() => {
       const existing = readJsonFile(this.paths.layout, {parse: parseLayout});
       if (!existing) {
-        const layout: LayoutV1 = {v: 1, adapter: this.adapter, stateDir: this.stateDir, createdAt: nowIso(this.now)};
+        const layout: LayoutV1 = {v: 1, adapter: this.adapter, stateDir: this.storeDir, createdAt: nowIso(this.now)};
         writeJsonFileAtomic(this.paths.layout, layout);
         this.layout = layout;
       }
@@ -213,7 +212,7 @@ class StateStoreImpl implements StateStore {
   readWebhooks() { return this.webhooks; }
 
   async writeLoadMarker(marker: Omit<LoadMarkerV1, 'v' | 'adapter' | 'stateDir'>): Promise<void> {
-    const full: LoadMarkerV1 = {v: 1, adapter: this.adapter, stateDir: this.stateDir, ...marker};
+    const full: LoadMarkerV1 = {v: 1, adapter: this.adapter, stateDir: this.storeDir, ...marker};
     writeJsonFileAtomic(this.paths.loadMarker, full);
     this.loadMarker = full;
   }

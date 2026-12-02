@@ -14,13 +14,8 @@ export interface AtomicReadOptions<T> {
   parse: (raw: unknown) => T;
 }
 
-/** Core-owned placement: a seat holds its v1 store at <seatDir>/state.
- * Adapters resolve per-session seat dirs; they never build store paths. */
-export function storeDirForSeat(seatDir: string): string {
-  return join(seatDir, 'state');
-}
-
-/** Resolve canonical v1 file paths under a store dir. */
+/** Resolve canonical v1 file paths under a store dir. The configured store
+ * dir IS the store: files live directly in it, with no extra segment. */
 export function statePaths(stateDir: string): StatePaths {
   return {
     root: stateDir,

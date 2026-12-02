@@ -8,7 +8,7 @@
  */
 export {acquireStateLock, withStateLock} from './state/lock.js';
 export type {LockHandle, LockOptions} from './state/lock.js';
-export {ensureStateDir, readJsonFile, statePaths, storeDirForSeat, writeJsonFileAtomic} from './state/fs.js';
+export {ensureStateDir, readJsonFile, statePaths, writeJsonFileAtomic} from './state/fs.js';
 export type {AtomicReadOptions, AtomicWriteOptions} from './state/fs.js';
 export {createSeenSet, parseSeenFile} from './state/seen.js';
 export type {SeenSet} from './state/seen.js';

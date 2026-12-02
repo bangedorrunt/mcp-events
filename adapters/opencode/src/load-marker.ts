@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
-import { writeLoadMarker as writeCoreMarker, readLoadMarker as readCoreMarker, coreVersion, storeDirForSeat, type LoadMarker } from "@mcp-events/core"
+import { writeLoadMarker as writeCoreMarker, readLoadMarker as readCoreMarker, coreVersion, type LoadMarker } from "@mcp-events/core"
 
 export type { LoadMarker }
 
@@ -20,9 +20,9 @@ function adapterVersion(): string {
     : coreVersion()
 }
 
-export function writeLoadMarker(seatDir: string, marker: { package: string; version?: string; rev?: string }): void {
-  // Seat contract: the one marker lives in <seatDir>/state/ and names that dir.
-  writeCoreMarker(storeDirForSeat(seatDir), {
+export function writeLoadMarker(storeDir: string, marker: { package: string; version?: string; rev?: string }): void {
+  // Store contract: the configured dir IS the store; the one marker lives directly in it.
+  writeCoreMarker(storeDir, {
     package: marker.package,
     adapter: "opencode",
     version: marker.version ?? adapterVersion(),
@@ -30,6 +30,6 @@ export function writeLoadMarker(seatDir: string, marker: { package: string; vers
   })
 }
 
-export function readLoadMarker(seatDir: string): LoadMarker | undefined {
-  return readCoreMarker(storeDirForSeat(seatDir))
+export function readLoadMarker(storeDir: string): LoadMarker | undefined {
+  return readCoreMarker(storeDir)
 }

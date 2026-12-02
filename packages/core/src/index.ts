@@ -33,7 +33,7 @@ export { DEFAULT_STATE_LIMITS } from "./state/types.js";
 // ./internals.js; these aliases keep current adapter and test callers
 // compiling until step 3 removes them. New code must import internals.js.
 /** @deprecated Import from "@mcp-events/core/internals" instead. */
-export { readJsonFile, statePaths, storeDirForSeat, writeJsonFileAtomic } from "./internals.js";
+export { readJsonFile, statePaths, writeJsonFileAtomic } from "./internals.js";
 export type { LockHandle, LockOptions } from "./state/lock.js";
 export { createSeenSet } from "./internals.js";
 export type { OpenStateStoreOptions, StateStore } from "./state/store.js";

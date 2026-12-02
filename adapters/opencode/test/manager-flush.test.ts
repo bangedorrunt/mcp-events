@@ -54,7 +54,7 @@ describe("WatchManager flush retry", () => {
     const manager = new WatchManager(opts, "/project", { storage: storage(), session })
     try {
       await manager.start()
-      await waitFor(() => readdirSync(join(dir, "state")).includes("layout.json") && readdirSync(join(dir, "state")).includes("watches.json"))
+      await waitFor(() => readdirSync(dir).includes("layout.json") && readdirSync(dir).includes("watches.json"))
     } finally {
       await manager.close()
       await fixture.close()
@@ -88,7 +88,7 @@ describe("WatchManager flush retry", () => {
     })
     const snapshot = async (): Promise<Record<string, unknown>> => {
       const { readFileSync, existsSync } = await import("node:fs")
-      const sd = join(dir, "state")
+      const sd = dir
       if (!existsSync(join(sd, "watches.json"))) return {}
       const watches = JSON.parse(readFileSync(join(sd, "watches.json"), "utf8"))
       const pending = JSON.parse(readFileSync(join(sd, "pending.json"), "utf8"))

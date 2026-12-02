@@ -38,7 +38,7 @@ type Storage = ReturnType<typeof makeStorage>
 
 function seedWatch(_storage: Storage, stateDir: string, id: string) {
   const { mkdirSync, writeFileSync, readFileSync, existsSync } = require("node:fs") as typeof import("node:fs")
-  const storeDir = join(stateDir, "state")
+  const storeDir = stateDir
   mkdirSync(storeDir, { recursive: true })
   const readJson = (name: string, fallback: any) => {
     try { return JSON.parse(readFileSync(join(storeDir, name), "utf8")) } catch { return fallback }
@@ -120,7 +120,7 @@ type SnapshotValue = {
   [key: string]: unknown;
 };
 function snapshots(stateDir: string): Array<{name: string; value: SnapshotValue}> {
-  const storeDir = join(stateDir, "state")
+  const storeDir = stateDir
   const readJson = (name: string) => {
     try { return JSON.parse(readFileSync(join(storeDir, name), "utf8")) } catch { return undefined }
   }
@@ -141,7 +141,7 @@ function snapshots(stateDir: string): Array<{name: string; value: SnapshotValue}
 
 function watchStopped(stateDir: string, id: string): boolean {
   try {
-    const watches = JSON.parse(readFileSync(join(stateDir, "state", "watches.json"), "utf8")).watches ?? []
+    const watches = JSON.parse(readFileSync(join(stateDir, "watches.json"), "utf8")).watches ?? []
     const w = watches.find((x: any) => x.id === id)
     return w?.phase === "stopped"
   } catch { return false }

@@ -13,7 +13,7 @@ describe('public barrel', () => {
     const internals = await import('../src/internals.js') as Record<string, unknown>;
     for (const name of [
       'acquireStateLock', 'withStateLock', 'ensureStateDir', 'readJsonFile',
-      'writeJsonFileAtomic', 'statePaths', 'storeDirForSeat', 'createSeenSet',
+      'writeJsonFileAtomic', 'statePaths', 'createSeenSet',
       'parseSeenFile', 'migrateLegacyState', 'builtinLegacyReaders',
       'readAgyLegacy', 'readClaudeLegacy', 'readOpencodeLegacy', 'readPiLegacy',
     ]) {

@@ -1,16 +1,16 @@
-import {existsSync, readdirSync, readFileSync, renameSync, statSync} from 'node:fs';
+import {existsSync, readdirSync, readFileSync, statSync} from 'node:fs';
 import {join} from 'node:path';
 import type { AdapterId, CursorsFileV1, MigrationFileV1, PendingFileV1, PendingItemV1, SeenFileV1, WatchRecordV1, WatchesFileV1, WebhooksFileV1 } from '../state/types.js';
-import {readJsonFile, statePaths, storeDirForSeat, writeJsonFileAtomic, ensureStateDir} from '../state/fs.js';
+import {readJsonFile, statePaths, writeJsonFileAtomic, ensureStateDir} from '../state/fs.js';
 import {scopedEventPendingId, scopedGapPendingId} from '../state/store.js';
 import {acquireStateLock} from '../state/lock.js';
 import {createSeenSet} from '../state/seen.js';
 import type { LegacyReader, LegacyStateSnapshot, MigrationResult } from './types.js';
 
 export interface MigrateOptions {
-  /** Seat dir. The store lives at <seatDir>/state/ (storeDirForSeat); legacy
-   * flat files sitting directly in the seat are adopted into it first. */
-  seatDir: string;
+  /** The store dir itself: legacy files are read directly in it, and v1
+   * files are written directly into it (no subdir). */
+  storeDir: string;
   adapter: AdapterId;
   readers?: readonly LegacyReader[];
   now?: () => Date;
@@ -393,69 +393,10 @@ export function builtinLegacyReaders(): readonly LegacyReader[] {
   ];
 }
 
-/** v1 store files that may sit flat in a pre-layout seat dir. Legacy compat
- * files stay where they are: readers scan the seat root, so nothing legacy
- * needs to move and originals are never touched. */
-const ADOPTABLE_V1_FILES = new Set([
-  'layout.json', 'watches.json', 'cursors.json', 'seen.json', 'pending.json',
-  'webhooks.json', 'migration.json', 'load-marker.json',
-]);
-
-/**
- * Move a flat pre-layout v1 seat into state/ (no clobber, nothing deleted).
- * Only v1 filenames move, and legacy-shaped files stay put: pi/claude/agy
- * legacy files reuse names like watches.json/cursors.json with a top-level
- * `version` field, so those stay for the compat readers below. Anything else
- * at a v1 name (valid v1, corrupt JSON, unknown shape) moves into the store,
- * where load either succeeds or fails loudly instead of silently starting
- * fresh beside it. Crash-safe: rename is atomic per file; a rerun finishes
- * the remainder. Returns true when layout.json moved (its stateDir field is
- * then corrected by the caller).
- */
-function adoptFlatSeatFiles(seatDir: string, storeDir: string): boolean {
-  let names: string[];
-  try { names = readdirSync(seatDir); } catch { return false; }
-  let movedLayout = false;
-  for (const name of names) {
-    if (name === 'state' || name === 'locks') continue;
-    if (!ADOPTABLE_V1_FILES.has(name)) continue;
-    let st;
-    try { st = statSync(join(seatDir, name)); } catch { continue; }
-    if (!st.isFile()) continue;
-    try {
-      const raw = JSON.parse(readFileSync(join(seatDir, name), 'utf8'));
-      // Legacy compat inputs stay for the readers below; only v1 (or
-      // unreadable) files move. Legacy shapes all carry a top-level version.
-      if (raw && typeof raw === 'object' && !Array.isArray(raw) && 'version' in raw) continue;
-    } catch { /* unparseable: move it so the store fails loudly on it */ }
-    const dest = join(storeDir, name);
-    try {
-      if (existsSync(dest)) continue;
-      renameSync(join(seatDir, name), dest);
-      if (name === 'layout.json') movedLayout = true;
-    } catch { /* best effort; a rerun finishes the remainder */ }
-  }
-  return movedLayout;
-}
-
-/**
- * A flat layout.json adopted into state/ still names its old seat-root path.
- * Correct just that field (atomic rewrite) so the descriptor matches the store
- * it lives in; everything else stays byte-identical.
- */
-function correctAdoptedLayoutStateDir(layoutPath: string, storeDir: string): void {
-  const raw = asObj(readJson(layoutPath));
-  if (!raw || raw.stateDir === storeDir) return;
-  try {
-    writeJsonFileAtomic(layoutPath, {...raw, stateDir: storeDir});
-  } catch { /* best effort; initialize still loads the moved layout */ }
-}
-
 /** Detect legacy state, write v1 layout atomically under lock. Idempotent if layout.json.v==1. Never rewinds cursor. */
 export async function migrateLegacyState(options: MigrateOptions): Promise<MigrationResult> {
-  const {seatDir, adapter} = options;
+  const {storeDir: stateDir, adapter} = options;
   const now = options.now ?? (() => new Date());
-  const stateDir = storeDirForSeat(seatDir);
   const paths = statePaths(stateDir);
   ensureStateDir(stateDir);
 
@@ -467,21 +408,13 @@ export async function migrateLegacyState(options: MigrateOptions): Promise<Migra
     const existingLayout = readJson(paths.layout);
     if (asObj(existingLayout)?.v === 1) return {migrated: false, layoutWritten: false};
 
-    // Adopt a flat pre-layout seat: v1 files sitting directly in the seat root
-    // move into state/ (no clobber, legacy inputs stay put for the readers).
-    const adoptedLayout = adoptFlatSeatFiles(seatDir, stateDir);
-    if (asObj(readJson(paths.layout))?.v === 1) {
-      if (adoptedLayout) correctAdoptedLayoutStateDir(paths.layout, stateDir);
-      return {migrated: false, layoutWritten: false};
-    }
-
     const readers = options.readers ?? builtinLegacyReaders();
-    // prefer adapter-specific reader, then others. Readers scan the seat root:
-    // that is where legacy files live; adopted v1 files are already in state/.
+    // prefer adapter-specific reader, then others. Readers scan the store dir
+    // itself: that is where legacy files live; v1 files there are used as is.
     const ordered = [...readers.filter(r => r.adapter === adapter), ...readers.filter(r => r.adapter !== adapter)];
     let snapshot: LegacyStateSnapshot | undefined;
     for (const r of ordered) {
-      const s = r.detectAndRead(seatDir);
+      const s = r.detectAndRead(stateDir);
       if (s) { snapshot = s; break; }
     }
     if (!snapshot) {

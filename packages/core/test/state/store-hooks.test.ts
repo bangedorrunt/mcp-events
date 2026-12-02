@@ -22,7 +22,7 @@ const evt = (id: string) => ({
 describe('store crash hooks', () => {
   it('fires _afterStoreBeforeAck after the item is durably stored', async () => {
     const dir = tempDir();
-    const store = openStateStore({seatDir: dir, adapter: 'pi'});
+    const store = openStateStore({storeDir: dir, adapter: 'pi'});
     await store.initialize();
     const seen: Array<{id: string; watchKey: string}> = [];
     const r = await store.storeBeforeAck({
@@ -39,7 +39,7 @@ describe('store crash hooks', () => {
 
   it('does not fire the hook on duplicates', async () => {
     const dir = tempDir();
-    const store = openStateStore({seatDir: dir, adapter: 'pi'});
+    const store = openStateStore({storeDir: dir, adapter: 'pi'});
     await store.initialize();
     await store.storeBeforeAck({watchKey: 'wk1', observation: evt('e1'), seenEventId: 'e1'});
     let calls = 0;

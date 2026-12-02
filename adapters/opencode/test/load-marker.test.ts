@@ -7,7 +7,7 @@ import { readLoadMarker, writeLoadMarker } from "../src/load-marker.js"
 describe("plugin load marker", () => {
   it("records the pinned build id and the loading process ids in the seat stateDir", () => {
     const dir = mkdtempSync(join(tmpdir(), "oc-mcp-marker-"))
-    const storeDir = join(dir, "state")
+    const storeDir = dir
     try {
       expect(readLoadMarker(dir)).toBeUndefined()
       const marker = { package: "opencode-mcp-events", version: "0.1.0", rev: "abc1234" }
