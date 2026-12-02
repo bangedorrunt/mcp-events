@@ -31,13 +31,13 @@ describe('pi load marker rev', () => {
   it('stamps the built rev into the single store load marker', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'pi-marker-rev-'));
     try {
-      expect(existsSync(join(dir, 'state', 'load-marker.json'))).toBe(false);
+      expect(existsSync(join(dir, 'load-marker.json'))).toBe(false);
       const state = new SessionState(dir);
       await state.saveWatch({id: 'w1', server: 's', name: 'n', arguments: {}, mode: 'poll', phase: 'active', status: 'active'} as any);
-      const marker = JSON.parse(readFileSync(join(dir, 'state', 'load-marker.json'), 'utf8'));
+      const marker = JSON.parse(readFileSync(join(dir, 'load-marker.json'), 'utf8'));
       expect(marker.v).toBe(1);
       expect(marker.rev).toBe(coreRev());
-      expect(marker.stateDir).toBe(join(dir, 'state'));
+      expect(marker.stateDir).toBe(dir);
     } finally {
       rmSync(dir, {recursive: true, force: true});
     }

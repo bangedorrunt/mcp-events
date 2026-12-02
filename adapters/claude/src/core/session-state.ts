@@ -83,7 +83,7 @@ export class SessionState {
     if (!this.seatDir) return;
     try {
       mkdirSync(this.seatDir, {recursive: true, mode: 0o755});
-      this.store = openStateStore({seatDir: this.seatDir, adapter: 'claude'});
+      this.store = openStateStore({storeDir: this.seatDir, adapter: 'claude'});
       await this.store.initialize();
       this.identities = new WebhookIdentities(join(this.seatDir, 'webhook-identities.json'));
       this.loadCache();

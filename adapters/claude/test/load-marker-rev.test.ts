@@ -13,14 +13,14 @@ describe('claude load marker rev', () => {
   it('stamps the built rev into the single store load marker', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'claude-marker-rev-'));
     try {
-      expect(existsSync(join(dir, 'state', 'load-marker.json'))).toBe(false);
+      expect(existsSync(join(dir, 'load-marker.json'))).toBe(false);
       const state = new SessionState(dir);
       await state.saveWatch({id: 'w1', server: 's', name: 'n', arguments: {}, mode: 'push', phase: 'active', status: 'active'} as any);
-      const markerPath = join(dir, 'state', 'load-marker.json');
+      const markerPath = join(dir, 'load-marker.json');
       const marker = JSON.parse(readFileSync(markerPath, 'utf8'));
       expect(marker.v).toBe(1);
       expect(marker.rev).toBe(coreRev());
-      expect(marker.stateDir).toBe(join(dir, 'state'));
+      expect(marker.stateDir).toBe(dir);
 
       // Takeover: a stale marker from a dead process is rewritten by the
       // process that writes cursor state.

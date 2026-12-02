@@ -87,7 +87,7 @@ describe('dedupe-scoped: state-store wrappers require watchKey', () => {
     ['claude', openClaudeStateStore],
   ] as const) {
     it(`${name}: scoped mark suppresses only its own watch`, async () => {
-      const state = open({seatDir: tempDir(`mcp-events-conf-${name}-scoped-`)});
+      const state = open({storeDir: tempDir(`mcp-events-conf-${name}-scoped-`)});
       await state.initialize();
       await state.markDelivered('e1', 'wk1');
       expect(state.hasDelivered('e1', 'wk1')).toBe(true);

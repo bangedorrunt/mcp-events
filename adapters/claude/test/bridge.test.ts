@@ -146,7 +146,16 @@ describe('bridge', () => {
     } finally { await resumed.close(); }
     const fresh = await start('session-other');
     try {
-      expect((await fresh.call('list_watches')).value.watches).toEqual([]);
+      // Once per seat: a new session in the same seat shares the seat's
+      // watches instead of starting empty.
+      const freshList = (await fresh.call('list_watches')).value;
+      expect(freshList.watches.map((watch: {id: string}) => watch.id)).toEqual([value.watch.id]);
+      // Already-acked mail must not come back in the new session either.
+      const maybe = await nextBatch(fresh, 2000);
+      if (maybe.batch) {
+        expect(maybe.batch.text).not.toContain('"value":1');
+        await fresh.call('ack_batch', {batch_id: maybe.batch.batch_id});
+      }
     } finally { await fresh.close(); }
   });
 

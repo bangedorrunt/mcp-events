@@ -19,12 +19,12 @@ describe('claude legacy migration (real core)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'claude-migrate-'));
     try {
       cpSync(fixtureDir, dir, {recursive: true});
-      const result = await migrateLegacyState({seatDir: dir, adapter: 'claude'});
+      const result = await migrateLegacyState({storeDir: dir, adapter: 'claude'});
       expect(result.migrated).toBe(true);
-      expect(existsSync(join(dir, 'state', 'layout.json'))).toBe(true);
-      const layout = JSON.parse(readFileSync(join(dir, 'state', 'layout.json'), 'utf8'));
+      expect(existsSync(join(dir, 'layout.json'))).toBe(true);
+      const layout = JSON.parse(readFileSync(join(dir, 'layout.json'), 'utf8'));
       expect(layout.v).toBe(1);
-      const cursors = JSON.parse(readFileSync(join(dir, 'state', 'cursors.json'), 'utf8'));
+      const cursors = JSON.parse(readFileSync(join(dir, 'cursors.json'), 'utf8'));
       expect(cursors.cursors['wk_claude_hash']).toEqual({cursor: 'cursor-42', seq: 0});
     } finally {
       rmSync(dir, {recursive: true, force: true});

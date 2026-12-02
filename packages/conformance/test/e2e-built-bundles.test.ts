@@ -327,7 +327,7 @@ let child = runOnce();
     killChild(child);
     const text = readFileSync(deliveries, 'utf8');
     expectAtMostOnceExceptWindow(text, ['1', '2', '3', '4', '5', '6']);
-    const marker = expectV1Marker(join(stateDir, 'state', 'load-marker.json'));
+    const marker = expectV1Marker(join(stateDir, 'load-marker.json'));
     expect(Date.parse(marker.startedAt), 'stale marker').toBeGreaterThanOrEqual(t0 - 60_000);
   }, 240000);
 
@@ -408,7 +408,7 @@ setInterval(() => {}, 100000);
       if (!existsSync(p)) return false;
       return readFileSync(p, 'utf8').split(substr).length - 1 >= times;
     }, 90000);
-    await waitFor(() => existsSync(join(stateDir, 'state', 'load-marker.json')), 90000).catch((e) => { debugLog(); throw e; });
+    await waitFor(() => existsSync(join(stateDir, 'load-marker.json')), 90000).catch((e) => { debugLog(); throw e; });
     // Emit only after the watch is subscribed: a null cursor reads from
     // latest, so pre-subscribe events would be missed, not redelivered.
     await waitForLog('watch created', 1).catch((e) => { debugLog(); throw e; });
@@ -427,7 +427,7 @@ setInterval(() => {}, 100000);
     killChild(child);
     await new Promise(r => setTimeout(r, 500));
     child = runOnce();
-    await waitFor(() => existsSync(join(stateDir, 'state', 'load-marker.json')), 90000);
+    await waitFor(() => existsSync(join(stateDir, 'load-marker.json')), 90000);
     await waitForLog('watch created', 2).catch((e) => { debugLog(); throw e; });
     await new Promise(r => setTimeout(r, 500));
     fx.emit('alpha', 6);
@@ -436,7 +436,7 @@ setInterval(() => {}, 100000);
     killChild(child);
     const text = readFileSync(deliveries, 'utf8');
     expectAtMostOnceExceptWindow(text, ['1', '2', '3', '4', '5', '6']);
-    const marker = expectV1Marker(join(stateDir, 'state', 'load-marker.json'));
+    const marker = expectV1Marker(join(stateDir, 'load-marker.json'));
     expect(Date.parse(marker.startedAt), 'stale marker').toBeGreaterThanOrEqual(t0 - 60_000);
   }, 240000);
   } // end for (e2eMode)
@@ -511,13 +511,13 @@ setInterval(() => {}, 100000);
       const fixtureDir = join(legacyRoot, adapter);
       expect(existsSync(fixtureDir), `missing legacy fixture for ${adapter}`).toBe(true);
       cpSync(fixtureDir, dir, {recursive: true});
-      const store = openStateStore({seatDir: dir, adapter});
+      const store = openStateStore({storeDir: dir, adapter});
       await store.initialize();
-      expect(existsSync(join(dir, 'state', 'layout.json')), `${adapter} missing v1 layout`).toBe(true);
-      expect(readJson(join(dir, 'state', 'layout.json')).v, `${adapter} layout not v1`).toBe(1);
+      expect(existsSync(join(dir, 'layout.json')), `${adapter} missing v1 layout`).toBe(true);
+      expect(readJson(join(dir, 'layout.json')).v, `${adapter} layout not v1`).toBe(1);
     }
     // pi adapter SessionState stamps a v1 load marker on initialize.
-    // The seat dir becomes the store's parent: the marker lands in state/.
+    // The configured dir IS the store: the marker lands directly in it.
     const {SessionState: PiState} = await import(join(piDist, 'session-state.js'));
     {
       const dir = tdir('mcp-events-e2e-legacy-pi-state-');
@@ -526,7 +526,7 @@ setInterval(() => {}, 100000);
       cpSync(join(legacyRoot, 'pi'), stateDir, {recursive: true});
       const state = new PiState(stateDir);
       await state.initialize();
-      expectV1Marker(join(stateDir, 'state', 'load-marker.json'));
+      expectV1Marker(join(stateDir, 'load-marker.json'));
     }
   }, 120000);
 });

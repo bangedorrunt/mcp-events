@@ -8,7 +8,6 @@ import {
   openStateStore,
   readJsonFile,
   statePaths,
-  storeDirForSeat,
   writeJsonFileAtomic,
 } from '@mcp-events/core';
 // Test-harness internals (core review C10): file/lock/seen helpers live in
@@ -53,7 +52,7 @@ export function defineConformance(shim: ConformanceShim) {
     describe('C-STORE-BEFORE-ACK', () => {
       it('MUST persist event observation + seen + pending mutation durably before cursor checkpoint/ack', async () => {
         const dir = tempDir();
-        const store = openStateStore({seatDir: dir, adapter: shim.adapter});
+        const store = openStateStore({storeDir: dir, adapter: shim.adapter});
         await store.initialize();
         const r = await store.storeBeforeAck({
           watchKey,
@@ -63,7 +62,7 @@ export function defineConformance(shim: ConformanceShim) {
         });
         expect(r).toEqual({accepted: true, duplicate: false, itemId: 'event:["w1","e1"]'});
 
-        const paths = statePaths(storeDirForSeat(dir));
+        const paths = statePaths(dir);
         expect(JSON.parse(readFileSync(paths.seen, 'utf8')).ids).toContain('["w1","e1"]');
         expect(JSON.parse(readFileSync(paths.pending, 'utf8')).items.map((i: any) => i.id)).toEqual(['event:["w1","e1"]']);
         const cur = JSON.parse(readFileSync(paths.cursors, 'utf8')).cursors[watchKey];
@@ -74,12 +73,12 @@ export function defineConformance(shim: ConformanceShim) {
     describe('C-NO-REPEAT', () => {
       it('MUST NOT redeliver an event id already in durable seen/cursor-acked state after restart', async () => {
         const dir = tempDir();
-        const store = openStateStore({seatDir: dir, adapter: shim.adapter});
+        const store = openStateStore({storeDir: dir, adapter: shim.adapter});
         await store.initialize();
         await store.storeBeforeAck({watchKey, seenEventId: 'e1', observation: event('e1', 'c1'), cursor: 'c1'});
         await store.acknowledgePending(['event:["w1","e1"]']);
 
-        const restarted = openStateStore({seatDir: dir, adapter: shim.adapter});
+        const restarted = openStateStore({storeDir: dir, adapter: shim.adapter});
         await restarted.initialize();
         expect(restarted.hasDelivered('e1', watchKey)).toBe(true);
         const r = await restarted.storeBeforeAck({watchKey, seenEventId: 'e1', observation: event('e1', 'c1'), cursor: 'c1'});
@@ -89,12 +88,12 @@ export function defineConformance(shim: ConformanceShim) {
 
       it('MAY redeliver exactly once across crash window after store-before-ack and before acknowledgePending', async () => {
         const dir = tempDir();
-        const store = openStateStore({seatDir: dir, adapter: shim.adapter});
+        const store = openStateStore({storeDir: dir, adapter: shim.adapter});
         await store.initialize();
         await store.storeBeforeAck({watchKey, seenEventId: 'e1', observation: event('e1', 'c1'), cursor: 'c1'});
         // crash: host received/stored, ack not durable
 
-        const restarted = openStateStore({seatDir: dir, adapter: shim.adapter});
+        const restarted = openStateStore({storeDir: dir, adapter: shim.adapter});
         await restarted.initialize();
         const pending = restarted.readPending().items.filter(i => i.id === 'event:["w1","e1"]');
         expect(pending).toHaveLength(1);
@@ -110,12 +109,12 @@ export function defineConformance(shim: ConformanceShim) {
     describe('C-NO-LOSS', () => {
       it('MUST retain durably-stored pre-ack event across crash/restart until delivered/acked', async () => {
         const dir = tempDir();
-        const store = openStateStore({seatDir: dir, adapter: shim.adapter});
+        const store = openStateStore({storeDir: dir, adapter: shim.adapter});
         await store.initialize();
         await store.storeBeforeAck({watchKey, seenEventId: 'e1', observation: event('e1', 'c1'), cursor: 'c1'});
         // crash: no acknowledgePending
 
-        const restarted = openStateStore({seatDir: dir, adapter: shim.adapter});
+        const restarted = openStateStore({storeDir: dir, adapter: shim.adapter});
         await restarted.initialize();
         expect(restarted.hasDelivered('e1', watchKey)).toBe(true);
         expect(restarted.getCursor(watchKey)).toBe('c1');
@@ -202,20 +201,20 @@ export function defineConformance(shim: ConformanceShim) {
       run('MUST be idempotent when layout.json.v==1; never rewind cursor (migrateLegacyState)', async () => {
         const dir = tempDir();
         cpSync(legacyFixtureDir(shim.adapter), dir, {recursive: true});
-        const store = openStateStore({seatDir: dir, adapter: shim.adapter});
+        const store = openStateStore({storeDir: dir, adapter: shim.adapter});
         await store.initialize();
-        expect(existsSync(join(storeDirForSeat(dir), 'layout.json'))).toBe(true);
-        expect(existsSync(join(storeDirForSeat(dir), 'migration.json'))).toBe(true);
+        expect(existsSync(join(dir, 'layout.json'))).toBe(true);
+        expect(existsSync(join(dir, 'migration.json'))).toBe(true);
         const cursorsAfterFirst = store.readCursors().cursors;
         const seenAfterFirst = store.readSeen().ids;
-        const layout = JSON.parse(readFileSync(join(storeDirForSeat(dir), 'layout.json'), 'utf8'));
+        const layout = JSON.parse(readFileSync(join(dir, 'layout.json'), 'utf8'));
         expect(layout.v).toBe(1);
 
-        const again = await openStateStore({seatDir: dir, adapter: shim.adapter});
+        const again = await openStateStore({storeDir: dir, adapter: shim.adapter});
         await again.initialize();
         expect(again.readCursors().cursors).toEqual(cursorsAfterFirst);
         expect(again.readSeen().ids).toEqual(seenAfterFirst);
-        const migration = JSON.parse(readFileSync(join(storeDirForSeat(dir), 'migration.json'), 'utf8'));
+        const migration = JSON.parse(readFileSync(join(dir, 'migration.json'), 'utf8'));
         expect(migration.v).toBe(1);
       });
     });
@@ -232,9 +231,9 @@ export function defineConformance(shim: ConformanceShim) {
           delete raw.deliveredIds;
           writeFileSync(cursorPath, JSON.stringify(raw, null, 2) + '\n');
         }
-        const store = openStateStore({seatDir: dir, adapter: shim.adapter});
+        const store = openStateStore({storeDir: dir, adapter: shim.adapter});
         await store.initialize();
-        const migration = JSON.parse(readFileSync(join(storeDirForSeat(dir), 'migration.json'), 'utf8'));
+        const migration = JSON.parse(readFileSync(join(dir, 'migration.json'), 'utf8'));
         expect(migration.seenIncomplete).toBe(true);
       });
     });
@@ -242,18 +241,18 @@ export function defineConformance(shim: ConformanceShim) {
     describe('C-STATE-DIR-CANONICAL', () => {
       it('MUST treat stateDir as canonical; opencode KV optional cache only', async () => {
         const dir = tempDir();
-        const store = openStateStore({seatDir: dir, adapter: shim.adapter});
+        const store = openStateStore({storeDir: dir, adapter: shim.adapter});
         await store.initialize();
         await store.storeBeforeAck({watchKey, seenEventId: 'e1', observation: event('e1', 'c1'), cursor: 'c1'});
 
-        const paths = statePaths(storeDirForSeat(dir));
+        const paths = statePaths(dir);
         for (const p of [paths.layout, paths.watches, paths.cursors, paths.seen, paths.pending]) {
           expect(existsSync(p)).toBe(true);
         }
         // Canonical state lives in stateDir: a fresh store reads from it.
-        const reopened = openStateStore({seatDir: dir, adapter: shim.adapter});
+        const reopened = openStateStore({storeDir: dir, adapter: shim.adapter});
         await reopened.initialize();
-        expect(reopened.readLayout()?.stateDir).toBe(storeDirForSeat(dir));
+        expect(reopened.readLayout()?.stateDir).toBe(dir);
         expect(reopened.getCursor(watchKey)).toBe('c1');
         expect(reopened.hasDelivered('e1', watchKey)).toBe(true);
       });
