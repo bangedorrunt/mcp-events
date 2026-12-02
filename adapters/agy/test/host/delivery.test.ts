@@ -149,9 +149,13 @@ describe('Delivery', () => {
     for (let i = 1; i <= 110; i++) await state.accept(makeEvent(i));
     const batch1 = (await delivery.drain())!;
     expect(batch1.events).toHaveLength(MAX_BATCH_ITEMS);
+    // The caller owns the ack: items stay queued until the host write succeeds.
+    expect(state.size).toBe(110);
+    expect(await delivery.ack(batch1.batchId)).toBe(true);
     expect(state.size).toBe(10);
     const batch2 = (await delivery.drain())!;
     expect(batch2.events).toHaveLength(10);
+    expect(await delivery.ack(batch2.batchId)).toBe(true);
 
     // Single oversized event > 256 KiB is still taken alone.
     const bigPayload = 'x'.repeat(MAX_BATCH_BYTES + 2048);
@@ -159,9 +163,13 @@ describe('Delivery', () => {
     await state.accept(makeEvent(201, {blob: 'small'}));
     const bigBatch = (await delivery.drain())!;
     expect(bigBatch.events).toHaveLength(1);
+    expect(state.size).toBe(2);
+    expect(await delivery.ack(bigBatch.batchId)).toBe(true);
     expect(state.size).toBe(1);
     const smallBatch = (await delivery.drain())!;
     expect(smallBatch.events).toHaveLength(1);
+    expect(await delivery.ack(smallBatch.batchId)).toBe(true);
+    expect(state.size).toBe(0);
   }, 120_000);
 
   it('drain() skips an offered prefix without disturbing it', async () => {
@@ -179,11 +187,14 @@ describe('Delivery', () => {
     expect(drained.events).toHaveLength(1);
     expect(drained.text).toContain('evt-2');
     expect(drained.text).not.toContain('evt-1');
+    expect(state.size).toBe(3);
 
     // Offered batch is still intact and acks cleanly.
     expect(await delivery.ack(offered.batchId)).toBe(true);
+    expect(await delivery.ack(drained.batchId)).toBe(true);
     const last = (await delivery.drain())!;
     expect(last.text).toContain('evt-3');
+    expect(await delivery.ack(last.batchId)).toBe(true);
     expect(state.size).toBe(0);
   });
 
@@ -202,6 +213,8 @@ describe('Delivery', () => {
     expect(drained.events).toHaveLength(50);
     expect(drained.text).toContain('evt-2');
     expect(drained.text).not.toContain('"evt-1"');
+    expect(state.size).toBe(600);
+    expect(await delivery.ack(drained.batchId)).toBe(true);
     expect(state.size).toBe(550);
     expect(await delivery.ack(offered.batchId)).toBe(true);
     expect(state.size).toBe(549);
@@ -230,12 +243,48 @@ describe('Delivery', () => {
     expect(result.batch?.events).toHaveLength(2);
     expect(result.batch?.text).toContain('evt-10');
     expect(result.batch?.text).toContain('evt-11');
+    // wait() claims; the caller acks after the host write.
+    expect(state.size).toBe(2);
+    expect(await delivery.ack(result.batch!.batchId)).toBe(true);
     expect(state.size).toBe(0);
 
     // Once waiter is no longer parked, claimForHook works normally.
     await state.accept(makeEvent(12));
     const hookBatch = await delivery.claimForHook();
     expect(hookBatch?.text).toContain('evt-12');
+    expect(state.size).toBe(1);
+    expect(await delivery.ack(hookBatch!.batchId)).toBe(true);
     expect(state.size).toBe(0);
   });
+
+  it('redelivers an unacked drain after the claim ceiling but never an acked one', async () => {
+    const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
+    const delivery = new Delivery(state, {scope: 'conv-redeliver', coalesceMs: 10, claimCeilingMs: 150});
+    await state.accept(makeEvent(1));
+
+    // Acked drain is gone for good.
+    const first = (await delivery.drain())!;
+    expect(first.text).toContain('evt-1');
+    expect(state.size).toBe(1);
+    expect(await delivery.ack(first.batchId)).toBe(true);
+    expect(state.size).toBe(0);
+
+    // Unacked drain keeps the items queued until the host write is acked.
+    await state.accept(makeEvent(2));
+    const unacked = (await delivery.drain())!;
+    expect(unacked.text).toContain('evt-2');
+    expect(state.size).toBe(1);
+
+    // Freeze renewal so the claim lapses; the next drain re-serves the batch.
+    // (A single drain after the lapse: polling would restart renewal via the
+    // still-held memory claim and keep the core claim live.)
+    const timer = (delivery as unknown as {renewalTimer?: unknown}).renewalTimer;
+    if (timer !== undefined) clearInterval(timer as NodeJS.Timeout);
+    (delivery as unknown as {renewalTimer?: unknown}).renewalTimer = undefined;
+    await new Promise(resolve => setTimeout(resolve, 400));
+    const redelivered = await delivery.drain();
+    expect(redelivered?.text).toContain('evt-2');
+    expect(await delivery.ack(redelivered!.batchId)).toBe(true);
+    expect(state.size).toBe(0);
+  }, 30000);
 });

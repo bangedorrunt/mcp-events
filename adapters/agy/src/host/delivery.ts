@@ -316,12 +316,13 @@ export class Delivery {
   /**
    * Synchronous claim for Antigravity lifecycle hooks (`PreInvocation`, `PostInvocation`, `Stop`).
    * Yields to any parked `wait_events` waiter or active relay offer to avoid duplicate delivery.
+   * The batch stays claimed (core + memory) until the caller acks after the host write.
    */
   async claimForHook(): Promise<Batch | undefined> {
     if (this.closed || this.parkedWaiters > 0 || this.offered) return undefined;
     const batch = await this.offerHead();
     if (!batch) return undefined;
-    await this.ack(batch.batchId);
+    this.claim(batch.batchId);
     return batch;
   }
 
@@ -380,8 +381,8 @@ export class Delivery {
 
   /**
    * Drains up to `maxEvents` pending items for `read_events` (or a waking `wait_events` caller).
-   * Claims unclaimed items first so two bridges never drain the same item, then acknowledges
-   * them once the host takes the batch.
+   * Claims unclaimed items first so two bridges never drain the same item. The batch stays
+   * claimed until the caller acks after the host write; an unacked batch redelivers on expiry.
    */
   async drain(maxEvents?: number): Promise<Batch | undefined> {
     const cap = maxEvents === undefined ? MAX_BATCH_ITEMS : Math.max(1, Math.min(MAX_BATCH_ITEMS, Math.floor(maxEvents)));
@@ -391,7 +392,7 @@ export class Delivery {
         this.updateRenewal();
         return undefined;
       }
-      await this.state.acknowledgeItems(batch.coreIds);
+      this.claimed.set(batch.batchId, batch);
       this.updateRenewal();
       this.onChange?.();
       return batch;

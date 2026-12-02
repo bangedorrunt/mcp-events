@@ -2,6 +2,7 @@ import {readFileSync, realpathSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {z} from 'zod';
 import {isProcessAlive, readRuntimePointer} from './host/ipc.js';
 import type {StatusSnapshot} from './host/manager.js';
 
@@ -45,6 +46,15 @@ export function formatStatusLine(snapshot: Partial<StatusSnapshot>, checkPid: (p
   return `events: ${parts.join(' · ')}`;
 }
 
+const statusSnapshotSchema = z.strictObject({
+  version: z.literal(1).optional(),
+  pid: z.number().optional(),
+  watching: z.number().optional(),
+  queued: z.number().optional(),
+  failing: z.number().optional(),
+  degraded: z.boolean().optional(),
+}).catchall(z.unknown());
+
 export function readStatusLine(options: {
   argv?: readonly string[];
   env?: NodeJS.ProcessEnv;
@@ -54,8 +64,9 @@ export function readStatusLine(options: {
   const paths = resolveStatusPaths(options.argv, options.env, options.homeDir, options.checkPid);
   for (const statusPath of paths) {
     try {
-      const parsed = JSON.parse(readFileSync(statusPath, 'utf8')) as Partial<StatusSnapshot>;
-      const line = formatStatusLine(parsed, options.checkPid);
+      const parsed = statusSnapshotSchema.safeParse(JSON.parse(readFileSync(statusPath, 'utf8')));
+      if (!parsed.success) continue;
+      const line = formatStatusLine(parsed.data, options.checkPid);
       if (line) return line;
     } catch {
       // Missing or unreadable status file fails open.

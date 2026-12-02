@@ -1,4 +1,4 @@
-import {existsSync, mkdtempSync, rmSync, statSync} from 'node:fs';
+import {existsSync, mkdtempSync, rmSync, statSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, beforeEach, describe, expect, it} from 'vitest';
@@ -144,6 +144,22 @@ describe('IPC & Hook handlers', () => {
     }, fakeHome);
     expect(readRuntimePointer(fakeHome)?.socketPath).toBe(socketPath);
     expect(resolveHookSocketPath([], {}, fakeHome)).toBe(socketPath);
+    // Wrong-shaped JSON never parses as a pointer and never throws.
+    writeFileSync(runtimePointerPath(fakeHome), JSON.stringify({version: 1, pid: 'x', dataDir: dir}));
+    expect(readRuntimePointer(fakeHome)).toBeUndefined();
+    writeFileSync(runtimePointerPath(fakeHome), '[1,2,3]');
+    expect(readRuntimePointer(fakeHome)).toBeUndefined();
+    removeRuntimePointer(process.pid, fakeHome);
+    expect(existsSync(runtimePointerPath(fakeHome))).toBe(true);
+    // Restore a valid pointer for the pid-match checks below.
+    writeRuntimePointer({
+      version: 1,
+      pid: process.pid,
+      dataDir: dir,
+      socketPath,
+      statusPath: join(dir, 'status.json'),
+      updatedAt: Date.now(),
+    }, fakeHome);
     // Wrong PID does not remove pointer.
     removeRuntimePointer(process.pid + 99999, fakeHome);
     expect(existsSync(runtimePointerPath(fakeHome))).toBe(true);

@@ -151,6 +151,33 @@ describe('BridgeManager & ConversationWatchManager', () => {
     }
   });
 
+  it('ignores seats with malformed store files instead of crashing adoption', async () => {
+    const NUL = String.fromCharCode(0);
+    const cfgPath = join(dir, 'mcp-events.json');
+    writeStdioConfig(cfgPath);
+    const dataDir = join(dir, 'data-adopt-corrupt');
+    const homeDir = join(dir, 'home');
+    const stateRoot = join(dataDir, 'state');
+    mkdirSync(stateRoot, {recursive: true});
+    const badSeat = join(stateRoot, `${createHash('sha256').update(`${cfgPath}${NUL}bad-seat`).digest('hex')}.seat`);
+    mkdirSync(join(badSeat, 'state'), {recursive: true});
+    // Valid JSON with wrong shapes: object instead of array, scalar instead of record.
+    writeFileSync(join(badSeat, 'state', 'watches.json'), JSON.stringify({v: 1, watches: {w1: true}}));
+    writeFileSync(join(badSeat, 'state', 'cursors.json'), JSON.stringify({v: 1, cursors: 42}));
+
+    const bridge = new BridgeManager({dataDir, envConfig: cfgPath, homeDir});
+    try {
+      await bridge.registerSession('conv-fresh', {resetContinuations: true});
+      const mgr = await bridge.requireManager('conv-fresh');
+      expect(mgr.state.mode).toBe('persistent');
+      // Corrupt orphan is left alone, never adopted.
+      expect(existsSync(badSeat)).toBe(true);
+      expect(existsSync(join(stateRoot, `${createHash('sha256').update(`${cfgPath}${NUL}conv-fresh`).digest('hex')}.seat`))).toBe(true);
+    } finally {
+      await bridge.close();
+    }
+  });
+
   it('no webhook config means no webhook receiver', async () => {
     const cfgPath = join(dir, 'mcp-events.json');
     writeStdioConfig(cfgPath);

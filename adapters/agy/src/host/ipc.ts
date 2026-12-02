@@ -3,6 +3,7 @@ import {chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, r
 import {createConnection, createServer, type Server, type Socket} from 'node:net';
 import {homedir, tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
+import {z} from 'zod';
 
 export type IpcMethod =
   | 'register_session'
@@ -36,6 +37,22 @@ export type RuntimePointer = {
   statusPath: string;
   updatedAt: number;
 };
+
+const runtimePointerSchema = z.strictObject({
+  version: z.literal(1),
+  pid: z.number().int(),
+  dataDir: z.string().min(1),
+  socketPath: z.string().min(1),
+  statusPath: z.string().min(1),
+  updatedAt: z.number(),
+});
+
+const runtimePidSchema = z.object({pid: z.number().int()});
+
+const ipcResponseSchema = z.union([
+  z.strictObject({id: z.string(), ok: z.literal(true), result: z.unknown()}),
+  z.strictObject({id: z.string(), ok: z.literal(false), error: z.string()}),
+]);
 
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_UNIX_SOCKET_BYTES = 90;
@@ -73,22 +90,9 @@ export function readRuntimePointer(
 ): RuntimePointer | undefined {
   try {
     const raw = readFileSync(runtimePointerPath(homeDir), 'utf8');
-    const parsed = JSON.parse(raw) as Partial<RuntimePointer>;
-    if (
-      parsed.version !== 1
-      || typeof parsed.pid !== 'number'
-      || !checkPid(parsed.pid)
-      || typeof parsed.dataDir !== 'string'
-      || !parsed.dataDir
-      || typeof parsed.socketPath !== 'string'
-      || !parsed.socketPath
-      || typeof parsed.statusPath !== 'string'
-      || !parsed.statusPath
-      || typeof parsed.updatedAt !== 'number'
-    ) {
-      return undefined;
-    }
-    return parsed as RuntimePointer;
+    const parsed = runtimePointerSchema.safeParse(JSON.parse(raw));
+    if (!parsed.success || !checkPid(parsed.data.pid)) return undefined;
+    return parsed.data;
   } catch {
     return undefined;
   }
@@ -98,8 +102,8 @@ export function removeRuntimePointer(pid: number, homeDir = homedir()): void {
   try {
     const target = runtimePointerPath(homeDir);
     const raw = readFileSync(target, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<RuntimePointer>;
-    if (parsed.pid === pid) {
+    const parsed = runtimePidSchema.safeParse(JSON.parse(raw));
+    if (parsed.success && parsed.data.pid === pid) {
       rmSync(target, {force: true});
     }
   } catch {
@@ -318,9 +322,10 @@ export function ipcCall<T = unknown>(
       if (newlineIndex === -1) return;
       const line = buffer.slice(0, newlineIndex).trim();
       try {
-        const response = JSON.parse(line) as IpcResponse;
-        if (response.ok) finish(undefined, response.result as T);
-        else finish(new Error(response.error || 'IPC call failed'));
+        const response = ipcResponseSchema.safeParse(JSON.parse(line));
+        if (!response.success) finish(new Error('Invalid IPC JSON response'));
+        else if (response.data.ok) finish(undefined, response.data.result as T);
+        else finish(new Error(response.data.error));
       } catch {
         finish(new Error('Invalid IPC JSON response'));
       }

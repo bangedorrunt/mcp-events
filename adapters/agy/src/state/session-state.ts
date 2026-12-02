@@ -154,7 +154,7 @@ export class SessionState {
         this.identities = new WebhookIdentities(join(path, 'webhook-identities.json'));
       } catch (error) {
         this.identities = new WebhookIdentities(undefined);
-        if (error instanceof EventsClientError) this.degrade(error, 'read');
+        if (error instanceof EventsClientError) void this.degrade(error, 'read');
         else throw error;
       }
     }
@@ -198,7 +198,7 @@ export class SessionState {
     } catch (error) {
       const e = error instanceof EventsClientError ? error
         : new EventsClientError(ErrorCode.StateReadFailed, 'Could not open MCP Events state', {cause: error});
-      this.degrade(e, 'read');
+      await this.degrade(e, 'read');
     }
   }
 
@@ -213,7 +213,7 @@ export class SessionState {
     } catch (error) {
       const wrapped = SessionState.toWriteError(error);
       if (!wrapped) throw error;
-      this.degrade(wrapped, 'write');
+      await this.degrade(wrapped, 'write');
     }
     try { await fn(this.requireStore()); } catch { /* degraded fallback also failed; drop */ }
   }
@@ -353,7 +353,7 @@ export class SessionState {
     } catch (error) {
       if (!(error instanceof EventsClientError)) throw error;
       if (error.code !== ErrorCode.StateWriteFailed) throw error;
-      this.degrade(error, 'write');
+      await this.degrade(error, 'write');
       return [];
     }
   }
@@ -401,7 +401,7 @@ export class SessionState {
   webhookIdentity(key: string) {
     try { this.identities.ensure(key); }
     catch (error) {
-      if (error instanceof EventsClientError && error.code === ErrorCode.StateWriteFailed) this.degrade(error, 'write');
+      if (error instanceof EventsClientError && error.code === ErrorCode.StateWriteFailed) void this.degrade(error, 'write');
       throw error;
     }
     return this.identities.get(key)!;
@@ -410,7 +410,7 @@ export class SessionState {
   setWebhookIdentity(key: string, identity: WebhookIdentity) {
     try { this.identities.set(key, identity); }
     catch (error) {
-      if (error instanceof EventsClientError && error.code === ErrorCode.StateWriteFailed) this.degrade(error, 'write');
+      if (error instanceof EventsClientError && error.code === ErrorCode.StateWriteFailed) void this.degrade(error, 'write');
       throw error;
     }
   }
@@ -419,7 +419,7 @@ export class SessionState {
     let rotated: ReturnType<WebhookIdentities['rotate']> | undefined;
     try { rotated = this.identities.rotate(key); }
     catch (error) {
-      if (error instanceof EventsClientError && error.code === ErrorCode.StateWriteFailed) this.degrade(error, 'write');
+      if (error instanceof EventsClientError && error.code === ErrorCode.StateWriteFailed) void this.degrade(error, 'write');
       throw error;
     }
     return rotated ?? this.identities.get(key)!;
@@ -429,19 +429,49 @@ export class SessionState {
     await this.initialize();
     try { this.identities.retain(keys); }
     catch (error) {
-      if (error instanceof EventsClientError && error.code === ErrorCode.StateWriteFailed) this.degrade(error, 'write');
+      if (error instanceof EventsClientError && error.code === ErrorCode.StateWriteFailed) await this.degrade(error, 'write');
       throw error;
     }
   }
 
-  private degrade(error: EventsClientError, operation: PersistenceWarning['operation']) {
-    // Swap to a fresh memory-backed core store so delivery keeps working in memory.
+  /** Rebuilds the storeBeforeAck input accept() would use, so a degraded reseed keeps cursors and scoped seen marks. */
+  private static reseedInput(item: PendingItemV1): Parameters<StateStore['storeBeforeAck']>[0] {
+    const inbox = toInboxItem(item);
+    const observation = inbox.observation;
+    const eventId = observation.type === 'event' ? observation.event.eventId : undefined;
+    return {
+      watchKey: inbox.watch,
+      observation: toStored(inbox) as never,
+      ...(eventId !== undefined
+        ? {seenEventId: eventId, ...(observation.type === 'event' && observation.event.cursor !== undefined ? {cursor: observation.event.cursor} : {})}
+        : {}),
+    };
+  }
+
+  private async degrade(error: EventsClientError, operation: PersistenceWarning['operation']) {
+    // Capture the queued items first: the old store may never write again.
+    let queued: PendingItemV1[] = [];
+    try { queued = this.store?.readPending().items ?? []; } catch { queued = []; }
     try {
       const dir = mkdtempSync(join(tmpdir(), 'agy-mcp-state-'));
-      const fallback = openStateStore({seatDir: dir, adapter: 'agy'});
-      void fallback.initialize().catch(() => {});
+      const fallback = openStateStore({
+        seatDir: dir,
+        adapter: 'agy',
+        limits: {
+          maxSeenIds: 512,
+          maxPendingItems: this.limits.maxItems,
+          maxPendingBytes: this.limits.maxBytes,
+        },
+      });
       this.store = fallback;
       this.identities = new WebhookIdentities(undefined);
+      try {
+        await fallback.initialize();
+        for (const item of queued) {
+          try { await fallback.storeBeforeAck(SessionState.reseedInput(item)); }
+          catch { /* keep whatever reseeded */ }
+        }
+      } catch { /* memory fallback also failed; keep whatever store is set */ }
     } catch { /* keep whatever store is set */ }
     if (this.persistence === 'degraded') {
       try { void Promise.resolve(this.onWarning?.(this.persistenceWarning!)).catch(() => {}); } catch {}

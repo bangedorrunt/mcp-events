@@ -233,11 +233,18 @@ describe('SessionState on core StateStore', () => {
     const writeDegraded = new SessionState(unwritable, {onWarning: onWriteWarning});
     await writeDegraded.initialize();
     expect(writeDegraded.mode).toBe('persistent');
+    await writeDegraded.accept(makeEventItem('keep-1'));
+    await writeDegraded.accept(makeEventItem('keep-2'));
+    expect(writeDegraded.size).toBe(2);
     chmodSync(join(unwritable, 'state'), 0o500);
     await writeDegraded.setCursor('c1', 'v1');
     expect(writeDegraded.mode).toBe('degraded');
     expect(writeDegraded.warning?.operation).toBe('write');
     expect(writeDegraded.getCursor('c1')).toBe('v1');
+    // The queued events survive the swap: delivery keeps working in memory.
+    expect(writeDegraded.size).toBe(2);
+    expect(writeDegraded.snapshot().map(i => i.observation.type === 'event' ? i.observation.event.eventId : '').sort())
+      .toEqual(['keep-1', 'keep-2']);
     expect(onWriteWarning).toHaveBeenCalledOnce();
   });
 });

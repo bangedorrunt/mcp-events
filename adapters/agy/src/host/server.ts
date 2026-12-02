@@ -240,7 +240,16 @@ export function createServer(bridge: BridgeManager) {
             waiting > 0 ? `${waiting} more observation(s) pending; call read_events again.` : undefined,
           ];
           if (notices.length) lines.push('Notices:', ...notices);
-          return asText(lines.filter(Boolean).join('\n'));
+          const text = lines.filter(Boolean).join('\n');
+          // Ack only after the response is fully built: a failure above leaves the
+          // claim live so the batch redelivers instead of dropping events.
+          try {
+            await manager.delivery.ack(batch.batchId);
+          } catch (error) {
+            manager.delivery.release(batch.batchId);
+            throw error;
+          }
+          return asText(text);
         }
         case 'wait_events': {
           const manager = await bridge.requireManager(conversationId);
@@ -264,7 +273,16 @@ export function createServer(bridge: BridgeManager) {
             remaining > 0 ? `${remaining} more observation(s) pending; call read_events or wait_events again.` : undefined,
           ];
           if (notices.length) lines.push('Notices:', ...notices);
-          return asText(lines.filter(Boolean).join('\n'));
+          const text = lines.filter(Boolean).join('\n');
+          // Ack only after the response is fully built: a failure above leaves the
+          // claim live so the batch redelivers instead of dropping events.
+          try {
+            await manager.delivery.ack(batch.batchId);
+          } catch (error) {
+            manager.delivery.release(batch.batchId);
+            throw error;
+          }
+          return asText(text);
         }
         case 'reload_config': {
           return asText(await bridge.reload(conversationId));

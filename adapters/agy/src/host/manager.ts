@@ -5,6 +5,7 @@ import {createHash, randomUUID} from 'node:crypto';
 import {closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
+import {z} from 'zod';
 import {
   createReceiver,
   createTransport,
@@ -14,6 +15,8 @@ import {
   EventsWire,
   readConfig,
   selectDeliveryMode,
+  statePaths,
+  storeDirForSeat,
   type DeliveryMode,
   type EventsConfig,
   type Observation,
@@ -278,9 +281,12 @@ export class ConversationWatchManager {
     }
   }
 
-  private seatStoreFile(dir: string, name: string): string | undefined {
-    // New layout keeps the store under state/; tolerate a flat pre-layout seat.
-    for (const p of [join(dir, 'state', name), join(dir, name)]) {
+  private seatStoreFile(dir: string, name: 'watches.json' | 'cursors.json'): string | undefined {
+    // Canonical v1 paths from core (new layout keeps the store under state/);
+    // tolerate a flat pre-layout seat.
+    const paths = statePaths(storeDirForSeat(dir));
+    const primary = name === 'watches.json' ? paths.watches : paths.cursors;
+    for (const p of [primary, join(dir, name)]) {
       try {
         if (statSync(p).isFile()) return p;
       } catch { /* ignore */ }
@@ -314,26 +320,45 @@ export class ConversationWatchManager {
     return mtimeMs;
   }
 
+  private static readonly seatWatchesSchema = z.strictObject({
+    watches: z.array(z.strictObject({
+      server: z.unknown(),
+      name: z.unknown(),
+      arguments: z.unknown(),
+      mode: z.unknown(),
+    }).catchall(z.unknown())).optional(),
+  }).catchall(z.unknown());
+
+  private static readonly seatCursorsSchema = z.strictObject({
+    cursors: z.record(z.string(), z.unknown()).optional(),
+  }).catchall(z.unknown());
+
   private scoreSeatDir(dir: string): {dir: string; sig?: string; progress: number; mtimeMs: number} | null {
     const watchesPath = this.seatStoreFile(dir, 'watches.json');
     if (!watchesPath) return null;
-    let watches: {watches?: Array<{server?: unknown; name?: unknown; arguments?: unknown; mode?: unknown}>};
+    let watchList: Array<{server?: unknown; name?: unknown; arguments?: unknown; mode?: unknown}>;
     try {
-      watches = JSON.parse(readFileSync(watchesPath, 'utf8')) as typeof watches;
+      const parsed = ConversationWatchManager.seatWatchesSchema.safeParse(
+        JSON.parse(readFileSync(watchesPath, 'utf8')));
+      if (!parsed.success) return null;
+      watchList = parsed.data.watches ?? [];
     } catch {
       return null;
     }
-    const ids = (watches.watches ?? []).map(w => canonical([w.server, w.name, w.arguments, w.mode ?? null])).sort();
+    const ids = watchList.map(w => canonical([w.server, w.name, w.arguments, w.mode ?? null])).sort();
     const sig = ids.length ? canonical(ids) : undefined;
     let progress = 0;
     const mtimeMs = this.seatMtimeMs(dir);
     const cursorsPath = this.seatStoreFile(dir, 'cursors.json');
     if (cursorsPath) {
       try {
-        const cursors = JSON.parse(readFileSync(cursorsPath, 'utf8')) as {cursors?: Record<string, unknown>};
-        for (const value of Object.values(cursors.cursors ?? {})) {
-          const seq = typeof value === 'object' && value !== null ? (value as {seq?: unknown}).seq : Number(value);
-          if (typeof seq === 'number' && Number.isFinite(seq)) progress = Math.max(progress, seq);
+        const parsed = ConversationWatchManager.seatCursorsSchema.safeParse(
+          JSON.parse(readFileSync(cursorsPath, 'utf8')));
+        if (parsed.success) {
+          for (const value of Object.values(parsed.data.cursors ?? {})) {
+            const seq = typeof value === 'object' && value !== null ? (value as {seq?: unknown}).seq : Number(value);
+            if (typeof seq === 'number' && Number.isFinite(seq)) progress = Math.max(progress, seq);
+          }
         }
       } catch { /* ignore */ }
     }
@@ -1543,11 +1568,23 @@ export class BridgeManager {
       record.postInvocationContinuations++;
     }
     this.notifyChange();
-    return {
+    const result = {
       batch: batch ? {batchId: batch.batchId, count: batch.events.length, text: batch.text} : null,
       notices,
       continuationsRemaining: Math.max(0, MAX_POST_INVOCATION_CONTINUATIONS - record.postInvocationContinuations),
     };
+    // Ack only after the response is fully built: a failure above leaves the
+    // claim live so the batch redelivers instead of dropping events. The IPC
+    // socket write that follows is outside our control, same as MCP transport.
+    if (batch) {
+      try {
+        await manager.delivery.ack(batch.batchId);
+      } catch (error) {
+        manager.delivery.release(batch.batchId);
+        throw error;
+      }
+    }
+    return result;
   }
 
   async relayNext(

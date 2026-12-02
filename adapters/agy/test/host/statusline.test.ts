@@ -32,6 +32,12 @@ describe('statusline', () => {
     writeFileSync(join(dir, 'status.json'), '{not-json');
     expect(readStatusLine({argv: ['--data-dir', dir]})).toBe('');
 
+    // Valid JSON with the wrong shape fails open instead of throwing.
+    writeFileSync(join(dir, 'status.json'), '[1,2,3]');
+    expect(readStatusLine({argv: ['--data-dir', dir]})).toBe('');
+    writeFileSync(join(dir, 'status.json'), JSON.stringify({version: 'one', watching: 'many'}));
+    expect(readStatusLine({argv: ['--data-dir', dir]})).toBe('');
+
     writeFileSync(join(dir, 'status.json'), JSON.stringify({
       version: 1,
       updatedAt: Date.now(),
