@@ -110,7 +110,7 @@ export {
   type PayloadMode,
 } from "./config.js";
 export { normalizeRequestError } from "./request-error.js";
-export { retryable, retryOperation } from "./retry.js";
+export { retryable, retryOperation, reconnectDelayMs } from "./retry.js";
 export { boundedResponse, defaultResponseLimits, type ResponseLimits } from "./http-limits.js";
 export { streamEvents } from "./stream.js";
 export { EventContract } from "./validation.js";

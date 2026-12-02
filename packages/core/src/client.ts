@@ -33,7 +33,7 @@ function withAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
     );
   });
 }
-import {retryable, retryOperation} from './retry.js';
+import {retryable, retryOperation, reconnectDelayMs} from './retry.js';
 import {clientSettingsSchema, watchOptionsSchema} from './options.js';
 import type {WebhookIdentity} from './webhook-identities.js';
 import type {WebhookReceiverPort} from './webhook.js';
@@ -89,6 +89,7 @@ export type ClientOptions = {
   maxResponseBytes?: number;
   maxTrackedEventIds?: number;
   resumeMaxAgeMs?: number;
+  randomSource?: () => number;
 };
 const clientSchema = clientSettingsSchema.extend({webhookReceiver: z.custom<WebhookReceiverPort>(value => typeof value === 'object' && value !== null && typeof (value as any).start === 'function' && typeof (value as any).register === 'function' && typeof (value as any).close === 'function').optional()});
 type CatalogEntry = EventContract | {descriptor: EventDescriptor; error: EventsClientError; excluded?: boolean};
@@ -371,7 +372,12 @@ export class EventsClient {
         ? error.cause : error;
       let rediscovered = false;
       let rediscoveryPending = false;
+      // Consecutive streams without progress: the reconnect pause escalates
+      // instead of restarting a fresh budget every lap (core review C12).
+      let failures = 0;
+      const random = this.settings.randomSource ?? Math.random;
       while (!signal.aborted) {
+        let progressed = false;
         await retryOperation(async () => {
           if (rediscoveryPending) {
             await rediscover();
@@ -386,6 +392,7 @@ export class EventsClient {
             healthy = now - firstProgressAt >= this.settings.heartbeatMs * 2;
             if (healthy) rediscovered = false;
             currentStatus = 'active';
+            progressed = true;
           };
           try {
             await streamEvents(this.wire, {
@@ -425,7 +432,12 @@ export class EventsClient {
           shouldRetry: error => retryable(error) || needsRediscovery(terminationReason(error)),
         });
         await status('retrying');
-        await delay(Math.random() * this.settings.retryMs, {signal});
+        // Floor + escalating backoff with injected jitter: a flapping stream
+        // waits longer each lap instead of hammering reconnects, and a stream
+        // that delivered resets the budget. The floor is the smaller pacing
+        // setting so fast-test configs stay fast.
+        if (progressed) failures = 0; else failures += 1;
+        await delay(reconnectDelayMs(failures, Math.min(this.settings.pollFloorMs, this.settings.retryMs), random), {signal});
       }
     };
     const webhook = async () => {

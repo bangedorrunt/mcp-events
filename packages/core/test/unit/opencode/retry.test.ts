@@ -104,3 +104,19 @@ describe('retry behavior', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 });
+
+describe('push reconnect pause (core review C12)', () => {
+  it('floors at the base, backs off exponentially, and caps', async () => {
+    const {reconnectDelayMs} = await import('../../../src/retry.ts');
+    const zero = () => 0;
+    expect(reconnectDelayMs(0, 10, zero)).toBe(10);
+    expect(reconnectDelayMs(1, 10, zero)).toBe(10);
+    expect(reconnectDelayMs(3, 10, zero)).toBe(40);
+    expect(reconnectDelayMs(100, 10, zero)).toBe(5120);
+    expect(reconnectDelayMs(100, 10, zero, 100)).toBe(50);
+    const full = () => 0.999999;
+    expect(reconnectDelayMs(0, 10, full)).toBe(10);
+    expect(reconnectDelayMs(2, 10, full)).toBeLessThanOrEqual(40);
+    expect(reconnectDelayMs(2, 10, full)).toBeGreaterThan(10);
+  });
+});

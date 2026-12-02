@@ -65,3 +65,15 @@ export async function retryOperation<T>(operation: () => Promise<T>, options: Re
     });
   }
 }
+
+/**
+ * Inter-reconnect pause for the push loop (core review C12): floor +
+ * exponential backoff with ±50% jitter. failures counts consecutive streams
+ * without progress (reset it when a stream delivers); baseMs is the floor and
+ * the backoff unit; randomness is injectable so tests are deterministic.
+ */
+export function reconnectDelayMs(failures: number, baseMs: number, random: () => number = Math.random, capMs = 30_000): number {
+  const base = Math.max(1, baseMs);
+  const backoff = Math.min(base * 2 ** Math.max(0, Math.min(failures, 10)), capMs);
+  return Math.max(base, backoff * (0.5 + random() * 0.5));
+}

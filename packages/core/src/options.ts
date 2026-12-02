@@ -29,6 +29,9 @@ export const clientSettingsSchema = z.object({
   maxPollBytes: z.number().int().positive().default(256 * 1024),
   maxResponseBytes: z.number().int().positive().default(1024 * 1024),
   maxTrackedEventIds: z.number().int().positive().default(4096),
+  /** Jitter source for the push reconnect pause (core review C12). Defaults
+   * to Math.random; inject a stub in tests for deterministic timing. */
+  randomSource: z.custom<() => number>(value => typeof value === 'function').optional(),
   // Bounded restart replay (SEP-3415 gives maxAgeMs for exactly this): a watch
   // resumed with a saved cursor replays from the cursor but no older than now
   // minus resumeMaxAgeMs, and the server flags skipped backlog as truncated
