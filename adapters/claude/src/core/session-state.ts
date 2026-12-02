@@ -191,14 +191,13 @@ export class SessionState {
       throw new EventsClientError(ErrorCode.InvalidOptions, 'Inbox acknowledgement must be a valid prefix count');
     }
     if (count === 0) return;
-    this.memPending.splice(0, count);
-    if (!this.store || this.persistence === 'degraded') return;
-    try {
-      const pending = this.store.readPending();
-      const ids = pending.items.slice(0, count).map(i => i.id);
-      if (ids.length) await this.store.acknowledgePending(ids);
-      await this.stamp();
-    } catch (error) { this.handleWrite(error); }
+    if (!this.store || this.persistence === 'degraded') {
+      this.memPending.splice(0, count);
+      return;
+    }
+    // Resolve the mem prefix to exact store ids (positional only over mem);
+    // acknowledgeDelivered acks them by id, fenced when a claim covers them.
+    await this.acknowledgeDelivered(this.resolveIds(this.memPending.slice(0, count)));
   }
 
   /** Claim pending items for one delivery attempt. renewDeliveryClaim keeps the
@@ -247,7 +246,7 @@ export class SessionState {
     if (!this.store || this.persistence === 'degraded') return;
     try {
       const claim = (this.store.readPending().inflight ?? []).find(c => c.owner === owner);
-      if (!claim) return;
+      if (!claim) { this.lastRenew.delete(owner); return; }
       // Renew at most every ceiling/3; an expired claim is dead (re-claim
       // picks its items up) so renewing it would only mask the takeover.
       const now = Date.now();
@@ -263,6 +262,13 @@ export class SessionState {
     }
   }
 
+  /** Acknowledge exact items by id. Prefers the fenced path: when a single
+   *  live claim covers every id, acknowledgeClaim drops precisely those items
+   *  under that claim, so a concurrent takeover cannot silently ack or lose
+   *  another bridge's batch. Ids with no live covering claim fall back to
+   *  unfenced acknowledgePending (ids already gone are naturally no-ops);
+   *  that fallback exists only until acknowledgePending requires claim
+   *  context, at which point every ack must name its claim. */
   async acknowledgeDelivered(itemIds: readonly string[]): Promise<void> {
     await this.initialize();
     const ids = [...new Set(itemIds)];
@@ -280,22 +286,56 @@ export class SessionState {
       return;
     }
     try {
-      const inflight = this.store.readPending().inflight ?? [];
-      const covering = inflight.filter(c => c.itemIds.length > 0 && c.itemIds.every(id => ids.includes(id)));
-      const single = covering.length === 1 ? covering[0] : undefined;
+      const pending = this.store.readPending();
+      const present = new Set(pending.items.map(i => i.id));
+      // Already gone from the store means already acked: idempotent no-op.
+      const toAck = ids.filter(id => present.has(id));
+      if (toAck.length === 0) {
+        this.syncMemFromStore();
+        return;
+      }
+      const live = (pending.inflight ?? []).filter(c => c.itemIds.length > 0 && c.itemIds.every(id => toAck.includes(id)));
+      const single = live.length === 1 ? live[0] : undefined;
       if (single !== undefined) {
-        await this.store.acknowledgeClaim(single.id, {itemIds: ids, owner: single.owner});
+        await this.store.acknowledgeClaim(single.id, {itemIds: toAck, owner: single.owner});
       } else {
-        await this.store.acknowledgePending(ids);
+        await this.store.acknowledgePending(toAck);
       }
       this.syncMemFromStore();
       await this.stamp();
     } catch (error) { this.handleWrite(error); }
   }
 
+  /** Resolve mem inbox items to exact store ids: scoped event ids first,
+   *  then bare observation match, then the legacy wrapped form. Items with no
+   *  store counterpart are skipped (mem-only observations never reach the
+   *  store, and acking them would touch the wrong batch). */
+  private resolveIds(items: readonly InboxItem[]): string[] {
+    if (!this.store) return [];
+    const pending = this.store.readPending().items;
+    const take = new Set(pending.map(i => i.id));
+    const ids: string[] = [];
+    const used = new Set<string>();
+    for (const item of items) {
+      const obs: any = item.observation;
+      const eventId = obs?.type === 'event' ? obs.event?.eventId as string | undefined : undefined;
+      if (typeof eventId === 'string' && eventId) {
+        const id = scopedEventPendingId(item.watch, eventId);
+        if (take.has(id) && !used.has(id)) { ids.push(id); used.add(id); continue; }
+      }
+      const bare = JSON.stringify({watchKey: item.watch, observation: obs});
+      const wrapped = JSON.stringify({watchKey: item.watch, observation: toStored(item)});
+      const found = pending.find(i => !used.has(i.id)
+        && (JSON.stringify({watchKey: i.watchKey, observation: i.observation}) === bare
+          || JSON.stringify({watchKey: i.watchKey, observation: i.observation}) === wrapped));
+      if (found) { ids.push(found.id); used.add(found.id); }
+    }
+    return ids;
+  }
+
   /** Drop precisely these inbox items (a fold-computed prefix/window), resolved
-   *  to exact store ids: events by event id, others by watchKey + observation
-   *  match. Crash windows replay at most the in-flight batch, never cursor 0. */
+   *  to exact store ids. Crash windows replay at most the in-flight batch,
+   *  never cursor 0. */
   async acknowledgeDropped(items: readonly InboxItem[]): Promise<void> {
     await this.initialize();
     if (!items.length) return;
@@ -337,26 +377,7 @@ export class SessionState {
       return;
     }
     try {
-      const pending = this.store.readPending().items;
-      const take = new Set(pending.map(i => i.id));
-      const ids: string[] = [];
-      const used = new Set<string>();
-      for (const item of items) {
-        const obs: any = item.observation;
-        const eventId = obs?.type === 'event' ? obs.event?.eventId as string | undefined : undefined;
-        if (typeof eventId === 'string' && eventId) {
-          const id = scopedEventPendingId(item.watch, eventId);
-          if (take.has(id) && !used.has(id)) { ids.push(id); used.add(id); continue; }
-          // Fall through to observation match for legacy wrapped items.
-        }
-        const bare = JSON.stringify({watchKey: item.watch, observation: obs});
-        const wrapped = JSON.stringify({watchKey: item.watch, observation: toStored(item)});
-        const found = pending.find(i => !used.has(i.id)
-          && (JSON.stringify({watchKey: i.watchKey, observation: i.observation}) === bare
-            || JSON.stringify({watchKey: i.watchKey, observation: i.observation}) === wrapped));
-        if (found) { ids.push(found.id); used.add(found.id); }
-      }
-      await this.acknowledgeDelivered(ids);
+      await this.acknowledgeDelivered(this.resolveIds(items));
     } catch (error) { this.handleWrite(error); }
   }
 
@@ -370,6 +391,7 @@ export class SessionState {
     // Memory leases free immediately; a live store claim is dropped so its
     // items become claimable again at once instead of at the ceiling.
     this.memLeases.delete(owner);
+    this.lastRenew.delete(owner);
     if (!this.store || this.persistence === 'degraded') return;
     try {
       const inflight = this.store.readPending().inflight ?? [];
