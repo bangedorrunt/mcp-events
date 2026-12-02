@@ -9,6 +9,8 @@ export type Batch = {
   text: string;
   /** Durable core pending ids backing this batch (internal). */
   coreIds: readonly string[];
+  /** Fenced core claims backing this batch: claim id + the batch's item subset. */
+  claims: readonly {claimId: string; itemIds: readonly string[]}[];
 };
 
 export type DeliveryOptions = {
@@ -46,9 +48,16 @@ function batchPrefix(queued: readonly ClaimedInboxItem[], maxItems = MAX_BATCH_I
   return queued.slice(0, count);
 }
 
-function zipClaimed(batch: Batch): ClaimedInboxItem[] {
-  return batch.events.map((event, i) => ({...event, id: batch.coreIds[i]!}));
+function zipClaimed(batch: Batch): HeldItem[] {
+  const claimOf = new Map<string, string>();
+  for (const {claimId, itemIds} of batch.claims) {
+    for (const id of itemIds) claimOf.set(id, claimId);
+  }
+  return batch.events.map((event, i) => ({...event, id: batch.coreIds[i]!, claimId: claimOf.get(batch.coreIds[i]!) ?? ''}));
 }
+
+/** A claimed inbox item tagged with the core claim id that covers it. */
+export type HeldItem = ClaimedInboxItem & {claimId: string};
 
 function itemKey(item: InboxItem, index: number): unknown {
   if (item.observation.type === 'event') {
@@ -97,7 +106,7 @@ export class Delivery {
   private readonly onChange?: () => void;
   private readonly owner: string;
   private readonly claimCeilingMs: number;
-  private held: ClaimedInboxItem[] = [];
+  private held: HeldItem[] = [];
   private offered?: Batch;
   private readonly claimed = new Map<string, Batch>();
   private readonly waiters = new Set<() => void>();
@@ -169,14 +178,21 @@ export class Delivery {
     });
   }
 
-  private buildBatch(events: readonly InboxItem[], coreIds: readonly string[], rawCount: number): Batch {
-    const batchId = computeBatchId(this.scope, events);
+  private buildBatch(taken: HeldItem[], rawCount: number): Batch {
+    const batchId = computeBatchId(this.scope, taken);
+    const byClaim = new Map<string, string[]>();
+    for (const item of taken) {
+      const list = byClaim.get(item.claimId);
+      if (list) list.push(item.id);
+      else byClaim.set(item.claimId, [item.id]);
+    }
     return {
       batchId,
       count: rawCount,
-      events,
-      text: renderBatch(events, batchId, this.resolvePayload),
-      coreIds,
+      events: taken,
+      text: renderBatch(taken, batchId, this.resolvePayload),
+      coreIds: taken.map(item => item.id),
+      claims: [...byClaim].map(([claimId, itemIds]) => ({claimId, itemIds})),
     };
   }
 
@@ -185,24 +201,36 @@ export class Delivery {
    * `cap` unclaimed pending items. Status-only items are dropped immediately. The
    * served prefix is byte-trimmed; leftovers stay held (still core-claimed) for the
    * next drain. Status-only rounds loop until events arrive or nothing remains.
+   *
+   * Held items are served only while their core claim is still live and ours: each
+   * backing claim is probed with a fenced renew, so items a successor claimed are
+   * dropped instead of double-delivered. Renewal extends the claims we still own.
    */
   private async claimHead(cap: number): Promise<Batch | undefined> {
     let droppedStatus = 0;
     for (;;) {
       if (this.held.length > 0) {
-        // Drop held items our live claim no longer covers (expired and possibly
-        // re-claimed elsewhere); serving them would double-deliver.
-        const live = new Set(await this.state.claimedIds(this.owner, this.claimCeilingMs));
+        const live = new Set<string>();
+        for (const held of this.held) {
+          if (live.has(held.claimId)) continue;
+          try {
+            await this.state.renewClaim(this.owner, held.claimId);
+            live.add(held.claimId);
+          } catch { /* stale, foreign, or unknown: dropped below */ }
+        }
         const before = this.held.length;
-        this.held = this.held.filter(item => live.has(item.id));
+        this.held = this.held.filter(item => live.has(item.claimId));
         if (this.held.length === 0 && before > 0) continue;
       }
       if (this.held.length === 0) {
-        const fresh = await this.state.claimItems(this.owner, cap, this.claimCeilingMs);
+        const {items: fresh, claimId} = await this.state.claimItems(this.owner, cap, this.claimCeilingMs);
         if (!fresh.length) return undefined;
+        if (claimId === undefined) throw new Error('MCP Events claim lost its id; retry delivery');
         const statusIds = fresh.filter(({observation}) => observation.type === 'status').map(item => item.id);
-        if (statusIds.length) await this.state.acknowledgeItems(statusIds);
-        this.held.push(...fresh.filter(({observation}) => observation.type !== 'status'));
+        if (statusIds.length) await this.state.acknowledgeClaim(claimId, statusIds, this.owner);
+        this.held.push(...fresh
+          .filter(({observation}) => observation.type !== 'status')
+          .map(item => ({...item, claimId})));
         droppedStatus += statusIds.length;
         if (!this.held.length) continue;
       }
@@ -215,21 +243,30 @@ export class Delivery {
       }
       const taken = this.held.slice(0, take);
       this.held = this.held.slice(take);
-      return this.buildBatch(taken, taken.map(item => item.id), taken.length + droppedStatus);
+      return this.buildBatch(taken, taken.length + droppedStatus);
     }
   }
 
   /**
    * Offers the head batch without removing it; the caller acks after the host
-   * takes it. A memoized offered batch is re-served only while its core claim is
-   * still live; a lapsed claim is dropped so a bridge that took over never gets
-   * a duplicate delivery from us. Renewal covers the whole offer-to-ack hold.
+   * takes it. A memoized offered batch is re-served only while every backing
+   * core claim is still live and ours (fenced renew probe); a lapsed claim is
+   * dropped so a bridge that took over never gets a duplicate delivery from us.
+   * Renewal covers the whole offer-to-ack hold.
    */
   async offerHead(): Promise<Batch | undefined> {
     return this.serialize(async () => {
       if (this.offered) {
-        const live = new Set(await this.state.claimedIds(this.owner, this.claimCeilingMs));
-        if (this.offered.coreIds.every(id => live.has(id))) return this.offered;
+        let live = true;
+        for (const {claimId} of this.offered.claims) {
+          try {
+            await this.state.renewClaim(this.owner, claimId);
+          } catch {
+            live = false;
+            break;
+          }
+        }
+        if (live) return this.offered;
         this.offered = undefined;
       }
       const batch = await this.claimHead(MAX_BATCH_ITEMS);
@@ -247,7 +284,9 @@ export class Delivery {
   /**
    * Keeps the owner's claims alive while a batch is offered, claimed, or held.
    * Without this a relay holding a batch past the claim ceiling would let another
-   * bridge claim and deliver the same items.
+   * bridge claim and deliver the same items. Each outstanding claim is renewed
+   * fenced: a batch whose claim died under us is dropped so it is never served
+   * or acked again.
    */
   private updateRenewal(): void {
     const outstanding = this.offered !== undefined || this.claimed.size > 0;
@@ -261,11 +300,36 @@ export class Delivery {
     if (this.renewalTimer !== undefined) return;
     const intervalMs = Math.max(10, Math.min(Math.floor(this.claimCeilingMs / 3), 30_000));
     this.renewalTimer = setInterval(() => {
-      void this.state.renewOwner(this.owner).catch(() => {});
+      void this.renewOutstanding().catch(() => {});
     }, intervalMs);
     if (typeof this.renewalTimer === 'object' && 'unref' in this.renewalTimer) {
       (this.renewalTimer as unknown as {unref(): void}).unref();
     }
+  }
+
+  /** Fenced renew of every outstanding claim; drops batches whose claim died. */
+  private async renewOutstanding(): Promise<void> {
+    const batches = [...(this.offered ? [this.offered] : []), ...this.claimed.values()];
+    for (const batch of batches) {
+      for (const {claimId} of batch.claims) {
+        try {
+          await this.state.renewClaim(this.owner, claimId);
+        } catch {
+          this.dropClaim(claimId);
+        }
+      }
+    }
+  }
+
+  /** Forget every memory batch backed by `claimId`: the items are no longer ours. */
+  private dropClaim(claimId: string): void {
+    if (this.offered?.claims.some(c => c.claimId === claimId)) this.offered = undefined;
+    for (const [id, batch] of this.claimed) {
+      if (batch.claims.some(c => c.claimId === claimId)) this.claimed.delete(id);
+    }
+    this.held = this.held.filter(item => item.claimId !== claimId);
+    this.updateRenewal();
+    this.onChange?.();
   }
 
   /** Moves the offered batch to `claimed`. Removal happens in `ack`. */
@@ -279,12 +343,22 @@ export class Delivery {
     return true;
   }
 
-  /** Completes delivery of an `offered` or `claimed` batch (`done`). */
+  /** Completes delivery of an `offered` or `claimed` batch (`done`). Acks each
+   * backing claim fenced: a stale, foreign, or unknown claim throws instead of
+   * acking items a successor owns. The memory batch is dropped either way. */
   async ack(batchId: string): Promise<boolean> {
     this.claim(batchId);
     const done = this.claimed.get(batchId);
     if (!done) return false;
-    await this.state.acknowledgeItems(done.coreIds);
+    try {
+      for (const {claimId, itemIds} of done.claims) {
+        await this.state.acknowledgeClaim(claimId, itemIds, this.owner);
+      }
+    } catch (error) {
+      this.claimed.delete(batchId);
+      this.updateRenewal();
+      throw error;
+    }
     this.claimed.delete(batchId);
     this.updateRenewal();
     this.schedule();
@@ -292,14 +366,26 @@ export class Delivery {
   }
 
   /**
-   * Release an `offered` batch in place or forget a `claimed` batch. Forgotten items
-   * stay core-claimed and are served again from the held list (prompt same-process
-   * retry); if the claim lapses they redeliver through the host-ack window.
+   * Release an `offered` batch in place or forget a `claimed` batch. Forgotten
+   * items return to the held list for a prompt same-process retry, and their
+   * core claims are released so other bridges can take them immediately. The
+   * next serve probes the claims fenced: released or superseded items are
+   * dropped and re-claimed instead of double-delivered.
    */
   release(batchId: string): boolean {
+    const forget = (batch: Batch): void => {
+      const seen = new Set<string>();
+      for (const {claimId} of batch.claims) {
+        if (seen.has(claimId)) continue;
+        seen.add(claimId);
+        void this.state.releaseClaim(claimId).catch(() => {});
+      }
+      this.held.push(...zipClaimed(batch));
+    };
     if (this.offered?.batchId === batchId) {
-      this.held.push(...zipClaimed(this.offered));
+      const batch = this.offered;
       this.offered = undefined;
+      forget(batch);
       this.updateRenewal();
       this.schedule();
       return true;
@@ -307,7 +393,7 @@ export class Delivery {
     const batch = this.claimed.get(batchId);
     if (!batch) return false;
     this.claimed.delete(batchId);
-    this.held.push(...zipClaimed(batch));
+    forget(batch);
     this.updateRenewal();
     this.schedule();
     return true;

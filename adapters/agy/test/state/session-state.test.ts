@@ -128,8 +128,9 @@ describe('SessionState on core StateStore', () => {
     expect(restored.configuredOverrides).toEqual({'cfg-1': 'w1'});
 
     const claimed = await restored.claimItems('test-owner', 1);
-    expect(claimed).toHaveLength(1);
-    await restored.acknowledgeItems(claimed.map(i => i.id));
+    expect(claimed.items).toHaveLength(1);
+    expect(claimed.claimId).toBeDefined();
+    await restored.acknowledgeClaim(claimed.claimId!, claimed.items.map(i => i.id), 'test-owner');
     expect(restored.size).toBe(2);
   });
 
@@ -144,13 +145,15 @@ describe('SessionState on core StateStore', () => {
     await second.initialize();
 
     const claimedA = await first.claimItems('owner-a', 10);
-    expect(claimedA.map(i => i.id)).toHaveLength(2);
+    expect(claimedA.items.map(i => i.id)).toHaveLength(2);
+    expect(claimedA.claimId).toBeDefined();
     const claimedB = await second.claimItems('owner-b', 10);
-    expect(claimedB).toHaveLength(0);
+    expect(claimedB.items).toHaveLength(0);
+    expect(claimedB.claimId).toBeUndefined();
 
-    await first.acknowledgeItems(claimedA.map(i => i.id));
+    await first.acknowledgeClaim(claimedA.claimId!, claimedA.items.map(i => i.id), 'owner-a');
     const claimedC = await second.claimItems('owner-b', 10);
-    expect(claimedC).toHaveLength(0);
+    expect(claimedC.items).toHaveLength(0);
     expect(second.size).toBe(0);
   });
 
@@ -160,17 +163,46 @@ describe('SessionState on core StateStore', () => {
     await state.initialize();
     for (let i = 0; i < 5; i++) await state.accept(makeEventItem(`s-${i}`));
     const claimed = await state.claimItems('test-owner', 10);
-    expect(claimed.map(i => i.observation.type === 'event' && i.observation.event.eventId)).toEqual([
+    expect(claimed.items.map(i => i.observation.type === 'event' && i.observation.event.eventId)).toEqual([
       's-0', 's-1', 's-2', 's-3', 's-4',
     ]);
     // Drop the middle two by id; order in the store is unchanged otherwise.
-    const drop = new Set([claimed[1]!.id, claimed[2]!.id]);
-    await state.acknowledgeItems([...drop]);
+    const drop = [claimed.items[1]!.id, claimed.items[2]!.id];
+    await state.acknowledgeClaim(claimed.claimId!, drop, 'test-owner');
     const reloaded = new SessionState(dir);
     await reloaded.initialize();
     expect(reloaded.snapshot().map(item => item.observation.type === 'event' ? item.observation.event.eventId : '')).toEqual([
       's-0', 's-3', 's-4',
     ]);
+  });
+
+  it('fenced ack rejects a foreign owner and a stale claim without dropping items', async () => {
+    const dir = join(tempDir(), 'seat');
+    const first = new SessionState(dir);
+    await first.initialize();
+    await first.accept(makeEventItem('x'));
+
+    const second = new SessionState(dir);
+    await second.initialize();
+
+    const claimed = await first.claimItems('owner-a', 10);
+    expect(claimed.claimId).toBeDefined();
+    // Foreign owner cannot ack: the claim and its items survive.
+    await expect(first.acknowledgeClaim(claimed.claimId!, claimed.items.map(i => i.id), 'owner-b'))
+      .rejects.toThrow();
+    expect(first.size).toBe(1);
+
+    // Releasing the claim makes the items claimable again without waiting.
+    expect(await first.releaseClaim(claimed.claimId!)).toBe(true);
+    expect(await first.releaseClaim(claimed.claimId!)).toBe(false);
+    const retaken = await second.claimItems('owner-b', 10);
+    expect(retaken.items.map(i => i.id)).toEqual(claimed.items.map(i => i.id));
+    // The released claim id no longer acks.
+    await expect(first.acknowledgeClaim(claimed.claimId!, claimed.items.map(i => i.id), 'owner-a'))
+      .rejects.toThrow();
+    // The new owner acks cleanly.
+    await second.acknowledgeClaim(retaken.claimId!, retaken.items.map(i => i.id), 'owner-b');
+    expect(second.size).toBe(0);
   });
 
   it('leaves legacy per-conversation files alone (core owns migration)', async () => {

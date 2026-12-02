@@ -146,7 +146,8 @@ describe('dedupe-scoped: agy', () => {
     const state = new AgySessionState(tempDir('mcp-events-conf-agy-'));
     await state.accept({server: 's1', watch: 'wk1', observation: evt('e1')});
     const claimed = await state.claimItems('dedupe-test', 10);
-    await state.acknowledgeItems(claimed.map(i => i.id));
+    expect(claimed.claimId).toBeDefined();
+    await state.acknowledgeClaim(claimed.claimId!, claimed.items.map(i => i.id), 'dedupe-test');
     await state.accept({server: 's2', watch: 'wk2', observation: evt('e1')});
     expect(state.snapshot().map(i => i.watch)).toEqual(['wk2']);
   });

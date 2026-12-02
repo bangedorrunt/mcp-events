@@ -206,16 +206,16 @@ export class SessionState {
     'EACCES', 'EPERM', 'EROFS', 'ENOSPC', 'EBUSY', 'ENOTEMPTY', 'EEXIST', 'ENOENT', 'EIO',
   ]);
 
-  private async mutate(fn: (store: StateStore) => Promise<void>): Promise<void> {
+  private async mutate<T>(fn: (store: StateStore) => Promise<T>): Promise<T | undefined> {
     try {
-      await fn(this.requireStore());
-      return;
+      return await fn(this.requireStore());
     } catch (error) {
       const wrapped = SessionState.toWriteError(error);
       if (!wrapped) throw error;
       await this.degrade(wrapped, 'write');
     }
-    try { await fn(this.requireStore()); } catch { /* degraded fallback also failed; drop */ }
+    try { return await fn(this.requireStore()); } catch { /* degraded fallback also failed; drop */ }
+    return undefined;
   }
 
   /** Core usually wraps IO failures, but lock/file syscalls can surface raw system errors. */
@@ -321,47 +321,52 @@ export class SessionState {
     }).then(() => undefined));
   }
 
-  async acknowledgeItems(ids: readonly string[]): Promise<void> {
-    await this.initialize();
-    if (ids.length === 0) return;
-    return this.mutate(store => store.acknowledgePending(ids));
-  }
-
   /**
    * Claim up to `max` unclaimed pending items so two bridges on one seat never
-   * deliver the same item. Claims expire via `ceilingMs` (default 60s core-side
-   * is 10 minutes; agy delivery renews long-held claims).
+   * deliver the same item. Returns the core claim id covering the items, so the
+   * caller can renew, release, and ack the exact claim (C2 fencing). Claims
+   * expire via `ceilingMs` (agy delivery renews long-held claims).
    */
-  /** Live core-claimed item ids for `owner` (mirrors core staleness by ceiling). */
-  claimedIds(owner: string, ceilingMs = 60_000): string[] {
-    if (!this.store) return [];
-    const out: string[] = [];
-    const now = Date.now();
-    for (const claim of this.store.readPending().inflight ?? []) {
-      if (claim.owner !== owner) continue;
-      const age = now - Date.parse(claim.claimedAt);
-      if (!Number.isFinite(age) || age <= ceilingMs) out.push(...claim.itemIds);
-    }
-    return out;
-  }
-
-  async claimItems(owner: string, max: number, ceilingMs = 60_000): Promise<ClaimedInboxItem[]> {
+  async claimItems(owner: string, max: number, ceilingMs = 60_000): Promise<{items: ClaimedInboxItem[]; claimId: string | undefined}> {
     await this.initialize();
     try {
-      const claimed = await this.requireStore().claimPending({owner, max: Math.max(1, Math.floor(max)), ceilingMs});
-      return claimed.map(toClaimedItem);
+      const claimed = await this.mutate(async store => {
+        const items = await store.claimPending({owner, max: Math.max(1, Math.floor(max)), ceilingMs});
+        return {items: items.map(toClaimedItem), claimId: SessionState.claimForItems(store, owner, items)};
+      });
+      return claimed ?? {items: [], claimId: undefined};
     } catch (error) {
       if (!(error instanceof EventsClientError)) throw error;
       if (error.code !== ErrorCode.StateWriteFailed) throw error;
       await this.degrade(error, 'write');
-      return [];
+      return {items: [], claimId: undefined};
     }
   }
 
-  async renewOwner(owner: string): Promise<void> {
+  /** Find the live core claim owned by `owner` covering exactly these items. */
+  private static claimForItems(store: StateStore, owner: string, items: PendingItemV1[]): string | undefined {
+    if (items.length === 0) return undefined;
+    const ids = items.map(i => i.id);
+    return (store.readPending().inflight ?? [])
+      .find(c => c.owner === owner && ids.every(id => c.itemIds.includes(id)))?.id;
+  }
+
+  /** Fenced renew of one owned claim; throws when it is unknown, stale, or foreign. */
+  async renewClaim(owner: string, claimId: string): Promise<void> {
     await this.initialize();
-    if (!this.store) return;
-    try { await this.store.renewClaim(owner); } catch { /* best effort */ }
+    return this.mutate(store => store.renewClaim(owner, claimId).then(() => undefined));
+  }
+
+  /** Drop one claim without dropping its items (e.g. failed host send). */
+  async releaseClaim(claimId: string): Promise<boolean> {
+    await this.initialize();
+    return (await this.mutate(store => store.releaseClaim(claimId))) ?? false;
+  }
+
+  /** Ack exactly the items of one live, owned claim; throws when the claim is unknown, stale, foreign, or does not cover an item. */
+  async acknowledgeClaim(claimId: string, itemIds: readonly string[], owner: string): Promise<void> {
+    await this.initialize();
+    return this.mutate(store => store.acknowledgeClaim(claimId, {itemIds, owner}).then(() => undefined));
   }
 
   getCursor(key: string): string | null {

@@ -75,21 +75,18 @@ describe('Delivery', () => {
     expect(await delivery.ack(third.batchId)).toBe(false);
   });
 
-  it('lets a second bridge take over after the claim ceiling lapses', async () => {
+  it('a released batch is immediately claimable by another bridge', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
-    const first = new Delivery(state, {scope: 'conv-expire-a', coalesceMs: 10, claimCeilingMs: 200});
-    const second = new Delivery(state, {scope: 'conv-expire-b', coalesceMs: 10, claimCeilingMs: 200});
+    const first = new Delivery(state, {scope: 'conv-release-a', coalesceMs: 10, claimCeilingMs: 300});
+    const second = new Delivery(state, {scope: 'conv-release-b', coalesceMs: 10, claimCeilingMs: 300});
     await state.accept(makeEvent(1));
 
     const offered = (await first.offerForRelay())!;
     expect(offered.events).toHaveLength(1);
     expect(first.release(offered.batchId)).toBe(true);
 
-    // Still claimed: the second bridge cannot take it yet.
-    expect(await second.offerForRelay()).toBeUndefined();
-
-    // After the ceiling lapses the claim is stale; the second bridge takes over once.
-    // Poll with a deadline instead of a fixed sleep so slow CI still passes.
+    // Released claims are claimable again right away: poll with a deadline so
+    // slow CI still passes while the async core release lands.
     let taken = await second.offerForRelay();
     const deadline = Date.now() + 10000;
     while (!taken && Date.now() < deadline) {
@@ -99,6 +96,36 @@ describe('Delivery', () => {
     expect(taken?.events).toHaveLength(1);
     expect(await second.ack(taken!.batchId)).toBe(true);
     expect(state.size).toBe(0);
+    first.close();
+    second.close();
+  }, 30000);
+
+  it('an unreleased batch waits for the claim ceiling before another bridge takes it', async () => {
+    const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
+    const first = new Delivery(state, {scope: 'conv-expire-a', coalesceMs: 10, claimCeilingMs: 300});
+    const second = new Delivery(state, {scope: 'conv-expire-b', coalesceMs: 10, claimCeilingMs: 300});
+    await state.accept(makeEvent(2));
+
+    const offered = (await first.offerForRelay())!;
+    expect(offered.events).toHaveLength(1);
+    // Without release the second bridge cannot take the batch yet.
+    expect(await second.offerForRelay()).toBeUndefined();
+
+    // Freeze renewal so the claim lapses; the second bridge takes over once.
+    const timer = (first as unknown as {renewalTimer?: unknown}).renewalTimer;
+    if (timer !== undefined) clearInterval(timer as NodeJS.Timeout);
+    (first as unknown as {renewalTimer?: unknown}).renewalTimer = undefined;
+    let retaken = await second.offerForRelay();
+    const deadline = Date.now() + 10000;
+    while (!retaken && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      retaken = await second.offerForRelay();
+    }
+    expect(retaken?.events).toHaveLength(1);
+    expect(await second.ack(retaken!.batchId)).toBe(true);
+    expect(state.size).toBe(0);
+    first.close();
+    second.close();
   }, 30000);
 
   it('renews a held offer past the claim ceiling so no second bridge can take it', async () => {
@@ -276,8 +303,9 @@ describe('Delivery', () => {
     expect(state.size).toBe(1);
 
     // Freeze renewal so the claim lapses; the next drain re-serves the batch.
-    // (A single drain after the lapse: polling would restart renewal via the
-    // still-held memory claim and keep the core claim live.)
+    // A single drain after the lapse (not a poll): every drain restarts the
+    // renewal countdown while the memory claim is still held, so polling
+    // would keep the core claim live forever.
     const timer = (delivery as unknown as {renewalTimer?: unknown}).renewalTimer;
     if (timer !== undefined) clearInterval(timer as NodeJS.Timeout);
     (delivery as unknown as {renewalTimer?: unknown}).renewalTimer = undefined;
