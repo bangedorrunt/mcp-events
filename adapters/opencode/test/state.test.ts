@@ -38,12 +38,12 @@ describe("WatchStore (core-backed)", () => {
       const key = watchStateKey(dir, "watch-a")
       const store = await WatchStore.create(storage(), key, "/project", definition(), {}, dir)
       await store.accept(event())
-      const layout = JSON.parse(readFileSync(join(dir, "layout.json"), "utf8"))
+      const layout = JSON.parse(readFileSync(join(dir, "state", "layout.json"), "utf8"))
       expect(layout.v).toBe(1)
       expect(layout.adapter).toBe("opencode")
-      const watches = JSON.parse(readFileSync(join(dir, "watches.json"), "utf8"))
+      const watches = JSON.parse(readFileSync(join(dir, "state", "watches.json"), "utf8"))
       expect(watches.watches[0].name).toBe("weather.alert")
-      const pending = JSON.parse(readFileSync(join(dir, "pending.json"), "utf8"))
+      const pending = JSON.parse(readFileSync(join(dir, "state", "pending.json"), "utf8"))
       expect(pending.items).toHaveLength(1)
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
@@ -156,7 +156,7 @@ describe("WatchStore (core-backed)", () => {
     try {
       setLoadMarker({ package: "opencode-mcp-events", version: "0.0.0-test", rev: "deadbeef" })
       await WatchStore.create(storage(), watchStateKey(dir, "watch-a"), "/project", definition(), {}, dir)
-      const marker = JSON.parse(readFileSync(join(dir, "load-marker.json"), "utf8"))
+      const marker = JSON.parse(readFileSync(join(dir, "state", "load-marker.json"), "utf8"))
       expect(marker.adapter).toBe("opencode")
       expect(marker.package).toBe("opencode-mcp-events")
     } finally { rmSync(dir, { recursive: true, force: true }) }

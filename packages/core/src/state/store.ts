@@ -6,13 +6,14 @@ import type {
   WatchRecordV1, WatchesFileV1, WebhooksFileV1,
 } from './types.js';
 import {DEFAULT_STATE_LIMITS} from './types.js';
-import {ensureStateDir, readJsonFile, statePaths, writeJsonFileAtomic} from './fs.js';
+import {ensureStateDir, readJsonFile, statePaths, storeDirForSeat, writeJsonFileAtomic} from './fs.js';
 import {acquireStateLock, pidAlive, type LockOptions} from './lock.js';
 import {createSeenSet, type SeenSet} from './seen.js';
 import {migrateLegacyState} from '../compat/migrate.js';
 
 export interface OpenStateStoreOptions {
-  stateDir: string;
+  /** Seat dir. Core places the store itself at <seatDir>/state/ (storeDirForSeat). */
+  seatDir: string;
   adapter: AdapterId;
   limits?: Partial<StateLimits>;
   lock?: LockOptions;
@@ -21,6 +22,7 @@ export interface OpenStateStoreOptions {
 }
 
 export interface StateStore {
+  readonly seatDir: string;
   readonly stateDir: string;
   readonly adapter: AdapterId;
   initialize(): Promise<void>;
@@ -163,6 +165,7 @@ function pendingSizeBytes(items: PendingItemV1[]): number {
 }
 
 class StateStoreImpl implements StateStore {
+  readonly seatDir: string;
   readonly stateDir: string;
   readonly adapter: AdapterId;
   private readonly paths;
@@ -179,9 +182,10 @@ class StateStoreImpl implements StateStore {
   private nextSeq = 0;
 
   constructor(opts: OpenStateStoreOptions) {
-    this.stateDir = opts.stateDir;
+    this.seatDir = opts.seatDir;
+    this.stateDir = storeDirForSeat(opts.seatDir);
     this.adapter = opts.adapter;
-    this.paths = statePaths(opts.stateDir);
+    this.paths = statePaths(this.stateDir);
     this.limits = {...DEFAULT_STATE_LIMITS, ...opts.limits};
     this.lockOpts = opts.lock ?? {};
     this.now = opts.now ?? (() => new Date());
@@ -225,7 +229,7 @@ class StateStoreImpl implements StateStore {
 
   async initialize(): Promise<void> {
     ensureStateDir(this.stateDir);
-    await migrateLegacyState({stateDir: this.stateDir, adapter: this.adapter, now: this.now});
+    await migrateLegacyState({seatDir: this.seatDir, adapter: this.adapter, now: this.now});
     await this.withLock(() => {
       const existing = readJsonFile(this.paths.layout, {parse: asLayout});
       if (!existing) {

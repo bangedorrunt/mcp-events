@@ -5,7 +5,7 @@ import {fork} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {dirname} from 'node:path';
 import {describe, expect, it, afterEach} from 'vitest';
-import {openStateStore, createSeenSet, acquireStateLock, statePaths} from '../../src/index.js';
+import {openStateStore, createSeenSet, acquireStateLock, statePaths, storeDirForSeat} from '../../src/index.js';
 
 const dirs: string[] = [];
 function tempDir() {
@@ -81,14 +81,14 @@ describe('state lock', () => {
 
   it('restart is immediate after a kill leaves an empty lock file', async () => {
     const dir = tempDir();
-    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
     await store.initialize();
     // Simulate SIGKILL between lock create and owner-record write: atomic
     // creation (temp + link) means new code never leaves this state, but a
     // legacy half-written lock must not stall restart to the stale horizon.
-    writeFileSync(statePaths(dir).lock, '');
+    writeFileSync(statePaths(storeDirForSeat(dir)).lock, '');
     const t0 = Date.now();
-    const restarted = openStateStore({stateDir: dir, adapter: 'pi'});
+    const restarted = openStateStore({seatDir: dir, adapter: 'pi'});
     await restarted.initialize();
     expect(Date.now() - t0).toBeLessThan(10_000);
   });
@@ -97,7 +97,7 @@ describe('state lock', () => {
 describe('StateStore', () => {
   it('initializes layout and canonical files', async () => {
     const dir = tempDir();
-    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
     await store.initialize();
     const layout = store.readLayout();
     expect(layout?.v).toBe(1);
@@ -109,7 +109,7 @@ describe('StateStore', () => {
 
   it('storeBeforeAck is durable and dedupes by seen', async () => {
     const dir = tempDir();
-    const store = openStateStore({stateDir: dir, adapter: 'agy'});
+    const store = openStateStore({seatDir: dir, adapter: 'agy'});
     await store.initialize();
     const r1 = await store.storeBeforeAck({
       watchKey: 'w1',
@@ -119,7 +119,7 @@ describe('StateStore', () => {
     });
     expect(r1).toEqual({accepted: true, duplicate: false, itemId: 'event:["w1","e1"]'});
     // persisted on disk
-    const paths = statePaths(dir);
+    const paths = statePaths(storeDirForSeat(dir));
     const seen = JSON.parse(readFileSync(paths.seen, 'utf8'));
     expect(seen.ids).toContain('["w1","e1"]');
     expect(seen.ids).not.toContain('e1');
@@ -141,14 +141,14 @@ describe('StateStore', () => {
 
   it('crash between store and ack leaves durable pending/seen/cursor', async () => {
     const dir = tempDir();
-    const store = openStateStore({stateDir: dir, adapter: 'opencode'});
+    const store = openStateStore({seatDir: dir, adapter: 'opencode'});
     await store.initialize();
     await store.storeBeforeAck({
       watchKey: 'w1', seenEventId: 'e1', cursor: 'c1',
       observation: {type: 'event', event: {eventId: 'e1', name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}},
     });
     // simulate crash: no acknowledge, open new store
-    const store2 = openStateStore({stateDir: dir, adapter: 'opencode'});
+    const store2 = openStateStore({seatDir: dir, adapter: 'opencode'});
     await store2.initialize();
     expect(store2.hasDelivered('e1')).toBe(true);
     expect(store2.getCursor('w1')).toBe('c1');
@@ -163,7 +163,7 @@ describe('StateStore', () => {
 
   it('two processes on one seat dir: exactly one non-duplicate storeBeforeAck', async () => {
     const dir = tempDir();
-    const store = openStateStore({stateDir: dir, adapter: 'agy'});
+    const store = openStateStore({seatDir: dir, adapter: 'agy'});
     await store.initialize();
     const worker = join(dirname(fileURLToPath(import.meta.url)), 'two-process-worker.mjs');
     const run = (id: string) => new Promise<any>((resolve, reject) => {
@@ -181,7 +181,7 @@ describe('StateStore', () => {
     const results = [a, b];
     expect(results.filter(r => r.accepted && !r.duplicate)).toHaveLength(1);
     expect(results.filter(r => r.duplicate)).toHaveLength(1);
-    const final = openStateStore({stateDir: dir, adapter: 'agy'});
+    const final = openStateStore({seatDir: dir, adapter: 'agy'});
     await final.initialize();
     expect(final.hasDelivered('e1')).toBe(true);
     expect(final.readPending().items.filter(i => i.id === 'event:["w1","e1"]')).toHaveLength(1);
@@ -189,10 +189,10 @@ describe('StateStore', () => {
 
   it('crash between seen and cursor writes: restart+ack gives cursor == item.cursor', async () => {
     const dir = tempDir();
-    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
     await store.initialize();
     // simulate: seen+pending persisted with prevCursor/cursor, but cursor file not advanced
-    const paths = statePaths(dir);
+    const paths = statePaths(storeDirForSeat(dir));
     writeFileSync(paths.seen, JSON.stringify({v:1,max:8192,ids:['e1']})+'\n');
     writeFileSync(paths.pending, JSON.stringify({v:1,nextSeq:1,items:[{
       id:'event:["w1","e1"]', watchKey:'w1',
@@ -200,7 +200,7 @@ describe('StateStore', () => {
       enqueuedAt:'2026-01-01T00:00:00Z', seq:0, cursor:'c1'
     }]})+'\n');
     writeFileSync(paths.cursors, JSON.stringify({v:1,cursors:{}})+'\n');
-    const restarted = openStateStore({stateDir: dir, adapter: 'pi'});
+    const restarted = openStateStore({seatDir: dir, adapter: 'pi'});
     await restarted.initialize();
     expect(restarted.getCursor('w1')).toBe('c1');
     await restarted.acknowledgePending(['event:["w1","e1"]']);
@@ -209,7 +209,7 @@ describe('StateStore', () => {
 
   it('two pending items acked out of order never move cursor back', async () => {
     const dir = tempDir();
-    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
     await store.initialize();
     await store.storeBeforeAck({
       watchKey:'w1', seenEventId:'e1', cursor:'c1',
@@ -229,9 +229,9 @@ describe('StateStore', () => {
 
   it('out-of-order ack after crash window never strands or rewinds cursor', async () => {
     const dir = tempDir();
-    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
     await store.initialize();
-    const paths = statePaths(dir);
+    const paths = statePaths(storeDirForSeat(dir));
     // crash window: seen+pending persisted, cursor writes lagged (cursors still at seq0/c1)
     writeFileSync(paths.seen, JSON.stringify({v:1,max:8192,ids:['e1','e2','e3']})+'\n');
     writeFileSync(paths.pending, JSON.stringify({v:1,nextSeq:3,items:[
@@ -240,7 +240,7 @@ describe('StateStore', () => {
       {id:'event:["w1","e3"]',watchKey:'w1',seq:2,cursor:'c3',observation:{type:'event',event:{eventId:'e3',name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}},enqueuedAt:'2026-01-01T00:00:00Z'},
     ]})+'\n');
     writeFileSync(paths.cursors, JSON.stringify({v:1,cursors:{w1:{cursor:'c1',seq:0}}})+'\n');
-    const restarted = openStateStore({stateDir: dir, adapter: 'pi'});
+    const restarted = openStateStore({seatDir: dir, adapter: 'pi'});
     await restarted.initialize();
     expect(restarted.getCursor('w1')).toBe('c3');
     // ack out of order: middle, last, first
@@ -254,7 +254,7 @@ describe('StateStore', () => {
 
   it('claimPending gives disjoint items across two processes', async () => {
     const dir = tempDir();
-    const store = openStateStore({stateDir: dir, adapter: 'agy'});
+    const store = openStateStore({seatDir: dir, adapter: 'agy'});
     await store.initialize();
     await store.storeBeforeAck({watchKey:'w1',seenEventId:'e1',cursor:'c1',observation:{type:'event',event:{eventId:'e1',name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}}});
     await store.storeBeforeAck({watchKey:'w1',seenEventId:'e2',cursor:'c2',observation:{type:'event',event:{eventId:'e2',name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}}});
@@ -302,15 +302,15 @@ describe('StateStore', () => {
 
   it('dead owner claim is released and items redeliver once', async () => {
     const dir = tempDir();
-    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
     await store.initialize();
     await store.storeBeforeAck({watchKey:'w1',seenEventId:'e1',cursor:'c1',observation:{type:'event',event:{eventId:'e1',name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}}});
-    const paths = statePaths(dir);
+    const paths = statePaths(storeDirForSeat(dir));
     // simulate dead owner claim
     const pending = JSON.parse(readFileSync(paths.pending, 'utf8'));
     pending.inflight = {id:'claim-dead', owner:'dead', pid:99999999, itemIds:['event:["w1","e1"]'], claimedAt:new Date(Date.now()-60_000).toISOString()};
     writeFileSync(paths.pending, JSON.stringify(pending)+'\n');
-    const restarted = openStateStore({stateDir: dir, adapter: 'pi'});
+    const restarted = openStateStore({seatDir: dir, adapter: 'pi'});
     await restarted.initialize();
     const claimed = await restarted.claimPending({owner:'live', max:10, ceilingMs:30_000});
     expect(claimed.map(i => i.id)).toEqual(['event:["w1","e1"]']);
@@ -318,7 +318,7 @@ describe('StateStore', () => {
 
   it('three claimers in turn: no item returned twice while owner lives', async () => {
     const dir = tempDir();
-    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
     await store.initialize();
     for (let i = 1; i <= 5; i++) {
       await store.storeBeforeAck({watchKey:'w1',seenEventId:`e${i}`,cursor:`c${i}`,observation:{type:'event',event:{eventId:`e${i}`,name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}}});
@@ -336,18 +336,18 @@ describe('StateStore', () => {
 
   it('renewClaim keeps long-lived claim from ceiling expiry', async () => {
     const dir = tempDir();
-    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
     await store.initialize();
     await store.storeBeforeAck({watchKey:'w1',seenEventId:'e1',cursor:'c1',observation:{type:'event',event:{eventId:'e1',name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}}});
     const claimed = await store.claimPending({owner:'A', max:1, ceilingMs:10*60_000});
     expect(claimed.map(i=>i.id)).toEqual(['event:["w1","e1"]']);
     // age it past ceiling but pid still alive
-    const paths = statePaths(dir);
+    const paths = statePaths(storeDirForSeat(dir));
     const pending = JSON.parse(readFileSync(paths.pending, 'utf8'));
     pending.inflight[0].claimedAt = new Date(Date.now() - 11*60_000).toISOString();
     writeFileSync(paths.pending, JSON.stringify(pending)+'\n');
     // without renew, another claimer could take it because of ceiling - but renew first
-    const store2 = openStateStore({stateDir: dir, adapter: 'pi'});
+    const store2 = openStateStore({seatDir: dir, adapter: 'pi'});
     await store2.initialize();
     // simulate renew by owner A (same pid in this process) by rewriting claimedAt
     await store2.renewClaim('A');
@@ -371,12 +371,12 @@ describe('corrupt checkpoints fail loudly and stay byte-identical', () => {
     for (const b of bodies(t.wrongV)) {
       it(`initialize rejects on ${b.kind} ${t.file} and leaves it byte-identical`, async () => {
         const dir = tempDir();
-        const store = openStateStore({stateDir: dir, adapter: 'pi'});
+        const store = openStateStore({seatDir: dir, adapter: 'pi'});
         await store.initialize();
-        const p = join(dir, t.file);
+        const p = join(storeDirForSeat(dir), t.file);
         writeFileSync(p, b.body);
         const before = readFileSync(p);
-        const fresh = openStateStore({stateDir: dir, adapter: 'pi'});
+        const fresh = openStateStore({seatDir: dir, adapter: 'pi'});
         await expect(fresh.initialize()).rejects.toThrow(/InvalidState/);
         expect(readFileSync(p).equals(before)).toBe(true);
       });
@@ -387,13 +387,13 @@ describe('corrupt checkpoints fail loudly and stay byte-identical', () => {
     for (const b of bodies(t.wrongV)) {
       it(`every write rejects on ${b.kind} ${t.file} and leaves it byte-identical`, async () => {
         const dir = tempDir();
-        const store = openStateStore({stateDir: dir, adapter: 'pi'});
+        const store = openStateStore({seatDir: dir, adapter: 'pi'});
         await store.initialize();
         await store.storeBeforeAck({
           watchKey: 'w1', seenEventId: 'e1', cursor: 'c1',
           observation: {type: 'event', event: {eventId: 'e1', name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}},
         });
-        const p = join(dir, t.file);
+        const p = join(storeDirForSeat(dir), t.file);
         writeFileSync(p, b.body);
         const before = readFileSync(p);
         const writes: Array<() => Promise<unknown>> = [
@@ -424,7 +424,7 @@ describe('per-subscription eventId dedupe (bd-k6cfk item 1)', () => {
 
   it('two watches with the same eventId both deliver', async () => {
     const dir = tempDir();
-    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
     await store.initialize();
     const mk = (watchKey: string) => store.storeBeforeAck({watchKey, seenEventId: 'e1', cursor: 'c1', observation: evt('e1')});
     const r1 = await mk('w1');
@@ -436,7 +436,7 @@ describe('per-subscription eventId dedupe (bd-k6cfk item 1)', () => {
 
   it('two servers reusing event numbers both deliver', async () => {
     const dir = tempDir();
-    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
     await store.initialize();
     for (const n of ['1', '2']) {
       for (const w of ['srv-a', 'srv-b']) {
@@ -451,7 +451,7 @@ describe('per-subscription eventId dedupe (bd-k6cfk item 1)', () => {
 
   it('same watch replaying the same eventId is still deduped', async () => {
     const dir = tempDir();
-    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
     await store.initialize();
     const first = await store.storeBeforeAck({watchKey: 'w1', seenEventId: 'e1', cursor: 'c1', observation: evt('e1')});
     expect(first.accepted).toBe(true);
@@ -465,7 +465,7 @@ describe('per-subscription eventId dedupe (bd-k6cfk item 1)', () => {
   it('legacy bare seen id still suppresses a replay after upgrade, and scoped marks stay scoped', async () => {
     const dir = tempDir();
     writeFileSync(join(dir, 'seen.json'), JSON.stringify({v: 1, max: 8192, ids: ['e-old']}) + '\n');
-    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
     await store.initialize();
     expect(store.hasDelivered('e-old')).toBe(true);
     expect(store.hasDelivered('e-old', 'w1')).toBe(true);
@@ -477,7 +477,7 @@ describe('per-subscription eventId dedupe (bd-k6cfk item 1)', () => {
     expect(store.hasDelivered('e-new', 'w1')).toBe(true);
     expect(store.hasDelivered('e-new', 'w9')).toBe(false);
     expect(store.hasDelivered('e-new')).toBe(true);
-    const raw = JSON.parse(readFileSync(statePaths(dir).seen, 'utf8'));
+    const raw = JSON.parse(readFileSync(statePaths(storeDirForSeat(dir)).seen, 'utf8'));
     expect(raw.ids).toContain('["w1","e-new"]');
     expect(raw.ids).not.toContain('e-new');
   });

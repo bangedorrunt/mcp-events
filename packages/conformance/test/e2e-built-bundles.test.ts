@@ -316,7 +316,7 @@ let child = runOnce();
     child.kill('SIGKILL');
     const text = readFileSync(deliveries, 'utf8');
     expectAtMostOnceExceptWindow(text, ['1', '2', '3', '4', '5', '6']);
-    const marker = expectV1Marker(join(stateDir, 'load-marker.json'));
+    const marker = expectV1Marker(join(stateDir, 'state', 'load-marker.json'));
     expect(Date.parse(marker.startedAt), 'stale marker').toBeGreaterThanOrEqual(t0 - 60_000);
   }, 240000);
 
@@ -389,13 +389,13 @@ setInterval(() => {}, 100000);
       return c;
     };
     let child = runOnce();
-    const debugLog = () => { try { const p = deliveries + ".log"; if (existsSync(p)) console.log("OC-RUNNER-LOG-FULL:", readFileSync(p, "utf8").slice(-500)); } catch {} try { console.log("OC-CHILD-STATUS:", JSON.stringify({pid: child.pid, exitCode: child.exitCode, signal: child.signalCode, killed: child.killed})); } catch (e) {} try { console.log("OC-STATEDIR:", JSON.stringify(readdirSync(stateDir))); const pj = join(stateDir, "pending.json"); if (existsSync(pj)) console.log("OC-PENDING:", readFileSync(pj, "utf8").slice(0, 2000)); const cj = join(stateDir, "cursors.json"); if (existsSync(cj)) console.log("OC-CURSORS:", readFileSync(cj, "utf8").slice(0, 1000)); } catch (e2) { console.log("OC-STATEDIR-ERR", String(e2).slice(0, 120)); } };
+    const debugLog = () => { try { const p = deliveries + ".log"; if (existsSync(p)) console.log("OC-RUNNER-LOG-FULL:", readFileSync(p, "utf8").slice(-500)); } catch {} try { console.log("OC-CHILD-STATUS:", JSON.stringify({pid: child.pid, exitCode: child.exitCode, signal: child.signalCode, killed: child.killed})); } catch (e) {} try { console.log("OC-STATEDIR:", JSON.stringify(readdirSync(join(stateDir, "state")))); const pj = join(stateDir, "state", "pending.json"); if (existsSync(pj)) console.log("OC-PENDING:", readFileSync(pj, "utf8").slice(0, 2000)); const cj = join(stateDir, "state", "cursors.json"); if (existsSync(cj)) console.log("OC-CURSORS:", readFileSync(cj, "utf8").slice(0, 1000)); } catch (e2) { console.log("OC-STATEDIR-ERR", String(e2).slice(0, 120)); } };
     const waitForLog = (substr: string, times: number) => waitFor(() => {
       const p = deliveries + '.log';
       if (!existsSync(p)) return false;
       return readFileSync(p, 'utf8').split(substr).length - 1 >= times;
     }, 90000);
-    await waitFor(() => existsSync(join(stateDir, 'load-marker.json')), 90000).catch((e) => { debugLog(); throw e; });
+    await waitFor(() => existsSync(join(stateDir, 'state', 'load-marker.json')), 90000).catch((e) => { debugLog(); throw e; });
     // Emit only after the watch is subscribed: a null cursor reads from
     // latest, so pre-subscribe events would be missed, not redelivered.
     await waitForLog('watch created', 1).catch((e) => { debugLog(); throw e; });
@@ -414,7 +414,7 @@ setInterval(() => {}, 100000);
     child.kill('SIGKILL');
     await new Promise(r => setTimeout(r, 500));
     child = runOnce();
-    await waitFor(() => existsSync(join(stateDir, 'load-marker.json')), 90000);
+    await waitFor(() => existsSync(join(stateDir, 'state', 'load-marker.json')), 90000);
     await waitForLog('watch created', 2).catch((e) => { debugLog(); throw e; });
     await new Promise(r => setTimeout(r, 500));
     fx.emit('alpha', 6);
@@ -423,7 +423,7 @@ setInterval(() => {}, 100000);
     child.kill('SIGKILL');
     const text = readFileSync(deliveries, 'utf8');
     expectAtMostOnceExceptWindow(text, ['1', '2', '3', '4', '5', '6']);
-    const marker = expectV1Marker(join(stateDir, 'load-marker.json'));
+    const marker = expectV1Marker(join(stateDir, 'state', 'load-marker.json'));
     expect(Date.parse(marker.startedAt), 'stale marker').toBeGreaterThanOrEqual(t0 - 60_000);
   }, 240000);
   } // end for (e2eMode)
@@ -495,15 +495,13 @@ setInterval(() => {}, 100000);
     const {openStateStore} = await import('@mcp-events/core');
     for (const adapter of ['agy', 'claude', 'opencode', 'pi'] as const) {
       const dir = tdir(`mcp-events-e2e-legacy-${adapter}-`);
-      const stateDir = join(dir, 'state');
-      mkdirSync(stateDir, {recursive: true});
       const fixtureDir = join(legacyRoot, adapter);
       expect(existsSync(fixtureDir), `missing legacy fixture for ${adapter}`).toBe(true);
-      cpSync(fixtureDir, stateDir, {recursive: true});
-      const store = openStateStore({stateDir, adapter});
+      cpSync(fixtureDir, dir, {recursive: true});
+      const store = openStateStore({seatDir: dir, adapter});
       await store.initialize();
-      expect(existsSync(join(stateDir, 'layout.json')), `${adapter} missing v1 layout`).toBe(true);
-      expect(readJson(join(stateDir, 'layout.json')).v, `${adapter} layout not v1`).toBe(1);
+      expect(existsSync(join(dir, 'state', 'layout.json')), `${adapter} missing v1 layout`).toBe(true);
+      expect(readJson(join(dir, 'state', 'layout.json')).v, `${adapter} layout not v1`).toBe(1);
     }
     // pi adapter SessionState stamps a v1 load marker on initialize.
     const {SessionState: PiState} = await import(join(piDist, 'session-state.js'));

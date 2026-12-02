@@ -1,6 +1,6 @@
 import {openStateStore} from '../../dist/index.js';
 const [stateDir, owner] = process.argv.slice(2);
-const store = openStateStore({stateDir, adapter: 'agy'});
+const store = openStateStore({seatDir: stateDir, adapter: 'agy'});
 await store.initialize();
 const items = await store.claimPending({owner, max: 10, ceilingMs: 30_000});
 process.stdout.write(JSON.stringify(items.map(i => i.id)) + '\n');

@@ -54,7 +54,7 @@ describe("WatchManager flush retry", () => {
     const manager = new WatchManager(opts, "/project", { storage: storage(), session })
     try {
       await manager.start()
-      await waitFor(() => readdirSync(dir).includes("layout.json") && readdirSync(dir).includes("watches.json"))
+      await waitFor(() => readdirSync(join(dir, "state")).includes("layout.json") && readdirSync(join(dir, "state")).includes("watches.json"))
     } finally {
       await manager.close()
       await fixture.close()
@@ -88,10 +88,11 @@ describe("WatchManager flush retry", () => {
     })
     const snapshot = async (): Promise<Record<string, unknown>> => {
       const { readFileSync, existsSync } = await import("node:fs")
-      if (!existsSync(join(dir, "watches.json"))) return {}
-      const watches = JSON.parse(readFileSync(join(dir, "watches.json"), "utf8"))
-      const pending = JSON.parse(readFileSync(join(dir, "pending.json"), "utf8"))
-      const cursors = JSON.parse(readFileSync(join(dir, "cursors.json"), "utf8"))
+      const sd = join(dir, "state")
+      if (!existsSync(join(sd, "watches.json"))) return {}
+      const watches = JSON.parse(readFileSync(join(sd, "watches.json"), "utf8"))
+      const pending = JSON.parse(readFileSync(join(sd, "pending.json"), "utf8"))
+      const cursors = JSON.parse(readFileSync(join(sd, "cursors.json"), "utf8"))
       const w = watches.watches[0] ?? {}
       const curEntry = cursors.cursors[w.id]
       return { ...w, cursor: curEntry?.cursor ?? null, pending: pending.items, lastError: w.lastError }

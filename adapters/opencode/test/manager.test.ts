@@ -367,7 +367,8 @@ describe("WatchManager protocol integration", () => {
       await expect(manager.start()).rejects.toThrow(/InvalidState/)
       expect(synthetic).not.toHaveBeenCalled()
       expect(manager.list()).toEqual([])
-      expect(fs.readFileSync(join(dir, file)).equals(before)).toBe(true)
+      // Adoption moves the flat files into state/; the corrupt content is untouched.
+      expect(fs.readFileSync(join(dir, "state", file)).equals(before)).toBe(true)
       await manager.close()
       fs.rmSync(dir, { recursive: true, force: true })
     }

@@ -2,7 +2,7 @@ import {openStateStore} from '../../dist/index.js';
 
 const [stateDir, label] = process.argv.slice(2);
 if (!stateDir) { console.error('missing stateDir'); process.exit(2); }
-const store = openStateStore({stateDir, adapter: 'agy'});
+const store = openStateStore({seatDir: stateDir, adapter: 'agy'});
 await store.initialize();
 const r = await store.storeBeforeAck({
   watchKey: 'w1',

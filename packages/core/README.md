@@ -2,16 +2,38 @@
 
 Core state and transport primitives for MCP Events adapters.
 
-## StateStore contract (adapters)
+## Seat layout contract (adapters)
 
-Canonical state lives under `stateDir` (`docs/state-layout.md`). Adapters must not keep a private source of truth.
+One seat is one directory. The canonical v1 store lives **only** at
+`<seatDir>/state/` (layout, watches, cursors, seen, pending, webhooks,
+migration + load-marker.json and `locks/`; nothing else canonical). The single
+load-marker.json lives inside that directory and its `stateDir` field names it.
 
 ```ts
 import { openStateStore } from "@mcp-events/core";
 
-const store = openStateStore({ stateDir, adapter: "opencode" });
+// seatDir is the seat (e.g. per-session/per-conversation dir); core places
+// the store itself at <seatDir>/state. Never construct store paths by hand.
+const store = openStateStore({ seatDir, adapter: "opencode" });
 await store.initialize();
 ```
+
+Rules:
+
+- Adapters resolve *which* seat dir to use (e.g. one per session or
+  conversation) but never build paths inside it; no per-adapter store-file
+  names, no extra load markers anywhere else in the seat.
+- A fresh seat (no `state/layout.json`) with flat v1 files directly under it
+  (pre-layout opencode layout) is adopted automatically: files move one level
+  down into `state/`, nothing is deleted or overwritten. Legacy compat files
+  stay where they are; the compat readers scan the seat root.
+- Adapters migrating to this layout move their per-key store dirs up one
+  level (the old store dir *becomes* the seat dir) and drop every marker write
+  outside `state/` in favor of core `store.writeLoadMarker`.
+
+## StateStore contract (adapters)
+
+Canonical state lives under the seat's `state/` dir (`docs/state-layout.md` describes the file formats). Adapters must not keep a private source of truth.
 
 ### Delivery lifecycle
 

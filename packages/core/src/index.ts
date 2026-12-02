@@ -30,7 +30,7 @@ export type {
 } from "./state/types.js";
 export { DEFAULT_STATE_LIMITS } from "./state/types.js";
 export type { AtomicReadOptions, AtomicWriteOptions } from "./state/fs.js";
-export { ensureStateDir, readJsonFile, statePaths, writeJsonFileAtomic } from "./state/fs.js";
+export { ensureStateDir, readJsonFile, statePaths, storeDirForSeat, writeJsonFileAtomic } from "./state/fs.js";
 export type { LockHandle, LockOptions } from "./state/lock.js";
 export { acquireStateLock, withStateLock } from "./state/lock.js";
 export type { SeenSet } from "./state/seen.js";

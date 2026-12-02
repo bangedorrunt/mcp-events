@@ -38,13 +38,14 @@ type Storage = ReturnType<typeof makeStorage>
 
 function seedWatch(_storage: Storage, stateDir: string, id: string) {
   const { mkdirSync, writeFileSync, readFileSync, existsSync } = require("node:fs") as typeof import("node:fs")
-  mkdirSync(stateDir, { recursive: true })
+  const storeDir = join(stateDir, "state")
+  mkdirSync(storeDir, { recursive: true })
   const readJson = (name: string, fallback: any) => {
-    try { return JSON.parse(readFileSync(join(stateDir, name), "utf8")) } catch { return fallback }
+    try { return JSON.parse(readFileSync(join(storeDir, name), "utf8")) } catch { return fallback }
   }
-  const writeJson = (name: string, value: unknown) => writeFileSync(join(stateDir, name), JSON.stringify(value) + "\n")
-  if (!existsSync(join(stateDir, "layout.json"))) {
-    writeJson("layout.json", { v: 1, adapter: "opencode", stateDir, createdAt: new Date().toISOString() })
+  const writeJson = (name: string, value: unknown) => writeFileSync(join(storeDir, name), JSON.stringify(value) + "\n")
+  if (!existsSync(join(storeDir, "layout.json"))) {
+    writeJson("layout.json", { v: 1, adapter: "opencode", stateDir: storeDir, createdAt: new Date().toISOString() })
   }
   const watches = readJson("watches.json", { v: 1, watches: [] })
   if (!watches.watches.some((w: any) => w.id === id)) {
@@ -61,7 +62,7 @@ function seedWatch(_storage: Storage, stateDir: string, id: string) {
   const seen = readJson("seen.json", { v: 1, max: 4096, ids: [] })
   if (!seen.ids.includes("evt-carry")) seen.ids.push("evt-carry")
   writeJson("seen.json", seen)
-  if (!existsSync(join(stateDir, "pending.json"))) writeJson("pending.json", { v: 1, items: [], nextSeq: 0 })
+  if (!existsSync(join(storeDir, "pending.json"))) writeJson("pending.json", { v: 1, items: [], nextSeq: 0 })
   return id
 }
 
@@ -111,8 +112,9 @@ function makeCtx(options: unknown, storage: Storage, stateDir: string) {
 }
 
 function snapshots(stateDir: string) {
+  const storeDir = join(stateDir, "state")
   const readJson = (name: string) => {
-    try { return JSON.parse(readFileSync(join(stateDir, name), "utf8")) } catch { return undefined }
+    try { return JSON.parse(readFileSync(join(storeDir, name), "utf8")) } catch { return undefined }
   }
   const watches = readJson("watches.json")?.watches ?? []
   const cursors = readJson("cursors.json")?.cursors ?? {}
@@ -131,7 +133,7 @@ function snapshots(stateDir: string) {
 
 function watchStopped(stateDir: string, id: string): boolean {
   try {
-    const watches = JSON.parse(readFileSync(join(stateDir, "watches.json"), "utf8")).watches ?? []
+    const watches = JSON.parse(readFileSync(join(stateDir, "state", "watches.json"), "utf8")).watches ?? []
     const w = watches.find((x: any) => x.id === id)
     return w?.phase === "stopped"
   } catch { return false }
