@@ -35,8 +35,6 @@ export { DEFAULT_STATE_LIMITS } from "./state/types.js";
 /** @deprecated Import from "@mcp-events/core/internals" instead. */
 export { readJsonFile, statePaths, storeDirForSeat, writeJsonFileAtomic } from "./internals.js";
 export type { LockHandle, LockOptions } from "./state/lock.js";
-/** @deprecated Import from "@mcp-events/core/internals" instead. */
-export { acquireStateLock } from "./internals.js";
 export { createSeenSet } from "./internals.js";
 export type { OpenStateStoreOptions, StateStore } from "./state/store.js";
 export { openStateStore, scopedEventSeenKey, scopedEventPendingId, scopedGapPendingId } from "./state/store.js";

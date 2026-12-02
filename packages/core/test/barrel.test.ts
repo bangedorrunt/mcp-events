@@ -7,7 +7,7 @@ import {describe, expect, it} from 'vitest';
 describe('public barrel', () => {
   it('keeps lock, fs-maker and seen-parser internals out of the public entry', async () => {
     const index = await import('../src/index.js') as Record<string, unknown>;
-    for (const name of ['withStateLock', 'ensureStateDir', 'parseSeenFile']) {
+    for (const name of ['withStateLock', 'ensureStateDir', 'parseSeenFile', 'acquireStateLock']) {
       expect(index[name], name).toBeUndefined();
     }
     const internals = await import('../src/internals.js') as Record<string, unknown>;
