@@ -350,6 +350,49 @@ describe('delivery fold', () => {
     expect(replay()).toEqual(replay());
   });
 
+  it('serves held items without probing while degraded', () => {
+    const t = rig();
+    t.ask(stored(['e1', 'e2'], 'c1'));
+    // The store breaks with items held: degrade, then demand.
+    const failed = t.ask({type: 'store.failed', error: 'disk gone', readableQueue: [], op: 'claim'});
+    expect(failed).toContainEqual({type: 'notify.text', text: expect.stringContaining('disk gone')});
+    // No probe is emitted: the batch serves straight from memory, and the
+    // renewal timer keeps running for a possible recovery.
+    const served = t.ask({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    expect(served.filter(cmd => cmd.type === 'store.renew')).toHaveLength(0);
+    expect(batches(served)).toHaveLength(1);
+    expect(batches(served)[0]!.itemIds).toEqual(['e1', 'e2']);
+    expect(batches(served)[0]!.claims).toEqual([{claimId: 'c1', itemIds: ['e1', 'e2']}]);
+    expect(open(t.get()).handedOff).toHaveLength(1);
+  });
+
+  it('re-serves the memoized offer without probing while degraded', () => {
+    const t = rig();
+    t.ask(stored(['e1'], 'c1'));
+    t.ask({type: 'offer.requested'});
+    const memo = t.confirmProbes();
+    expect(batches(memo)).toHaveLength(1);
+    t.ask({type: 'store.failed', error: 'disk gone', readableQueue: [], op: 'claim'});
+    const reoffered = t.ask({type: 'offer.requested'});
+    expect(reoffered.filter(cmd => cmd.type === 'store.renew')).toHaveLength(0);
+    expect(batches(reoffered)).toHaveLength(1);
+    expect(batches(reoffered)[0]!.itemIds).toEqual(['e1']);
+  });
+
+  it('aborts an in-flight probe when the store fails mid-serve', () => {
+    const t = rig();
+    t.ask(stored(['e1'], 'c1'));
+    // The drain probes; the backing store dies before confirming.
+    const probed = t.ask({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    expect(probed).toEqual([{type: 'store.renew', claimId: 'c1'}]);
+    expect(open(t.get()).pendingServe).not.toBe(null);
+    const failed = t.ask({type: 'store.failed', error: 'disk gone', readableQueue: [], op: 'renew'});
+    // The serve is answered (empty) instead of hanging on confirmations
+    // that will never arrive; the host re-demands after recovery.
+    expect(failed).toContainEqual({type: 'respond.empty', reason: 'empty'});
+    expect(open(t.get()).pendingServe).toBe(null);
+  });
+
   it('degrades on store.failed, retries the pending claim, recovers on store.ready', () => {
     const t = rig();
     const demanded = t.ask({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});

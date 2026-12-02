@@ -357,6 +357,17 @@ export function createDeliveryFold(options: {owner: string; claimCeilingMs?: num
         const maxEvents = msg.type === 'drain.requested' ? msg.maxEvents : OFFER_MAX_ITEMS;
         const maxBytes = msg.type === 'drain.requested' ? msg.maxBytes : OFFER_MAX_BYTES;
         if (msg.type === 'offer.requested' && model.offer.kind === 'offered') {
+          if (model.persistence.kind === 'degraded') {
+            // No probe: the store cannot confirm claims, so re-serve the
+            // memo from memory. Redelivery after restart covers loss.
+            return {
+              model,
+              cmds: [
+                {type: 'respond.batch', batch: model.offer.batch},
+                ...renewalFlip(wasOutstanding, outstanding(model)),
+              ],
+            };
+          }
           // Re-serve the memoized offer: probe its claims fenced, then
           // re-respond the same batch once every claim confirms live.
           const awaiting = distinctClaims(model.offer.batch.claims.map(cl => ({claimId: cl.claimId})));
@@ -373,7 +384,32 @@ export function createDeliveryFold(options: {owner: string; claimCeilingMs?: num
           );
           return {model: {...model, pendingServe}, cmds: renewals};
         }
-        const {taken} = serve(model, maxEvents, maxBytes);
+        const {taken, leftovers} = serve(model, maxEvents, maxBytes);
+        if (taken.length > 0 && model.persistence.kind === 'degraded') {
+          // Held-only serve: claims cannot be probed or renewed through a
+          // broken store. Deliver from memory; no store arm is emitted, so
+          // responding in the same list breaks no split-phase rule.
+          // Redelivery after restart covers loss.
+          const batch = batchOf(taken);
+          if (msg.type === 'offer.requested') {
+            const offered: DeliveryModel = {...model, held: leftovers, offer: {kind: 'offered', batch}, pendingServe: null, pendingDemand: null};
+            return {
+              model: offered,
+              cmds: [
+                {type: 'respond.batch', batch},
+                ...renewalFlip(wasOutstanding, outstanding(offered)),
+              ],
+            };
+          }
+          const handed: DeliveryModel = {...model, held: leftovers, handedOff: [...model.handedOff, batch], pendingServe: null, pendingDemand: null};
+          return {
+            model: handed,
+            cmds: [
+              {type: 'respond.batch', batch},
+              ...renewalFlip(wasOutstanding, outstanding(handed)),
+            ],
+          };
+        }
         if (taken.length === 0) {
           // Nothing held: claim first, answer when the claim resolves. The
           // demand stays open (pendingDemand); items.stored serves or empties
@@ -535,31 +571,26 @@ export function createDeliveryFold(options: {owner: string; claimCeilingMs?: num
         // another notify or reseed order.
         // Every path below answers an open demand first (empty — nothing is
         // servable through a broken store), so no waiter ever hangs on a
-        // failure regardless of which branch runs.
-        if (msg.op === 'reseed' || already) {
-          if (model.pendingDemand === null) {
-            return {model: next, cmds: [{type: 'timer.schedule', tag: 'store-retry', ms: DELIVERY_STORE_RETRY_MS}]};
-          }
-          return {
-            model: {...next, pendingDemand: null},
-            cmds: [
-              {type: 'respond.empty', reason: 'empty'},
-              {type: 'timer.schedule', tag: 'store-retry', ms: DELIVERY_STORE_RETRY_MS},
-            ],
-          };
+        // failure regardless of which branch runs. An in-flight probe serve
+        // is aborted the same way: its confirmations will never arrive.
+        const out: DeliveryCmd[] = [];
+        if (!(msg.op === 'reseed' || already)) {
+          out.push(
+            {type: 'notify.text', text: `event store unavailable, delivery degraded: ${msg.error}`},
+            {type: 'store.reseed', items: [...msg.readableQueue]},
+          );
         }
-        const cmds: DeliveryCmd[] = [
-          {type: 'notify.text', text: `event store unavailable, delivery degraded: ${msg.error}`},
-          {type: 'store.reseed', items: [...msg.readableQueue]},
-          {type: 'timer.schedule', tag: 'store-retry', ms: DELIVERY_STORE_RETRY_MS},
-        ];
-        if (model.pendingDemand === null) {
-          return {model: next, cmds};
+        out.push({type: 'timer.schedule', tag: 'store-retry', ms: DELIVERY_STORE_RETRY_MS});
+        let failed: DeliveryModel = next;
+        if (model.pendingDemand !== null) {
+          failed = {...failed, pendingDemand: null};
+          out.push({type: 'respond.empty', reason: 'empty'});
         }
-        return {
-          model: {...next, pendingDemand: null},
-          cmds: [...cmds, {type: 'respond.empty', reason: 'empty'}],
-        };
+        if (model.pendingServe !== null) {
+          failed = {...failed, pendingServe: null};
+          out.push({type: 'respond.empty', reason: 'empty'});
+        }
+        return {model: failed, cmds: out};
       }
       case 'store.ready': {
         if (model.persistence.kind === 'durable') return {model, cmds: []};
