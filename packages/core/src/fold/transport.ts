@@ -158,15 +158,16 @@ export class TransportRunner {
   private phase: 'starting' | 'active' | 'retrying' = 'starting';
 
   /**
-   * Start the loop. The first transport command comes from the fold: poll
-   * kicks off with poll.page-requested, push/webhook with stream.requested.
+   * Kick off the loop: poll requests its first page, push/webhook open their
+   * stream. Awaits the kickoff dispatch so the fold model exists when this
+   * returns (callers outside a dispatch can then wait for it to settle).
    */
-  start(): void {
+  async start(): Promise<void> {
     this.listChangedOff = this.deps.onListChanged(() => {
       void this.emit({type: 'catalog.stale', reason: 'list-changed', nowMs: this.now()});
     });
-    if (this.spec.mode === 'poll') void this.emit({type: 'poll.page-requested', nowMs: this.now()});
-    else void this.emit({type: 'stream.requested', nowMs: this.now()});
+    if (this.spec.mode === 'poll') await this.emit({type: 'poll.page-requested', cursor: this.cursor, nowMs: this.now()});
+    else await this.emit({type: 'stream.requested', cursor: this.cursor, nowMs: this.now()});
     if (this.spec.catchUp?.maxMs !== undefined) {
       const maxMs = this.spec.catchUp.maxMs;
       this.maxMsTimer = setTimeout(() => {
@@ -231,8 +232,10 @@ export class TransportRunner {
   }
 
   /** Adapter teardown: stop everything, resolve closed, best-effort cleanup. */
+  private closing = false;
   async close(): Promise<void> {
-    if (this.ended) return;
+    if (this.closing) return;
+    this.closing = true;
     this.finish(this.replayComplete);
     await this.cleanupWebhook().catch(() => {});
   }
@@ -350,19 +353,33 @@ export class TransportRunner {
     }
     const complete = !result.hasMore;
     let progressed = result.cursor !== cursor;
-    await this.emit({
-      type: 'stream.active',
-      next: result.cursor,
-      truncated: result.truncated,
-      complete: this.spec.catchUp !== undefined ? complete : undefined,
-      nowMs: this.now(),
-    });
-    this.phase = 'active';
+    // Anchor the stream position before reporting: cursorless events inherit
+    // it below instead of fabricating an empty checkpoint that regresses.
     this.cursor = result.cursor ?? this.cursor;
+    // Deliver-then-advance, like the old client loop: a truncated page opens
+    // with its gap, events stream next, and one closing active advances the
+    // cursor only after everything before it was delivered.
+    if (result.truncated) {
+      await this.emit({
+        type: 'stream.active',
+        next: result.cursor,
+        truncated: true,
+        nowMs: this.now(),
+      });
+      this.phase = 'active';
+    }
     for (const event of result.events) {
       signal.throwIfAborted();
       if (await this.emitEvent(event, signal)) progressed = true;
     }
+    await this.emit({
+      type: 'stream.active',
+      next: result.cursor,
+      truncated: false,
+      complete: this.spec.catchUp !== undefined ? complete : undefined,
+      nowMs: this.now(),
+    });
+    this.phase = 'active';
     if (result.hasMore && !progressed && !signal.aborted && !this.ended) {
       await this.emit({type: 'failed', error: 'Poll backlog did not advance its cursor or deliver a new event', retryable: true, nowMs: this.now(), jitter01: this.jitter()});
       return;
@@ -390,12 +407,16 @@ export class TransportRunner {
       await this.staleAndRetry(signal);
       return false;
     }
+    // Cursorless events inherit the stream position so the fold's
+    // deliver-then-checkpoint does not regress past the last page.
+    const cursor = event.cursor ?? this.cursor ?? '';
     this.cursor = event.cursor ?? this.cursor;
+    signal.throwIfAborted();
     await this.emit({
       type: 'stream.event',
       event: {
         eventId: event.eventId,
-        cursor: event.cursor ?? '',
+        cursor,
         watch: this.spec.watchId,
         kind: 'event',
         name: event.name,
@@ -509,11 +530,12 @@ export class TransportRunner {
           return;
         }
         this.cursor = event.cursor ?? this.cursor;
+        const cursor = event.cursor ?? this.cursor ?? '';
         await this.emit({
           type: 'stream.event',
           event: {
             eventId: event.eventId,
-            cursor: event.cursor ?? '',
+            cursor,
             watch: this.spec.watchId,
             kind: 'event',
             name: event.name,

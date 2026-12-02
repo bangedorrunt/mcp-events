@@ -136,7 +136,7 @@ function setup(
 const notFound = () => new EventProtocolError({code: EventProtocolErrorCode.NotFound, message: 'gone'});
 
 describe('transport runner', () => {
-  it('polls pages, reports active then events, and chains while pages remain', async () => {
+  it('polls pages, reports events before the closing active, and chains while pages remain', async () => {
     const {wire} = fakeWire({
       poll: [
         {events: [occurrence('e1', 'c1')], cursor: 'c1', truncated: false, hasMore: true, nextPollMs: 0},
@@ -150,14 +150,37 @@ describe('transport runner', () => {
     await vi.waitFor(() => expect(reported.filter(msg => msg.type === 'stream.event')).toHaveLength(1));
     const kinds = reported.map(msg => msg.type);
     expect(kinds[0]).toBe('poll.page-requested');
+    // Deliver-then-advance: the event precedes the page's closing active.
     const activeIdx = reported.findIndex(msg => msg.type === 'stream.active');
     const eventIdx = reported.findIndex(msg => msg.type === 'stream.event');
-    expect(activeIdx).toBeGreaterThanOrEqual(0);
-    expect(eventIdx).toBeGreaterThan(activeIdx);
+    expect(eventIdx).toBeGreaterThanOrEqual(0);
+    expect(activeIdx).toBeGreaterThan(eventIdx);
     // hasMore chains the next page through the fold.
     await vi.waitFor(() => expect(reported.filter(msg => msg.type === 'poll.page-requested')).toHaveLength(2));
     await runner.fetchPage('c1');
     await vi.waitFor(() => expect(reported.filter(msg => msg.type === 'stream.event')).toHaveLength(2));
+    await runner.close();
+  });
+
+  it('opens truncated pages with the gap signal before their events', async () => {
+    const {wire} = fakeWire({
+      poll: [{events: [occurrence('e1', 'c2')], cursor: 'c2', truncated: true, hasMore: false, nextPollMs: 0}],
+    });
+    const {runner, reported} = setup({mode: 'poll', cursor: 'c1'}, wire);
+    runner.start();
+    await vi.waitFor(() => expect(reported.filter(msg => msg.type === 'poll.page-requested')).toHaveLength(1));
+    await runner.fetchPage('c1');
+    await vi.waitFor(() => expect(reported.filter(msg => msg.type === 'stream.event')).toHaveLength(1));
+    const kinds = reported.map(msg => msg.type);
+    const firstActive = reported.find(msg => msg.type === 'stream.active') as {truncated?: boolean} | undefined;
+    const eventIdx = reported.findIndex(msg => msg.type === 'stream.event');
+    const lastActiveIdx = reported.map(msg => msg.type).lastIndexOf('stream.active');
+    // Truncated gap first (the fold turns it into a gap delivery), then the
+    // page's events, then the closing active that advances the cursor.
+    expect(firstActive).toMatchObject({truncated: true});
+    expect(eventIdx).toBeGreaterThan(reported.indexOf(firstActive as never));
+    expect(lastActiveIdx).toBeGreaterThan(eventIdx);
+    expect(reported[lastActiveIdx]).toMatchObject({truncated: false});
     await runner.close();
   });
 

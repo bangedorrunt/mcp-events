@@ -112,6 +112,9 @@ export const DEFAULT_OP_TIMEOUT_MS = 30_000;
 
 type Slot = {kind: 'delivery'} | {kind: 'notice'} | {kind: 'watch'; id: string} | {kind: 'client'; id: string};
 
+/** Resolve a pending clientSettled waiter. */
+type ClientSettler = (model: ClientModel | undefined) => void;
+
 function slotKey(slot: Slot): string {
   return slot.kind === 'watch' || slot.kind === 'client' ? `${slot.kind}:${slot.id}` : slot.kind;
 }
@@ -153,6 +156,7 @@ export class EventsInterpreter {
   private readonly maxSeen: number | undefined;
   private readonly watches = new Map<string, WatchRuntimeState>();
   private readonly watchWaiters = new Map<string, Set<{resolve: (model: WatchRuntimeState | undefined) => void; timer: unknown}>>();
+  private readonly clientWaiters = new Map<string, Set<ClientSettler>>();
   private readonly clients = new Map<string, ClientModel>();
   private readonly transports = new Map<string, TransportEndpoint>();
   private readonly timerHandles = new Map<string, unknown>();
@@ -206,6 +210,11 @@ export class EventsInterpreter {
   detachTransport(id: string): void {
     this.transports.delete(id);
     this.clients.delete(id);
+    const waiters = this.clientWaiters.get(id);
+    if (waiters) {
+      this.clientWaiters.delete(id);
+      for (const resolve of waiters) resolve(undefined);
+    }
     const prefix = `client:${id}:`;
     for (const [key, handle] of this.timerHandles) {
       if (!key.startsWith(prefix)) continue;
@@ -264,6 +273,37 @@ export class EventsInterpreter {
     for (const waiter of waiters) waiter.resolve(model);
   }
 
+  /**
+   * Resolves when the client fold for id leaves its opening phases
+   * (`starting` and backoff `retrying`) for active, failed or stopped.
+   * Only await this OUTSIDE a fold arm: arms run inside the dispatch queue,
+   * so awaiting fold progress there deadlocks the very dispatches it waits
+   * for. Opencode's direct starter uses it; agy/pi/claude continue via arms.
+   * Close and detach resolve every pending waiter.
+   */
+  async clientSettled(id: string): Promise<ClientModel | undefined> {
+    const current = this.clients.get(id);
+    if (this.closed || !current || (current.status.state !== 'starting' && current.status.state !== 'retrying')) return current;
+    return new Promise<ClientModel | undefined>(resolve => {
+      let waiters = this.clientWaiters.get(id);
+      if (!waiters) {
+        waiters = new Set();
+        this.clientWaiters.set(id, waiters);
+      }
+      waiters.add(resolve);
+    });
+  }
+
+  /** Wake every waiter whose client model just settled. */
+  private settleClientWaiters(id: string): void {
+    const waiters = this.clientWaiters.get(id);
+    if (!waiters || waiters.size === 0) return;
+    const model = this.clients.get(id);
+    if (model && (model.status.state === 'starting' || model.status.state === 'retrying')) return;
+    this.clientWaiters.delete(id);
+    for (const resolve of waiters) resolve(model);
+  }
+
 
 
   /** Initialize the store. Rejects on construction failure with nothing armed. */
@@ -290,6 +330,10 @@ export class EventsInterpreter {
       for (const waiter of waiters) waiter.resolve(model);
     }
     this.watchWaiters.clear();
+    for (const [id, waiters] of this.clientWaiters) {
+      for (const resolve of waiters) resolve(this.clients.get(id));
+    }
+    this.clientWaiters.clear();
     for (const handle of this.opTimers) {
       try {
         this.timers.cancel(handle);
@@ -332,6 +376,7 @@ export class EventsInterpreter {
       const current = this.clients.get(id) ?? initialClient(this.maxSeen === undefined ? undefined : {maxSeen: this.maxSeen});
       const result = protocolFold(current, msg);
       this.clients.set(id, result.model);
+      this.settleClientWaiters(id);
       return this.execute({kind: 'client', id}, result.cmds);
     });
   }
@@ -430,6 +475,7 @@ export class EventsInterpreter {
         const current = this.clients.get(id) ?? initialClient(this.maxSeen === undefined ? undefined : {maxSeen: this.maxSeen});
         const result = protocolFold(current, {type: 'tick', nowMs: now});
         this.clients.set(id, result.model);
+        this.settleClientWaiters(id);
         await this.execute(slot, result.cmds);
       });
     }

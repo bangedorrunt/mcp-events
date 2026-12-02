@@ -74,8 +74,8 @@ export type ClientModel = {
 };
 
 export type ClientMsg =
-  | {type: 'poll.page-requested'; nowMs: number}
-  | {type: 'stream.requested'; nowMs: number}
+  | {type: 'poll.page-requested'; nowMs: number; cursor?: string | null | undefined}
+  | {type: 'stream.requested'; nowMs: number; cursor?: string | null | undefined}
   | {type: 'stream.active'; next: string | null; truncated: boolean; complete?: boolean | undefined; nowMs: number}
   | {type: 'stream.event'; event: EventDescriptor}
   | {type: 'heartbeat'; next: string | null; nowMs: number}
@@ -194,12 +194,20 @@ export function protocolFold(
       if (model.catchUp !== undefined && model.pages >= model.catchUp.maxPages) {
         return completeCatchUp(model, model, []);
       }
-      const next: ClientModel = {...model, pages: model.pages + 1};
+      // The kickoff carries the persisted cursor; the runner reports from it
+      // while the fold has not advanced past it yet.
+      const synced = msg.cursor !== undefined && msg.cursor !== model.cursor
+        ? {...model, cursor: msg.cursor}
+        : model;
+      const next: ClientModel = {...synced, pages: synced.pages + 1};
       return {model: next, cmds: [{type: 'transport.fetchPage', cursor: next.cursor}]};
     }
     case 'stream.requested': {
       if (!isLiveClient(model)) return {model, cmds: []};
-      return {model, cmds: [{type: 'transport.openStream', cursor: model.cursor}]};
+      const synced = msg.cursor !== undefined && msg.cursor !== model.cursor
+        ? {...model, cursor: msg.cursor}
+        : model;
+      return {model: synced, cmds: [{type: 'transport.openStream', cursor: synced.cursor}]};
     }
     case 'stream.active': {
       const before = model.cursor;

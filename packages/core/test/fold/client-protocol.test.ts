@@ -276,6 +276,16 @@ describe('transport kickoff and source status', () => {
     expect(model.status).toEqual({state: 'starting'});
   });
 
+  it('seeds the fold cursor from the kickoff without checkpointing', () => {
+    const {model: poll, cmds: pollCmds} = run([{type: 'poll.page-requested', cursor: 'c9', nowMs: 100}]);
+    expect(poll.cursor).toBe('c9');
+    expect(poll.pages).toBe(1);
+    expect(pollCmds).toEqual([[{type: 'transport.fetchPage', cursor: 'c9'}]]);
+    const {model: stream, cmds: streamCmds} = run([{type: 'stream.requested', cursor: 'c9', nowMs: 100}]);
+    expect(stream.cursor).toBe('c9');
+    expect(streamCmds).toEqual([[{type: 'transport.openStream', cursor: 'c9'}]]);
+  });
+
   it('delivers source status without touching cursor or seen', () => {
     const {model, cmds} = run([
       {type: 'stream.active', next: 'c1', truncated: false, nowMs: 100},

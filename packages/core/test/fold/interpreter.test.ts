@@ -603,3 +603,54 @@ describe('transport attach', () => {
     interp.close();
   });
 });
+
+describe('clientSettled', () => {
+  it('resolves immediately when the client never started', async () => {
+    const {interp} = setup();
+    await interp.start();
+    await expect(interp.clientSettled('w1')).resolves.toBeUndefined();
+    expect(interp.errors).toEqual([]);
+    interp.close();
+  });
+
+  it('resolves when the client leaves starting for active', async () => {
+    const {interp} = setup();
+    await interp.start();
+    await interp.dispatchClient('w1', {type: 'stream.requested', nowMs: 100});
+    expect(interp.clientModel('w1')?.status).toMatchObject({state: 'starting'});
+    const settled = interp.clientSettled('w1');
+    await interp.dispatchClient('w1', {type: 'stream.active', next: 'c1', truncated: false, nowMs: 200});
+    await expect(settled).resolves.toMatchObject({status: {state: 'active'}});
+    expect(interp.errors).toEqual([]);
+    interp.close();
+  });
+
+  it('resolves with the failed model on terminal failure', async () => {
+    const {interp} = setup();
+    await interp.start();
+    await interp.dispatchClient('w1', {type: 'stream.requested', nowMs: 100});
+    const settled = interp.clientSettled('w1');
+    await interp.dispatchClient('w1', {type: 'failed', error: 'nope', retryable: false, nowMs: 200, jitter01: 0});
+    await expect(settled).resolves.toMatchObject({status: {state: 'failed'}});
+    expect(interp.errors).toEqual([]);
+    interp.close();
+  });
+
+  it('keeps waiting through retrying; close resolves it', async () => {
+    const {calls, interp} = setup();
+    await interp.start();
+    await interp.dispatchClient('w1', {type: 'poll.page-requested', nowMs: 100});
+    await interp.dispatchClient('w1', {type: 'failed', error: 'reset', retryable: true, nowMs: 100, jitter01: 1});
+    expect(interp.clientModel('w1')?.status.state).toBe('retrying');
+    let resolved = false;
+    const settled = interp.clientSettled('w1').then(model => {
+      resolved = true;
+      return model;
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(resolved).toBe(false);
+    expect(calls.transportFetchPage).toHaveLength(1);
+    interp.close();
+    await expect(settled).resolves.toMatchObject({status: {state: 'retrying'}});
+  });
+});
