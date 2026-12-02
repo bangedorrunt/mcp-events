@@ -38,6 +38,7 @@ export type { LockHandle, LockOptions } from "./state/lock.js";
 export { createSeenSet } from "./internals.js";
 export type { OpenStateStoreOptions, StateStore } from "./state/store.js";
 export { openStateStore, scopedEventSeenKey, scopedEventPendingId, scopedGapPendingId } from "./state/store.js";
+export { degradeToTmpStore, type DegradedStoreItem } from "./state/degrade.js";
 export type { LegacyReader, LegacyStateSnapshot, MigrationResult } from "./internals.js";
 export type { MigrateOptions } from "./internals.js";
 /** @deprecated Import from "@mcp-events/core/internals" instead. */
