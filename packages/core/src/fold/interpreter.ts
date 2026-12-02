@@ -116,10 +116,20 @@ function slotKey(slot: Slot): string {
 }
 
 function describeItem(item: PendingItemV1): ItemDescriptor {
+  // Pending rows may carry the legacy stored envelope
+  // {server, watch, observation}; unwrap it to the inner observation.
+  const outer = item.observation as unknown as {
+    type?: unknown;
+    observation?: unknown;
+  };
+  const inner = outer !== null && typeof outer === 'object' && outer.type === undefined && typeof outer.observation === 'object' && outer.observation !== null
+    ? (outer.observation as {type?: unknown})
+    : outer;
+  const kind = inner.type === 'event' ? 'event' : inner.type === 'gap' ? 'gap' : 'status';
   return {
     id: item.id as ItemId,
     watch: item.watchKey,
-    kind: item.observation.type,
+    kind,
     byteLength: Buffer.byteLength(JSON.stringify(item.observation), 'utf8'),
   };
 }
@@ -443,7 +453,17 @@ export class EventsInterpreter {
             await this.onStoreFailure(result.error, 'claim');
             break;
           }
-          if (result.value.length === 0) break;
+          if (result.value.length === 0) {
+            // Nothing claimable: report the empty round trip so an open
+            // demand resolves instead of hanging on a silent claim.
+            await this.dispatch({kind: 'delivery'}, async () => {
+              const next = this.deliveryFold(this.delivery, {type: 'items.stored', items: [], claimId: null});
+              this.delivery = next.model;
+              await this.execute({kind: 'delivery'}, next.cmds);
+            });
+            await this.maybeRecover();
+            break;
+          }
           let claimId: string | undefined;
           try {
             claimId = this.claimIdFor(cmd.owner, result.value);

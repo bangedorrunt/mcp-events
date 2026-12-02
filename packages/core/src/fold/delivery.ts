@@ -89,11 +89,16 @@ export type DeliveryModel =
       pending: {owner: string; max: number; ceilingMs: number} | null;
       /** Serve awaiting probe confirmations; superseded by the next demand. */
       pendingServe: PendingServe | null;
+      /** Demand waiting on a fresh claim round trip. Set when a drain or
+       * offer finds nothing held; answered exactly once when the claim
+       * resolves (batch, or empty if it returns nothing or fails), then
+       * cleared. Superseded by the next demand. */
+      pendingDemand: {kind: 'offer' | 'drain'; maxEvents: number; maxBytes: number} | null;
     }
   | {kind: 'closed'};
 
 export type DeliveryMsg =
-  | {type: 'items.stored'; items: ItemDescriptor[]; claimId: ClaimId}
+  | {type: 'items.stored'; items: ItemDescriptor[]; claimId: ClaimId | null}
   | {type: 'drain.requested'; maxEvents: number; maxBytes: number}
   | {type: 'offer.requested'}
   | {type: 'batch.acked'; batchId: string}
@@ -120,7 +125,7 @@ export type DeliveryCmd =
   | {type: 'respond.empty'; reason: string};
 
 export function initialDelivery(): DeliveryModel {
-  return {kind: 'open', held: [], parkedWaiters: 0, offer: {kind: 'none'}, handedOff: [], persistence: {kind: 'durable'}, pending: null, pendingServe: null};
+  return {kind: 'open', held: [], parkedWaiters: 0, offer: {kind: 'none'}, handedOff: [], persistence: {kind: 'durable'}, pending: null, pendingServe: null, pendingDemand: null};
 }
 
 /** Serve cap for offer.requested (mirrors agy MAX_BATCH_ITEMS). */
@@ -295,13 +300,57 @@ export function createDeliveryFold(options: {owner: string; claimCeilingMs?: num
         return {model: closed, cmds};
       }
       case 'items.stored': {
+        // A null claim id means the claim round trip found nothing claimable.
+        // Answer an open demand with empty; otherwise just clear the pending
+        // claim. (The interpreter only sends null with an empty item list.)
+        if (msg.claimId === null) {
+          const clearedNc: DeliveryModel = {...model, pending: null};
+          const demandNc = model.pendingDemand;
+          if (demandNc === null) {
+            return {model: clearedNc, cmds: [...renewalFlip(wasOutstanding, outstanding(clearedNc))]};
+          }
+          const answeredNc: DeliveryModel = {...clearedNc, pendingDemand: null};
+          return {
+            model: answeredNc,
+            cmds: [{type: 'respond.empty', reason: 'empty'}, ...renewalFlip(wasOutstanding, outstanding(answeredNc))],
+          };
+        }
         const statusIds = msg.items.filter(item => item.kind === 'status').map(item => item.id);
         const rest = msg.items.filter(item => item.kind !== 'status');
-        const held = [...model.held, ...rest.map(item => ({item, claimId: msg.claimId}))];
+        const claimId: ClaimId = msg.claimId;
+        const fresh: HeldItem[] = rest.map(item => ({item, claimId}));
+        const held = [...model.held, ...fresh];
         const next: DeliveryModel = {...model, held, pending: null};
         const cmds: DeliveryCmd[] = [];
-        if (statusIds.length > 0) cmds.push({type: 'store.dropStatus', claimId: msg.claimId, itemIds: statusIds});
-        return {model: next, cmds: [...cmds, ...renewalFlip(wasOutstanding, outstanding(next))]};
+        if (statusIds.length > 0) cmds.push({type: 'store.dropStatus', claimId, itemIds: statusIds});
+        const demand = model.pendingDemand;
+        if (demand === null) {
+          return {model: next, cmds: [...cmds, ...renewalFlip(wasOutstanding, outstanding(next))]};
+        }
+        // The demand that triggered this claim is still open: serve the fresh
+        // arrivals straight away (a fresh claim is proof of liveness, no
+        // re-probe). Leftovers join the previously held items.
+        const {taken, leftovers} = takeFrom(fresh, demand.maxEvents, demand.maxBytes);
+        const settled: DeliveryModel = {...next, held: [...leftovers, ...model.held], pendingDemand: null};
+        if (taken.length === 0) {
+          return {
+            model: settled,
+            cmds: [...cmds, {type: 'respond.empty', reason: 'empty'}, ...renewalFlip(wasOutstanding, outstanding(settled))],
+          };
+        }
+        const batch = batchOf(taken);
+        if (demand.kind === 'offer') {
+          const offered: DeliveryModel = {...settled, offer: {kind: 'offered', batch}};
+          return {
+            model: offered,
+            cmds: [...cmds, {type: 'respond.batch', batch}, ...renewalFlip(wasOutstanding, outstanding(offered))],
+          };
+        }
+        const handed: DeliveryModel = {...settled, handedOff: [...settled.handedOff, batch]};
+        return {
+          model: handed,
+          cmds: [...cmds, {type: 'respond.batch', batch}, ...renewalFlip(wasOutstanding, outstanding(handed))],
+        };
       }
       case 'drain.requested':
       case 'offer.requested': {
@@ -326,19 +375,24 @@ export function createDeliveryFold(options: {owner: string; claimCeilingMs?: num
         }
         const {taken} = serve(model, maxEvents, maxBytes);
         if (taken.length === 0) {
-          const next: DeliveryModel = {...model, pendingServe: null};
-          // A degraded store takes no new claims; the host re-demands after
-          // recovery. The pending claim (if any) is retried by the
-          // store-retry tick, not by piling on here.
+          // Nothing held: claim first, answer when the claim resolves. The
+          // demand stays open (pendingDemand); items.stored serves or empties
+          // it, so one demand always gets exactly one answer.
+          const pendingDemand = {
+            kind: (msg.type === 'offer.requested' ? 'offer' : 'drain') as 'offer' | 'drain',
+            maxEvents: Math.max(0, Math.floor(maxEvents)),
+            maxBytes: Math.max(0, maxBytes),
+          };
+          const next: DeliveryModel = {...model, pendingServe: null, pendingDemand};
+          // A degraded store takes no new claims; answer empty now and let
+          // the host re-demand after recovery. The pending claim (if any)
+          // is retried by the store-retry tick, not by piling on here.
           if (next.persistence.kind === 'degraded') {
-            return {model: next, cmds: [{type: 'respond.empty', reason: 'empty'}]};
+            return {model: {...next, pendingDemand: null}, cmds: [{type: 'respond.empty', reason: 'empty'}]};
           }
           const pending = {owner, max: Math.max(0, Math.floor(maxEvents)), ceilingMs};
           const withPending: DeliveryModel = {...next, pending};
-          const cmds: DeliveryCmd[] = [
-            {type: 'store.claim', ...pending},
-            {type: 'respond.empty', reason: 'empty'},
-          ];
+          const cmds: DeliveryCmd[] = [{type: 'store.claim', ...pending}];
           return {model: withPending, cmds: [...cmds, ...renewalFlip(wasOutstanding, outstanding(withPending))]};
         }
         // Probe the backing claims fenced first; the respond follows only
@@ -356,13 +410,17 @@ export function createDeliveryFold(options: {owner: string; claimCeilingMs?: num
         const renewals = awaiting.map(
           (claimId): DeliveryCmd => ({type: 'store.renew', claimId}),
         );
-        return {model: {...model, pendingServe}, cmds: renewals};
+        return {model: {...model, pendingServe, pendingDemand: null}, cmds: renewals};
       }
       case 'batch.acked': {
         const fromOffer = model.offer.kind === 'offered' && model.offer.batch.batchId === msg.batchId
           ? model.offer.batch
           : undefined;
-        const handedIndex = model.handedOff.findIndex(batch => batch.batchId === msg.batchId);
+        // Redelivery re-serves the same items under the same deterministic
+        // id, so several generations can share it. Ack the newest (its
+        // claims are the live ones) and drop every same-id entry: one ack
+        // resolves the items, and stale generations converge with it.
+        const handedIndex = model.handedOff.findLastIndex(batch => batch.batchId === msg.batchId);
         const done = fromOffer ?? (handedIndex >= 0 ? model.handedOff[handedIndex]! : undefined);
         if (!done) return {model, cmds: []};
         // Fan out per claim subset: each backing claim is acked for exactly
@@ -372,7 +430,7 @@ export function createDeliveryFold(options: {owner: string; claimCeilingMs?: num
           claimId: cl.claimId,
           itemIds: [...cl.itemIds],
         }));
-        const handedOff = handedIndex >= 0 ? model.handedOff.filter((_, index) => index !== handedIndex) : model.handedOff;
+        const handedOff = handedIndex >= 0 ? model.handedOff.filter(batch => batch.batchId !== msg.batchId) : model.handedOff;
         const next: DeliveryModel = {
           ...model,
           offer: fromOffer ? {kind: 'none'} : model.offer,
@@ -384,7 +442,9 @@ export function createDeliveryFold(options: {owner: string; claimCeilingMs?: num
         const fromOffer = model.offer.kind === 'offered' && model.offer.batch.batchId === msg.batchId
           ? model.offer.batch
           : undefined;
-        const handedIndex = model.handedOff.findIndex(batch => batch.batchId === msg.batchId);
+        // Same newest-generation rule as batch.acked: release the live
+        // claims, drop every same-id entry.
+        const handedIndex = model.handedOff.findLastIndex(batch => batch.batchId === msg.batchId);
         const forgotten = fromOffer ?? (handedIndex >= 0 ? model.handedOff[handedIndex]! : undefined);
         if (!forgotten) return {model, cmds: []};
         // Drop the batch record and release its claims so the store can
@@ -397,7 +457,7 @@ export function createDeliveryFold(options: {owner: string; claimCeilingMs?: num
         ).map(
           (claimId): DeliveryCmd => ({type: 'store.release', claimId}),
         );
-        const handedOff = handedIndex >= 0 ? model.handedOff.filter((_, index) => index !== handedIndex) : model.handedOff;
+        const handedOff = handedIndex >= 0 ? model.handedOff.filter(batch => batch.batchId !== msg.batchId) : model.handedOff;
         const next: DeliveryModel = {
           ...model,
           offer: fromOffer ? {kind: 'none'} : model.offer,
@@ -458,22 +518,48 @@ export function createDeliveryFold(options: {owner: string; claimCeilingMs?: num
         // and arm the retry tick. Held/offered/handedOff memory is left
         // alone — the next serve or renewal probes fenced, and dead claims
         // converge out through claim.probeFailed.
+        const already = model.persistence.kind === 'degraded';
         const next: DeliveryModel = {
           ...model,
-          persistence: {
-            kind: 'degraded',
-            warning: {code: 'PERSISTENCE_UNAVAILABLE', operation: 'write', message: msg.error},
-          },
+          persistence: model.persistence.kind === 'degraded'
+            ? model.persistence
+            : {
+                kind: 'degraded',
+                warning: {code: 'PERSISTENCE_UNAVAILABLE', operation: 'write', message: msg.error},
+              },
         };
-        if (msg.op === 'reseed') {
-          return {model: next, cmds: [{type: 'timer.schedule', tag: 'store-retry', ms: DELIVERY_STORE_RETRY_MS}]};
+        // A failed reseed only re-arms the timer: the host was already told,
+        // and re-ordering reseed here would self-loop failed → reseed →
+        // failed. The tick and the next failure keep recovery moving.
+        // Likewise, repeat failures while already degraded re-arm without
+        // another notify or reseed order.
+        // Every path below answers an open demand first (empty — nothing is
+        // servable through a broken store), so no waiter ever hangs on a
+        // failure regardless of which branch runs.
+        if (msg.op === 'reseed' || already) {
+          if (model.pendingDemand === null) {
+            return {model: next, cmds: [{type: 'timer.schedule', tag: 'store-retry', ms: DELIVERY_STORE_RETRY_MS}]};
+          }
+          return {
+            model: {...next, pendingDemand: null},
+            cmds: [
+              {type: 'respond.empty', reason: 'empty'},
+              {type: 'timer.schedule', tag: 'store-retry', ms: DELIVERY_STORE_RETRY_MS},
+            ],
+          };
         }
         const cmds: DeliveryCmd[] = [
           {type: 'notify.text', text: `event store unavailable, delivery degraded: ${msg.error}`},
           {type: 'store.reseed', items: [...msg.readableQueue]},
           {type: 'timer.schedule', tag: 'store-retry', ms: DELIVERY_STORE_RETRY_MS},
         ];
-        return {model: next, cmds};
+        if (model.pendingDemand === null) {
+          return {model: next, cmds};
+        }
+        return {
+          model: {...next, pendingDemand: null},
+          cmds: [...cmds, {type: 'respond.empty', reason: 'empty'}],
+        };
       }
       case 'store.ready': {
         if (model.persistence.kind === 'durable') return {model, cmds: []};
@@ -509,7 +595,10 @@ export function createDeliveryFold(options: {owner: string; claimCeilingMs?: num
           type: 'store.renew',
           claimId: claimId as ClaimId,
         }));
-        return {model, cmds: renewals};
+        // One-shot timers: re-arm while anything is still tracked, or the
+        // first tick would be the last renewal and live holds would expire.
+        if (!outstanding(model)) return {model, cmds: renewals};
+        return {model, cmds: [...renewals, {type: 'timer.schedule', tag: 'renew', ms: renewEveryMs}]};
       }
       case 'waiter.parked': {
         const next: DeliveryModel = {...model, parkedWaiters: model.parkedWaiters + 1};

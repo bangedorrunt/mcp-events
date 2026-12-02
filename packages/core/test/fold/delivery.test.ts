@@ -122,12 +122,17 @@ describe('delivery fold', () => {
     const t = rig();
     expect(t.ask(stored(['s1'], 'c1', 'status'))).toEqual([{type: 'store.dropStatus', claimId: 'c1', itemIds: ['s1']}]);
     expect(open(t.get()).held).toEqual([]);
+    // An empty drain claims first and answers once the round trip lands.
     expect(t.ask({type: 'drain.requested', maxEvents: 10, maxBytes: 1000})).toEqual([
       {type: 'store.claim', owner: 'test-owner', max: 10, ceilingMs: 60_000},
+    ]);
+    expect(t.ask({type: 'items.stored', items: [], claimId: null})).toEqual([
       {type: 'respond.empty', reason: 'empty'},
     ]);
     expect(t.ask({type: 'offer.requested'})).toEqual([
       {type: 'store.claim', owner: 'test-owner', max: 100, ceilingMs: 60_000},
+    ]);
+    expect(t.ask({type: 'items.stored', items: [], claimId: null})).toEqual([
       {type: 'respond.empty', reason: 'empty'},
     ]);
   });
@@ -263,16 +268,52 @@ describe('delivery fold', () => {
     const m = open(t.get());
     expect(m.offer).toEqual({kind: 'none'});
     expect(m.held).toEqual([]);
-    // Re-offering finds nothing held and claims anew.
+    // Re-offering finds nothing held and claims anew; the re-claimed items
+    // serve straight away because the demand is still open.
     const reoffered = t.ask({type: 'offer.requested'});
-    expect(reoffered).toContainEqual({type: 'store.claim', owner: 'test-owner', max: 100, ceilingMs: 60_000});
-    expect(batches(reoffered)).toHaveLength(0);
-    t.ask(stored(['e1', 'e2'], 'c9'));
-    t.ask({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
-    const served = t.confirmProbes();
-    expect(batches(served)[0]!.claims).toEqual([{claimId: 'c9', itemIds: ['e1', 'e2']}]);
+    expect(reoffered).toEqual([
+      {type: 'store.claim', owner: 'test-owner', max: 100, ceilingMs: 60_000},
+    ]);
+    const restocked = t.ask(stored(['e1', 'e2'], 'c9'));
+    expect(batches(restocked)).toHaveLength(1);
+    expect(batches(restocked)[0]!.claims).toEqual([{claimId: 'c9', itemIds: ['e1', 'e2']}]);
   });
 
+  it('acks the newest generation when redelivery duplicates a batch id', () => {
+    const t = rig();
+    // First generation serves and stays unacked (host write pending).
+    t.ask(stored(['e1'], 'c1'));
+    t.ask({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    const first = t.confirmProbes();
+    const id = batches(first)[0]!.batchId;
+    // The claim lapses; the same items re-enter through a fresh claim and
+    // serve again under the same deterministic id.
+    t.ask(stored(['e1'], 'c2'));
+    t.ask({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    const second = t.confirmProbes();
+    expect(batches(second)[0]!.batchId).toBe(id);
+    // One ack resolves every generation through the live claim only.
+    const done = t.ask({type: 'batch.acked', batchId: id});
+    expect(acks(done)).toEqual([{claimId: 'c2', itemIds: ['e1']}]);
+    expect(open(t.get()).handedOff).toEqual([]);
+  });
+
+  it('releases the newest generation when redelivery duplicates a batch id', () => {
+    const t = rig();
+    t.ask(stored(['e1'], 'c1'));
+    t.ask({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    const first = t.confirmProbes();
+    const id = batches(first)[0]!.batchId;
+    t.ask(stored(['e1'], 'c2'));
+    t.ask({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    t.confirmProbes();
+    // The live claim is released so the items re-enter; no same-id batch
+    // lingers holding it.
+    const done = t.ask({type: 'batch.released', batchId: id});
+    expect(done).toContainEqual({type: 'store.release', claimId: 'c2'});
+    expect(done.filter(cmd => cmd.type === 'store.release')).toHaveLength(1);
+    expect(open(t.get()).handedOff).toEqual([]);
+  });
   it('closed ignores messages and close disarms the timer', () => {
     const t = rig();
     const quiet = t.ask({type: 'closed'});
@@ -315,15 +356,19 @@ describe('delivery fold', () => {
     expect(demanded).toContainEqual({
       type: 'store.claim', owner: 'test-owner', max: 10, ceilingMs: 60_000,
     });
+    // The failed demand is answered immediately (empty) so no waiter hangs;
+    // the pending claim (not the demand) is what the retry tick re-emits.
     const failed = t.ask({type: 'store.failed', error: 'disk full', readableQueue: [prow('e9')], op: 'claim'});
     expect(failed).toContainEqual({type: 'notify.text', text: expect.stringContaining('disk full')});
     expect(failed).toContainEqual({type: 'store.reseed', items: [prow('e9')]});
     expect(failed).toContainEqual({type: 'timer.schedule', tag: 'store-retry', ms: expect.any(Number)});
+    expect(failed).toContainEqual({type: 'respond.empty', reason: 'empty'});
     const degraded = open(t.get());
     expect(degraded.persistence).toEqual({
       kind: 'degraded',
       warning: {code: 'PERSISTENCE_UNAVAILABLE', operation: 'write', message: 'disk full'},
     });
+    expect(degraded.pendingDemand).toBe(null);
     const retried = t.ask({type: 'timer.elapsed', tag: 'store-retry'});
     expect(retried).toContainEqual({
       type: 'store.claim', owner: 'test-owner', max: 10, ceilingMs: 60_000,
@@ -332,6 +377,7 @@ describe('delivery fold', () => {
     const ready = t.ask({type: 'store.ready'});
     expect(open(t.get()).persistence).toEqual({kind: 'durable'});
     expect(ready).toContainEqual({type: 'timer.cancel', tag: 'store-retry'});
+    // No open demand anymore: arrivals just wait for the next drain.
     const storedCmds = t.ask({type: 'items.stored', items: [item('e1')], claimId: c('c1')});
     expect(storedCmds).toEqual([{type: 'timer.schedule', tag: 'renew', ms: 20_000}]);
     expect(t.ask({type: 'timer.elapsed', tag: 'store-retry'})).toEqual([]);

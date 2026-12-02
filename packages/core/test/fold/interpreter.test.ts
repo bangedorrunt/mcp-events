@@ -239,16 +239,14 @@ describe('store interpreter', () => {
     const {store, timers, calls, interp} = setup();
     store.pending = [pendingItem('e1'), pendingItem('e2')];
     await interp.start();
+    // The drain claims; the fresh claim proves liveness, so the batch
+    // serves in the same round trip — no second demand needed.
     await interp.dispatchDelivery({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
-    // First drain claims; the items arrive and wait for the next demand.
     expect(ops(store, 'claim')).toBe(1);
-    expect(calls.respondBatch).toHaveLength(0);
-    expect(calls.respondEmpty).toEqual(['empty']);
-    await interp.dispatchDelivery({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
     expect(calls.respondBatch).toHaveLength(1);
     const batch = calls.respondBatch[0]!;
     expect(batch.itemIds).toEqual(['e1', 'e2']);
-    expect(ops(store, 'renew')).toBe(1);
+    expect(ops(store, 'renew')).toBe(0);
     await interp.dispatchDelivery({type: 'batch.acked', batchId: batch.batchId});
     expect(ops(store, 'ack')).toBe(1);
     expect(store.pending).toEqual([]);
@@ -346,17 +344,23 @@ describe('store interpreter', () => {
     store.throwError.renew = fenceError('claim gone');
     store.pending = [pendingItem('e1')];
     await interp.start();
+    // Fresh claims serve without probing, so the batch goes out.
     await interp.dispatchDelivery({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
-    await interp.dispatchDelivery({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
-    expect(ops(store, 'renew')).toBe(1);
-    // The batch was dropped when its probe failed; the host never got it.
-    // The aborted serve still answers (empty) so nobody hangs.
-    expect(calls.respondBatch).toHaveLength(0);
+    expect(calls.respondBatch).toHaveLength(1);
+    const batch = calls.respondBatch[0]!;
+    // The renewal timer probes the live claim and fails: the batch drops.
+    timers.fireTag('renew');
+    await vi.waitFor(() => expect(calls.notifyText.length).toBeGreaterThanOrEqual(1));
+    // Acking the dropped batch is a silent no-op: no store ack is attempted.
+    await interp.dispatchDelivery({type: 'batch.acked', batchId: batch.batchId});
     expect(ops(store, 'ack')).toBe(0);
-    // A later drain finds nothing claimable: the dead claim still holds the items.
+    // The dead claim still holds the items in the store, so nothing is
+    // claimable until it expires; simulate expiry and confirm redelivery.
+    expect(store.inflight).toHaveLength(1);
+    store.inflight = [];
     await interp.dispatchDelivery({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
     expect(ops(store, 'claim')).toBe(2);
-    expect(calls.respondEmpty).toEqual(['empty', 'empty', 'empty']);
+    expect(calls.respondBatch).toHaveLength(2);
     expect(interp.errors).toEqual([]);
     interp.close();
     expect(timers.pending.size).toBe(0);
