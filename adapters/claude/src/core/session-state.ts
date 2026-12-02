@@ -49,6 +49,9 @@ export class SessionState {
   private memSeen = new Set<string>();
   private initialized = false;
   private initPromise?: Promise<void>;
+  private memLeases = new Map<string, Map<string, object>>();
+  private memIds = new WeakMap<object, string>();
+  private memIdSeq = 0;
 
   constructor(stateDir?: string, options: SessionStateOptions = {}) {
     this.onWarning = options.onWarning;
@@ -196,6 +199,167 @@ export class SessionState {
       if (ids.length) await this.store.acknowledgePending(ids);
       await this.stamp();
     } catch (error) { this.handleWrite(error); }
+  }
+
+  /** Claim pending items for one delivery attempt. renewDeliveryClaim keeps the
+   *  lease alive across long host waits; acknowledgeDelivered drops by exact id
+   *  after the host takes the batch. Crash windows replay at most the
+   *  in-flight claim (pid-dead/ceiling reclaim), never from cursor 0. */
+  async claimForDelivery(owner: string, max: number, watchKey?: string): Promise<PendingItemV1[]> {
+    await this.initialize();
+    const n = Math.max(0, Math.min(Math.floor(max), 1000));
+    if (n === 0) return [];
+    if (!this.store || this.persistence === 'degraded') {
+      const leased = new Set<string>();
+      for (const lease of this.memLeases.values()) for (const id of lease.keys()) leased.add(id);
+      const ids = new Map<string, object>();
+      const items: PendingItemV1[] = [];
+      for (const ref of this.memPending) {
+        const item = ref as InboxItem;
+        if (watchKey !== undefined && item.watch !== watchKey) continue;
+        const id = this.memIdFor(ref, item);
+        if (leased.has(id) || ids.has(id)) continue;
+        ids.set(id, ref);
+        items.push({id, watchKey: item.watch, observation: toStored(item) as any, enqueuedAt: new Date().toISOString()});
+        if (items.length >= n) break;
+      }
+      if (items.length) this.memLeases.set(owner, ids);
+      return items;
+    }
+    try {
+      return await this.store.claimPending({owner, max: n, ...(watchKey === undefined ? {} : {watchKey}), ceilingMs: 60_000});
+    } catch (error) { this.handleWrite(error); return []; }
+  }
+
+  async renewDeliveryClaim(owner: string): Promise<void> {
+    try { await this.initialize(); } catch { return; }
+    if (!this.store || this.persistence === 'degraded') return;
+    try { await this.store.renewClaim(owner); } catch { /* best-effort: lease still valid until ceiling */ }
+  }
+
+  async acknowledgeDelivered(itemIds: readonly string[]): Promise<void> {
+    await this.initialize();
+    const ids = [...new Set(itemIds)];
+    if (!ids.length) return;
+    if (!this.store || this.persistence === 'degraded') {
+      const drop = new Set(ids);
+      const refs = new Set<object>();
+      for (const lease of this.memLeases.values()) {
+        for (const id of drop) {
+          const ref = lease.get(id);
+          if (ref) { refs.add(ref); lease.delete(id); }
+        }
+      }
+      if (refs.size) this.memPending = this.memPending.filter(ref => !refs.has(ref));
+      return;
+    }
+    try {
+      await this.store.acknowledgePending(ids);
+      this.syncMemFromStore();
+      await this.stamp();
+    } catch (error) { this.handleWrite(error); }
+  }
+
+  /** Drop precisely these inbox items (a fold-computed prefix/window), resolved
+   *  to exact store ids: events by event id, others by watchKey + observation
+   *  match. Crash windows replay at most the in-flight batch, never cursor 0. */
+  async acknowledgeDropped(items: readonly InboxItem[]): Promise<void> {
+    await this.initialize();
+    if (!items.length) return;
+    if (!this.store || this.persistence === 'degraded') {
+      const eventDrop = new Set<string>();
+      const blobNeed = new Map<string, number>();
+      for (const item of items) {
+        const obs: any = item.observation;
+        const eventId = obs?.type === 'event' ? obs.event?.eventId as string | undefined : undefined;
+        if (typeof eventId === 'string' && eventId) eventDrop.add(`event:${eventId}`);
+        else blobNeed.set(JSON.stringify(toStored(item)), (blobNeed.get(JSON.stringify(toStored(item))) ?? 0) + 1);
+      }
+      const keep: InboxItem[] = [];
+      const kept = new Set<object>();
+      for (const ref of this.memPending) {
+        const item = ref as InboxItem;
+        const obs: any = item.observation;
+        const eventId = obs?.type === 'event' ? obs.event?.eventId as string | undefined : undefined;
+        if (typeof eventId === 'string' && eventId && eventDrop.has(`event:${eventId}`)) {
+          eventDrop.delete(`event:${eventId}`);
+          this.memIds.delete(ref);
+          continue;
+        }
+        if (typeof eventId !== 'string' || !eventId) {
+          const key = JSON.stringify(toStored(item));
+          if ((blobNeed.get(key) ?? 0) > 0) {
+            blobNeed.set(key, (blobNeed.get(key) ?? 1) - 1);
+            this.memIds.delete(ref);
+            continue;
+          }
+        }
+        keep.push(item);
+        kept.add(ref);
+      }
+      this.memPending = keep;
+      for (const lease of this.memLeases.values()) {
+        for (const [id, ref] of [...lease]) if (!kept.has(ref)) lease.delete(id);
+      }
+      return;
+    }
+    try {
+      const pending = this.store.readPending().items;
+      const take = new Set(pending.map(i => i.id));
+      const ids: string[] = [];
+      const used = new Set<string>();
+      for (const item of items) {
+        const obs: any = item.observation;
+        const eventId = obs?.type === 'event' ? obs.event?.eventId as string | undefined : undefined;
+        if (typeof eventId === 'string' && eventId) {
+          const id = `event:${eventId}`;
+          if (take.has(id) && !used.has(id)) { ids.push(id); used.add(id); continue; }
+          // Fall through to observation match: wrapped observations get random store ids.
+        }
+        const key = JSON.stringify({watchKey: item.watch, observation: toStored(item)});
+        const found = pending.find(i => !used.has(i.id) && JSON.stringify({watchKey: i.watchKey, observation: i.observation}) === key);
+        if (found) { ids.push(found.id); used.add(found.id); }
+      }
+      await this.acknowledgeDelivered(ids);
+    } catch (error) { this.handleWrite(error); }
+  }
+
+  async rewriteMemory(keep: InboxItem[]): Promise<void> {
+    await this.initialize();
+    this.memPending = keep.map(i => ({server: i.server, watch: i.watch, observation: i.observation}));
+  }
+
+  async releaseDelivered(owner: string): Promise<void> {
+    try { await this.initialize(); } catch { return; }
+    // Memory leases free immediately; store claims expire via ceiling/pid-dead.
+    this.memLeases.delete(owner);
+  }
+
+  leaseInbox(items: readonly PendingItemV1[]): InboxItem[] {
+    return items.map(toInboxItem);
+  }
+
+  private memIdFor(ref: object, item: InboxItem): string {
+    const hit = this.memIds.get(ref);
+    if (hit) return hit;
+    const obs: any = item.observation;
+    const eventId = obs?.type === 'event' ? obs.event?.eventId as string | undefined : undefined;
+    const id = typeof eventId === 'string' && eventId ? `event:${eventId}` : `mem:${this.memIdSeq++}`;
+    this.memIds.set(ref, id);
+    return id;
+  }
+
+  private syncMemFromStore(): void {
+    if (!this.store) return;
+    this.memPending = this.store.readPending().items.map(toInboxItem);
+    const cursors = this.store.readCursors();
+    const next = new Map<string, string>();
+    for (const [k, v] of Object.entries(cursors.cursors)) {
+      const c = (typeof v === 'string' ? v : (v as any)?.cursor) as unknown;
+      if (typeof c === 'string') next.set(k, c);
+    }
+    this.memCursors = next;
+    this.memSeen = new Set(this.store.readSeen().ids);
   }
 
   async rewrite(keep: InboxItem[], drop: number): Promise<void> {

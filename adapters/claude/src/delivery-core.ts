@@ -90,7 +90,7 @@ function batchOf(batchId: BatchId, taken: readonly InboxItem[]): Batch {
   return {batchId, count: taken.length, events, text: renderBatch(events, batchId)};
 }
 
-function firstBatch(batchId: BatchId, queued: readonly InboxItem[]): {batch?: Batch; skipped: number} {
+export function firstBatch(batchId: BatchId, queued: readonly InboxItem[]): {batch?: Batch; skipped: number} {
   let skipped = 0;
   let rest = queued;
   while (rest.length) {

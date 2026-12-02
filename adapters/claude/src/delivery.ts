@@ -1,6 +1,6 @@
 import type {InboxItem, SessionState} from './core/index.js';
 import {
-  initialDelivery, step, type Batch, type BatchId, type DeliveryCommand, type DeliveryModel, type DeliveryMsg, type DeliveryReply, type Limits,
+  batchPrefix, firstBatch, initialDelivery, step, type Batch, type BatchId, type DeliveryCommand, type DeliveryModel, type DeliveryMsg, type DeliveryReply, type Limits,
 } from './delivery-core.js';
 
 export type {Batch, BatchId} from './delivery-core.js';
@@ -58,6 +58,8 @@ export class Delivery {
   private pushFailures = 0;
   private retryAt = 0;
   private settledId = 0;
+  /** Outstanding delivery leases by batch: renewed while the host holds the batch. */
+  private outstanding = new Set<BatchId>();
   private closed = false;
 
   constructor(private readonly options: DeliveryOptions) {
@@ -68,24 +70,34 @@ export class Delivery {
   get pending() { return this.options.state.size; }
   get offeredCount() { return this.model.offered?.events.length ?? 0; }
 
-  private async apply(msg: DeliveryMsg): Promise<DeliveryReply> {
+  private async apply(msg: DeliveryMsg, before?: {items: InboxItem[]; base?: number}): Promise<DeliveryReply> {
     const {model, commands, reply} = (this.options.fold ?? step)(this.model, msg);
     this.model = model;
-    for (const command of commands) await this.run(command);
+    for (const command of commands) await this.run(command, before);
     if (reply.kind === 'batch' && model.offered === reply.batch && !this.ordinals.has(reply.batch.batchId)) {
       this.ordinals.set(reply.batch.batchId, this.ordinals.size + 1);
     }
     return reply;
   }
 
-  private async run(command: DeliveryCommand) {
+  private async run(command: DeliveryCommand, before?: {items: InboxItem[]}) {
     switch (command.kind) {
-      case 'acknowledge':
-        await this.options.state.acknowledge(command.count);
+      case 'acknowledge': {
+        // Exact ids: the dropped mem prefix resolved against the store, so a
+        // crash replays at most the in-flight batch, never from cursor 0.
+        const dropped = (before?.items ?? this.options.state.snapshot()).slice(0, command.count);
+        await this.options.state.acknowledgeDropped(dropped);
         return;
-      case 'rewrite':
-        await this.options.state.rewrite(command.keep, command.drop);
+      }
+      case 'rewrite': {
+        const prior = before?.items ?? this.options.state.snapshot();
+        const base = before?.base ?? 0;
+        const taken = Math.max(0, prior.length - command.keep.length);
+        const dropped = prior.slice(base, base + taken);
+        await this.options.state.acknowledgeDropped(dropped);
+        await this.options.state.rewriteMemory(command.keep);
         return;
+      }
       case 'wake':
         this.wake();
         return;
@@ -134,8 +146,27 @@ export class Delivery {
   }
 
   private async offer(action: string): Promise<Batch | undefined> {
-    const reply = await this.apply({kind: 'offer', batchId: this.options.newBatchId(), queued: this.options.state.snapshot()});
-    if (reply.kind !== 'batch') return undefined;
+    if (this.model.offered) {
+      // Same batch still outstanding: no new lease, fold returns it.
+      const reply = await this.apply({kind: 'offer', batchId: this.options.newBatchId(), queued: this.options.state.snapshot()});
+      if (reply.kind !== 'batch') return undefined;
+      if (action === 'PushStart') this.pushing = reply.batch;
+      this.observe(action);
+      return reply.batch;
+    }
+    const batchId = this.options.newBatchId();
+    const before = this.options.state.snapshot();
+    // Lease the exact prefix this offer can drop or deliver (skipped status +
+    // this batch). New arrivals append after the lease.
+    const {batch: previewBatch, skipped} = firstBatch(batchId, before);
+    const want = skipped + (previewBatch ? previewBatch.count : 0);
+    if (want > 0) await this.options.state.claimForDelivery(batchId, want);
+    const reply = await this.apply({kind: 'offer', batchId, queued: before}, {items: before});
+    if (reply.kind !== 'batch') {
+      await this.options.state.releaseDelivered(batchId);
+      return undefined;
+    }
+    this.outstanding.add(batchId);
     if (action === 'PushStart') this.pushing = reply.batch;
     this.observe(action);
     return reply.batch;
@@ -147,6 +178,11 @@ export class Delivery {
     const deadline = clock.now() + Math.max(0, waitMs);
     while (!this.closed && !signal?.aborted) {
       const batch = this.mode === 'lease' ? await this.offer('ModNext') : undefined;
+      // Long host waits must not lose the lease: renew the outstanding batch.
+      const offered = this.model.offered;
+      if (offered) {
+        try { await this.options.state.renewDeliveryClaim(offered.batchId); } catch { /* best-effort */ }
+      }
       if (batch || this.model.notices.length) return {batch, notices: await this.takeNotices()};
       const remaining = deadline - clock.now();
       if (remaining <= 0) break;
@@ -164,7 +200,13 @@ export class Delivery {
   }
 
   private async settle(msg: DeliveryMsg & {kind: 'ack' | 'release'}, action?: string): Promise<boolean> {
-    const settled = (await this.apply(msg)).kind === 'settled';
+    const before = this.options.state.snapshot();
+    const settled = (await this.apply(msg, {items: before})).kind === 'settled';
+    if (settled) {
+      // ack ran through exact ids; release frees the lease for redelivery.
+      if (msg.kind === 'release') await this.options.state.releaseDelivered(msg.batchId);
+      this.outstanding.delete(msg.batchId);
+    }
     this.settledId = this.ordinals.get(msg.batchId) ?? 0;
     this.observe(action);
     return settled;
@@ -180,11 +222,18 @@ export class Delivery {
 
   /** read_events: takes the oldest batch now, skipping a batch already offered to the session. */
   async drain(): Promise<{kind: 'batch'; batch: Batch} | {kind: 'empty'} | {kind: 'full'}> {
-    const reply = await this.apply({kind: 'drain', batchId: this.options.newBatchId(), queued: this.options.state.snapshot()});
+    const batchId = this.options.newBatchId();
+    const before = this.options.state.snapshot();
+    const base = this.model.offered?.count ?? 0;
+    // Lease this drain's prefix window; offered items stay on their lease.
+    const want = batchPrefix(before.slice(base)).length;
+    if (want > 0) await this.options.state.claimForDelivery(batchId, want);
+    const reply = await this.apply({kind: 'drain', batchId, queued: before}, {items: before, base});
     if (reply.kind === 'batch') {
       this.observe('ReadEvents');
       return reply;
     }
+    await this.options.state.releaseDelivered(batchId);
     return reply.kind === 'full' ? {kind: 'full'} : {kind: 'empty'};
   }
 
@@ -196,6 +245,8 @@ export class Delivery {
     const servers = [...new Set(batch.events.map(item => item.server))].join(',');
     const watches = [...new Set(batch.events.map(item => item.watch))].join(',');
     try {
+      // Renew before the push so a slow channel write keeps the lease.
+      try { await this.options.state.renewDeliveryClaim(batch.batchId); } catch { /* best-effort */ }
       await route.push(batch.text, {batch_id: batch.batchId, count: String(batch.events.length), servers, watches});
       this.pushing = undefined;
       this.pushFailures = 0;
