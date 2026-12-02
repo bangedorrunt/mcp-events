@@ -57,6 +57,22 @@ export type Persistence =
   | {kind: 'durable'}
   | {kind: 'degraded'; warning: {code: string; operation: string; message: string}};
 
+export type StoreOp = 'claim' | 'renew' | 'ack' | 'dropStatus' | 'reseed';
+
+/** A serve awaiting probe confirmations. The fold emits renews on demand,
+ * then responds only after every backing claim confirms live — a respond is
+ * never emitted in the same command list as a store arm it depends on. */
+export type PendingServe = {
+  kind: 'offer' | 'drain';
+  maxEvents: number;
+  maxBytes: number;
+  awaiting: ClaimId[];
+  confirmed: ClaimId[];
+  /** Re-serve of a memoized offer: respond as-is on completion, no rebuild. */
+  memo: BatchView | null;
+};
+
+/** One record whose parts are each exact: at most one offered batch (the
 /** One record whose parts are each exact: at most one offered batch (the
  * relay protocol offers one at a time), any number handed off, both parts
  * coexisting as they do today. No boolean soup, no impossible states. */
@@ -71,6 +87,8 @@ export type DeliveryModel =
       /** Most recent unanswered store.claim; re-emitted on the store-retry
        * tick while degraded. Cleared by any items.stored. */
       pending: {owner: string; max: number; ceilingMs: number} | null;
+      /** Serve awaiting probe confirmations; superseded by the next demand. */
+      pendingServe: PendingServe | null;
     }
   | {kind: 'closed'};
 
@@ -82,7 +100,7 @@ export type DeliveryMsg =
   | {type: 'batch.released'; batchId: string}
   | {type: 'claim.probeFailed'; claimId: ClaimId}
   | {type: 'claim.renewed'; claimId: ClaimId}
-  | {type: 'store.failed'; error: string; readableQueue: PendingItemV1[] }
+  | {type: 'store.failed'; error: string; readableQueue: PendingItemV1[]; op: StoreOp}
   | {type: 'store.ready'}
   | {type: 'timer.elapsed'; tag: 'renew' | 'store-retry'}
   | {type: 'waiter.parked'} | {type: 'waiter.unparked'}
@@ -102,7 +120,7 @@ export type DeliveryCmd =
   | {type: 'respond.empty'; reason: string};
 
 export function initialDelivery(): DeliveryModel {
-  return {kind: 'open', held: [], parkedWaiters: 0, offer: {kind: 'none'}, handedOff: [], persistence: {kind: 'durable'}, pending: null};
+  return {kind: 'open', held: [], parkedWaiters: 0, offer: {kind: 'none'}, handedOff: [], persistence: {kind: 'durable'}, pending: null, pendingServe: null};
 }
 
 /** Serve cap for offer.requested (mirrors agy MAX_BATCH_ITEMS). */
@@ -185,20 +203,71 @@ export function createDeliveryFold(options: {owner: string}): DeliveryFold {
     return [];
   }
 
-  function serve(model: Extract<DeliveryModel, {kind: 'open'}>, maxEvents: number, maxBytes: number): {
+  function takeFrom(items: HeldItem[], maxEvents: number, maxBytes: number): {
     taken: HeldItem[];
     leftovers: HeldItem[];
   } {
     const take = Math.max(0, Math.floor(maxEvents));
     const taken: HeldItem[] = [];
     let bytes = 0;
-    for (const held of model.held) {
+    for (const held of items) {
       if (taken.length >= take) break;
       bytes += held.item.byteLength;
       if (taken.length > 0 && bytes > Math.max(0, maxBytes)) break;
       taken.push(held);
     }
-    return {taken, leftovers: model.held.slice(taken.length)};
+    return {taken, leftovers: items.slice(taken.length)};
+  }
+
+  function serve(model: Extract<DeliveryModel, {kind: 'open'}>, maxEvents: number, maxBytes: number): {
+    taken: HeldItem[];
+    leftovers: HeldItem[];
+  } {
+    return takeFrom(model.held, maxEvents, maxBytes);
+  }
+
+  /**
+   * Finish a pending serve whose probes all confirmed. Rebuilds the batch
+   * from currently-held items with confirmed claims, or re-responds the
+   * memoized batch for an offer re-serve.
+   */
+  function completeServe(
+    model: Extract<DeliveryModel, {kind: 'open'}>,
+    serveState: NonNullable<Extract<DeliveryModel, {kind: 'open'}>['pendingServe']>,
+    wasOutstanding: boolean,
+  ): {model: Extract<DeliveryModel, {kind: 'open'}>; cmds: DeliveryCmd[]} {
+    if (serveState.memo !== null) {
+      const next: DeliveryModel = {...model, pendingServe: null};
+      return {
+        model: next,
+        cmds: [{type: 'respond.batch', batch: serveState.memo}, ...renewalFlip(wasOutstanding, outstanding(next))],
+      };
+    }
+    const confirmed = new Set(serveState.confirmed.map(String));
+    const servable = model.held.filter(item => confirmed.has(item.claimId as string));
+    const {taken, leftovers} = takeFrom(servable, serveState.maxEvents, serveState.maxBytes);
+    const takenIds = new Set(taken.map(item => item.item.id as string));
+    const held = model.held.filter(item => !takenIds.has(item.item.id as string));
+    if (taken.length === 0) {
+      const next: DeliveryModel = {...model, held, pendingServe: null};
+      return {
+        model: next,
+        cmds: [{type: 'respond.empty', reason: 'empty'}, ...renewalFlip(wasOutstanding, outstanding(next))],
+      };
+    }
+    const batch = batchOf(taken);
+    if (serveState.kind === 'offer') {
+      const next: DeliveryModel = {...model, held, offer: {kind: 'offered', batch}, pendingServe: null};
+      return {
+        model: next,
+        cmds: [{type: 'respond.batch', batch}, ...renewalFlip(wasOutstanding, outstanding(next))],
+      };
+    }
+    const next: DeliveryModel = {...model, held, handedOff: [...model.handedOff, batch], pendingServe: null};
+    return {
+      model: next,
+      cmds: [{type: 'respond.batch', batch}, ...renewalFlip(wasOutstanding, outstanding(next))],
+    };
   }
 
   function batchOf(taken: HeldItem[]): BatchView {
@@ -235,15 +304,25 @@ export function createDeliveryFold(options: {owner: string}): DeliveryFold {
         const maxEvents = msg.type === 'drain.requested' ? msg.maxEvents : OFFER_MAX_ITEMS;
         const maxBytes = msg.type === 'drain.requested' ? msg.maxBytes : OFFER_MAX_BYTES;
         if (msg.type === 'offer.requested' && model.offer.kind === 'offered') {
-          // Re-serve the memoized offer: probe its claims fenced, then respond.
-          const renewals = distinctClaims(model.offer.batch.claims.map(cl => ({claimId: cl.claimId}))).map(
+          // Re-serve the memoized offer: probe its claims fenced, then
+          // re-respond the same batch once every claim confirms live.
+          const awaiting = distinctClaims(model.offer.batch.claims.map(cl => ({claimId: cl.claimId})));
+          const pendingServe: PendingServe = {
+            kind: 'offer',
+            maxEvents: OFFER_MAX_ITEMS,
+            maxBytes: OFFER_MAX_BYTES,
+            awaiting,
+            confirmed: [],
+            memo: model.offer.batch,
+          };
+          const renewals = awaiting.map(
             (claimId): DeliveryCmd => ({type: 'store.renew', claimId}),
           );
-          return {model, cmds: [...renewals, {type: 'respond.batch', batch: model.offer.batch}]};
+          return {model: {...model, pendingServe}, cmds: renewals};
         }
-        const {taken, leftovers} = serve(model, maxEvents, maxBytes);
+        const {taken} = serve(model, maxEvents, maxBytes);
         if (taken.length === 0) {
-          const next: DeliveryModel = {...model, held: leftovers};
+          const next: DeliveryModel = {...model, pendingServe: null};
           // A degraded store takes no new claims; the host re-demands after
           // recovery. The pending claim (if any) is retried by the
           // store-retry tick, not by piling on here.
@@ -258,22 +337,22 @@ export function createDeliveryFold(options: {owner: string}): DeliveryFold {
           ];
           return {model: withPending, cmds: [...cmds, ...renewalFlip(wasOutstanding, outstanding(withPending))]};
         }
-        const batch = batchOf(taken);
-        const renewals = distinctClaims(taken).map(
+        // Probe the backing claims fenced first; the respond follows only
+        // after every claim confirms live via claim.renewed. A respond is
+        // never emitted in the same command list as a store arm it depends on.
+        const awaiting = distinctClaims(model.held);
+        const pendingServe: PendingServe = {
+          kind: msg.type === 'offer.requested' ? 'offer' : 'drain',
+          maxEvents: Math.max(0, Math.floor(maxEvents)),
+          maxBytes: Math.max(0, maxBytes),
+          awaiting,
+          confirmed: [],
+          memo: null,
+        };
+        const renewals = awaiting.map(
           (claimId): DeliveryCmd => ({type: 'store.renew', claimId}),
         );
-        if (msg.type === 'offer.requested') {
-          const next: DeliveryModel = {...model, held: leftovers, offer: {kind: 'offered', batch}};
-          return {
-            model: next,
-            cmds: [...renewals, {type: 'respond.batch', batch}, ...renewalFlip(wasOutstanding, outstanding(next))],
-          };
-        }
-        const next: DeliveryModel = {...model, held: leftovers, handedOff: [...model.handedOff, batch]};
-        return {
-          model: next,
-          cmds: [...renewals, {type: 'respond.batch', batch}, ...renewalFlip(wasOutstanding, outstanding(next))],
-        };
+        return {model: {...model, pendingServe}, cmds: renewals};
       }
       case 'batch.acked': {
         const fromOffer = model.offer.kind === 'offered' && model.offer.batch.batchId === msg.batchId
@@ -335,7 +414,13 @@ export function createDeliveryFold(options: {owner: string}): DeliveryFold {
         const handedOff = model.handedOff.filter(batch =>
           !batch.claims.some(cl => (cl.claimId as string) === dead),
         );
-        const next: DeliveryModel = {...model, held, offer, handedOff};
+        // A dead claim aborts the outstanding serve, if it was involved:
+        // the host re-demands and the survivors serve then.
+        const serve = model.pendingServe;
+        const involved = serve !== null && [...serve.awaiting, ...serve.confirmed].some(
+          id => (id as string) === dead,
+        );
+        const next: DeliveryModel = {...model, held, offer, handedOff, pendingServe: involved ? null : model.pendingServe};
         // The host may still hold the dropped batches; their acks will never
         // arrive, so say so once. Offered-only drops re-serve silently on the
         // next offer.requested.
@@ -346,8 +431,18 @@ export function createDeliveryFold(options: {owner: string}): DeliveryFold {
         return {model: next, cmds: [...cmds, ...renewalFlip(wasOutstanding, outstanding(next))]};
       }
       case 'claim.renewed': {
-        // Liveness confirmation; nothing is tracked pending a renew, so no-op.
-        return {model, cmds: []};
+        // A probe confirmation only matters to an outstanding serve that is
+        // still waiting on this claim. Anything else (timer renewals, stale
+        // probes) is a no-op.
+        const serve = model.pendingServe;
+        if (serve === null || !serve.awaiting.some(id => (id as string) === (msg.claimId as string))) {
+          return {model, cmds: []};
+        }
+        const awaiting = serve.awaiting.filter(id => (id as string) !== (msg.claimId as string));
+        if (awaiting.length > 0) {
+          return {model: {...model, pendingServe: {...serve, awaiting, confirmed: [...serve.confirmed, msg.claimId]}}, cmds: []};
+        }
+        return completeServe(model, {...serve, awaiting, confirmed: [...serve.confirmed, msg.claimId]}, wasOutstanding);
       }
       case 'store.failed': {
         // Degrade is a fold decision: stop trusting the store for new
@@ -362,6 +457,9 @@ export function createDeliveryFold(options: {owner: string}): DeliveryFold {
             warning: {code: 'PERSISTENCE_UNAVAILABLE', operation: 'write', message: msg.error},
           },
         };
+        if (msg.op === 'reseed') {
+          return {model: next, cmds: [{type: 'timer.schedule', tag: 'store-retry', ms: DELIVERY_STORE_RETRY_MS}]};
+        }
         const cmds: DeliveryCmd[] = [
           {type: 'notify.text', text: `event store unavailable, delivery degraded: ${msg.error}`},
           {type: 'store.reseed', items: [...msg.readableQueue]},

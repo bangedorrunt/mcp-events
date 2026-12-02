@@ -400,7 +400,7 @@ export class EventsInterpreter {
       .inflight?.find(claim => claim.owner === owner && ids.every(id => claim.itemIds.includes(id)))?.id;
   }
 
-  private async onStoreFailure(error: unknown): Promise<void> {
+  private async onStoreFailure(error: unknown, op: 'claim' | 'renew' | 'ack' | 'dropStatus' | 'reseed'): Promise<void> {
     const readableQueue = await this.readReadableQueue();
     await this.dispatch({kind: 'delivery'}, async () => {
       const message = error instanceof Error ? error.message : String(error);
@@ -408,6 +408,7 @@ export class EventsInterpreter {
         type: 'store.failed',
         error: message,
         readableQueue,
+        op,
       });
       this.delivery = result.model;
       await this.execute({kind: 'delivery'}, result.cmds);
@@ -426,7 +427,6 @@ export class EventsInterpreter {
     slot: Slot,
     cmds: ReadonlyArray<DeliveryCmd | NoticeCmd | WatchLifecycleCmd | ClientCmd>,
   ): Promise<void> {
-    let skipRespondBatch = false;
     for (const cmd of cmds) {
       if (this.closed) return;
       switch (cmd.type) {
@@ -435,8 +435,7 @@ export class EventsInterpreter {
             this.store.claimPending({owner: cmd.owner, max: cmd.max, ceilingMs: cmd.ceilingMs}),
           );
           if (!result.ok) {
-            skipRespondBatch = true;
-            await this.onStoreFailure(result.error);
+            await this.onStoreFailure(result.error, 'claim');
             break;
           }
           if (result.value.length === 0) break;
@@ -444,13 +443,11 @@ export class EventsInterpreter {
           try {
             claimId = this.claimIdFor(cmd.owner, result.value);
           } catch (error) {
-            skipRespondBatch = true;
-            await this.onStoreFailure(error);
+            await this.onStoreFailure(error, 'claim');
             break;
           }
           if (claimId === undefined) {
-            skipRespondBatch = true;
-            await this.onStoreFailure(new Error('claim record missing after claimPending'));
+            await this.onStoreFailure(new Error('claim record missing after claimPending'), 'claim');
             break;
           }
           const items = result.value;
@@ -472,9 +469,8 @@ export class EventsInterpreter {
             this.store.acknowledgeClaim(cmd.claimId as string, {itemIds: [...cmd.itemIds], owner: this.owner}),
           );
           if (!result.ok) {
-            skipRespondBatch = true;
             if (isFenceError(result.error)) await this.onProbeFailure(cmd.claimId);
-            else await this.onStoreFailure(result.error);
+            else await this.onStoreFailure(result.error, cmd.type === 'store.dropStatus' ? 'dropStatus' : 'ack');
           } else {
             await this.maybeRecover();
           }
@@ -488,9 +484,8 @@ export class EventsInterpreter {
         case 'store.renew': {
           const result = await this.runOp('renew', () => this.store.renewClaim(this.owner, cmd.claimId as string));
           if (!result.ok) {
-            skipRespondBatch = true;
             if (isFenceError(result.error)) await this.onProbeFailure(cmd.claimId);
-            else await this.onStoreFailure(result.error);
+            else await this.onStoreFailure(result.error, 'renew');
           } else {
             await this.maybeRecover();
             await this.dispatch({kind: 'delivery'}, async () => {
@@ -504,11 +499,9 @@ export class EventsInterpreter {
         case 'store.reseed': {
           const result = await this.runOp('reseed', () => this.store.replacePendingItems([...cmd.items]));
           if (!result.ok) {
-            skipRespondBatch = true;
-            // Best-effort like release: the fold is already degraded and the
-            // retry tick keeps probing, so record instead of re-feeding and
-            // spinning a failure loop inside one dispatch.
-            this.errors.push(result.error);
+            // A failed reseed still reports: the fold decides (re-arm only),
+            // the interpreter never swallows a store outcome.
+            await this.onStoreFailure(result.error, 'reseed');
           }
           break;
         }
@@ -536,7 +529,6 @@ export class EventsInterpreter {
           break;
         }
         case 'respond.batch': {
-          if (skipRespondBatch) break;
           await this.callHost(() => this.arms.respondBatch(cmd.batch));
           break;
         }

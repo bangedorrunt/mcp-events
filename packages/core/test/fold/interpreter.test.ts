@@ -265,6 +265,10 @@ describe('store interpreter', () => {
     await interp.start();
     await interp.dispatchDelivery({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
     expect(ops(store, 'claim')).toBe(1);
+    // A failed claim never produces a batch for the host: only the empty
+    // answer to the demand itself goes out.
+    expect(calls.respondBatch).toHaveLength(0);
+    expect(calls.respondEmpty).toEqual(['empty']);
     expect(interp.deliveryModel.kind).toBe('open');
     if (interp.deliveryModel.kind !== 'open') throw new Error('unreachable');
     expect(interp.deliveryModel.persistence.kind).toBe('degraded');
@@ -282,6 +286,28 @@ describe('store interpreter', () => {
       if (interp.deliveryModel.kind !== 'open') throw new Error('unreachable');
       expect(interp.deliveryModel.persistence).toEqual({kind: 'durable'});
     });
+    expect(interp.errors).toEqual([]);
+    interp.close();
+    expect(timers.pending.size).toBe(0);
+  });
+
+  it('feeds a failed reseed back as store.failed without reordering reseed', async () => {
+    const {store, timers, calls, interp} = setup();
+    store.behavior.claim = 'throw';
+    store.throwError.claim = writeError('disk full');
+    store.behavior.reseed = 'throw';
+    store.throwError.reseed = writeError('still down');
+    await interp.start();
+    await interp.dispatchDelivery({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    // Claim failed once, reseed failed once: the host was told once, the
+    // retry timer is armed once, and nothing loops.
+    expect(ops(store, 'claim')).toBe(1);
+    expect(ops(store, 'reseed')).toBe(1);
+    expect(calls.notifyText).toHaveLength(1);
+    expect(calls.respondBatch).toHaveLength(0);
+    expect([...timers.pending.values()].filter(timer => timer.tag === 'store-retry')).toHaveLength(1);
+    if (interp.deliveryModel.kind !== 'open') throw new Error('unreachable');
+    expect(interp.deliveryModel.persistence.kind).toBe('degraded');
     expect(interp.errors).toEqual([]);
     interp.close();
     expect(timers.pending.size).toBe(0);
@@ -369,8 +395,9 @@ describe('store interpreter', () => {
       if (interp.deliveryModel.kind !== 'open') throw new Error('unreachable');
       expect(interp.deliveryModel.persistence).toEqual({kind: 'durable'});
     });
-    // Reseed failures were recorded, never thrown: no unhandled rejections.
-    expect(interp.errors.length).toBeGreaterThan(0);
+    // Reseed failures feed back as store.failed (schedule-only): nothing is
+    // recorded, nothing is thrown, the loop stays bounded per tick.
+    expect(interp.errors).toEqual([]);
     expect(calls.respondEmpty.length).toBeGreaterThanOrEqual(1);
     interp.close();
     expect(timers.pending.size).toBe(0);
