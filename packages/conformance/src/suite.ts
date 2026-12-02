@@ -6,13 +6,14 @@ import {afterEach, describe, expect, it} from 'vitest';
 import {
   createSeenSet,
   openStateStore,
-  parseSeenFile,
   readJsonFile,
   statePaths,
   storeDirForSeat,
-  withStateLock,
   writeJsonFileAtomic,
 } from '@mcp-events/core';
+// Test-harness internals (core review C10): file/lock/seen helpers live in
+// the internal entry; the public barrel no longer exposes them.
+import {parseSeenFile, withStateLock} from '@mcp-events/core/internals';
 import type {ConformanceShim} from './shim.js';
 
 function legacyFixtureDir(adapter: string): string {
@@ -162,9 +163,12 @@ export function defineConformance(shim: ConformanceShim) {
         writeFileSync(lockPath, JSON.stringify({pid: 999_999_999, ts: Date.now()}) + '\n');
         await withStateLock(lockPath, async () => {}, {timeoutMs: 200, staleAfterMs: 30_000, pollMs: 5});
 
-        // Stale takeover: old age.
+        // A live holder is never stale by age (core C4: a slow fsync or long
+        // migration holds the lock past the horizon; stealing it mid-write
+        // would leave two writers). Takeover waits instead.
         writeFileSync(lockPath, JSON.stringify({pid: process.pid, ts: Date.now() - 60_000}) + '\n');
-        await withStateLock(lockPath, async () => {}, {timeoutMs: 200, staleAfterMs: 30_000, pollMs: 5});
+        await expect(withStateLock(lockPath, async () => {}, {timeoutMs: 100, staleAfterMs: 30_000, pollMs: 5}))
+          .rejects.toThrow(/StateLockTimeout/);
       });
     });
 

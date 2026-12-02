@@ -5,7 +5,8 @@ import {fork} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {dirname} from 'node:path';
 import {describe, expect, it, afterEach} from 'vitest';
-import {openStateStore, createSeenSet, acquireStateLock, statePaths, storeDirForSeat} from '../../src/index.js';
+import {openStateStore} from '../../src/index.js';
+import {createSeenSet, acquireStateLock, statePaths, storeDirForSeat} from '../../src/internals.js';
 
 const dirs: string[] = [];
 function tempDir() {

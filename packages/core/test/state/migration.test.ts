@@ -3,7 +3,8 @@ import {tmpdir} from 'node:os';
 import {join, dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {afterEach, describe, expect, it} from 'vitest';
-import {migrateLegacyState, readPiLegacy, readClaudeLegacy, readAgyLegacy, readOpencodeLegacy, openStateStore, statePaths, storeDirForSeat} from '../../src/index.js';
+import {openStateStore} from '../../src/index.js';
+import {migrateLegacyState, readPiLegacy, readClaudeLegacy, readAgyLegacy, readOpencodeLegacy, statePaths, storeDirForSeat} from '../../src/internals.js';
 
 const dirs: string[] = [];
 function tempDir() { const d = mkdtempSync(join(tmpdir(), 'mcp-events-mig-')); dirs.push(d); return d; }

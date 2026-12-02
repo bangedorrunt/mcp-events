@@ -29,16 +29,20 @@ export type {
   WebhooksFileV1,
 } from "./state/types.js";
 export { DEFAULT_STATE_LIMITS } from "./state/types.js";
-export type { AtomicReadOptions, AtomicWriteOptions } from "./state/fs.js";
-export { ensureStateDir, readJsonFile, statePaths, storeDirForSeat, writeJsonFileAtomic } from "./state/fs.js";
+// Internal file/lock/legacy helpers (core review C10). Canonical home is
+// ./internals.js; these aliases keep current adapter and test callers
+// compiling until step 3 removes them. New code must import internals.js.
+/** @deprecated Import from "@mcp-events/core/internals" instead. */
+export { readJsonFile, statePaths, storeDirForSeat, writeJsonFileAtomic } from "./internals.js";
 export type { LockHandle, LockOptions } from "./state/lock.js";
-export { acquireStateLock, withStateLock } from "./state/lock.js";
-export type { SeenSet } from "./state/seen.js";
-export { createSeenSet, parseSeenFile } from "./state/seen.js";
+/** @deprecated Import from "@mcp-events/core/internals" instead. */
+export { acquireStateLock } from "./internals.js";
+export { createSeenSet } from "./internals.js";
 export type { OpenStateStoreOptions, StateStore } from "./state/store.js";
 export { openStateStore, scopedEventSeenKey, scopedEventPendingId, scopedGapPendingId } from "./state/store.js";
-export type { LegacyReader, LegacyStateSnapshot, MigrationResult } from "./compat/types.js";
-export type { MigrateOptions } from "./compat/migrate.js";
+export type { LegacyReader, LegacyStateSnapshot, MigrationResult } from "./internals.js";
+export type { MigrateOptions } from "./internals.js";
+/** @deprecated Import from "@mcp-events/core/internals" instead. */
 export {
   builtinLegacyReaders,
   migrateLegacyState,
@@ -46,7 +50,7 @@ export {
   readClaudeLegacy,
   readOpencodeLegacy,
   readPiLegacy,
-} from "./compat/migrate.js";
+} from "./internals.js";
 
 // Non-state core (ported from pi-mcp-events fork, stronger pieces from agy/opencode where noted)
 export { EventsClient, type ClientOptions, type CatchUpOptions, type WatchOptions, type Watch, type WatchStatus as ClientWatchStatus, type Observation } from "./client.js";
