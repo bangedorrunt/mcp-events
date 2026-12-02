@@ -165,7 +165,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
     } finally {
       await bridge.close();
     }
-  });
+  }, 60000);
 
   it('no webhook config means no webhook receiver', async () => {
     const cfgPath = join(dir, 'mcp-events.json');

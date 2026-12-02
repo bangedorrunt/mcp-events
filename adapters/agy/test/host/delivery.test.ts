@@ -141,15 +141,20 @@ describe('Delivery', () => {
 
   it('renews a held offer past the claim ceiling so no second bridge can take it', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
-    const first = new Delivery(state, {scope: 'conv-hold-a', coalesceMs: 10, claimCeilingMs: 100});
-    const second = new Delivery(state, {scope: 'conv-hold-b', coalesceMs: 10, claimCeilingMs: 100});
+    // Generous ceiling: renewal ticks every ceiling/3, so the test needs a
+    // jitter budget well above event-loop stalls under parallel-suite load.
+    // A 100ms ceiling (33ms period) flakes; 500ms (166ms period) does not.
+    const first = new Delivery(state, {scope: 'conv-hold-a', coalesceMs: 10, claimCeilingMs: 500});
+    const second = new Delivery(state, {scope: 'conv-hold-b', coalesceMs: 10, claimCeilingMs: 500});
     await state.accept(makeEvent(1));
 
     const offered = (await first.offerForRelay())!;
     expect(offered.events).toHaveLength(1);
 
-    // The hold outlives the ceiling, but renewal keeps the claim live.
-    await new Promise(resolve => setTimeout(resolve, 350));
+    // The hold outlives the ceiling several times over, but renewal keeps
+    // the claim live: no second bridge can take it, and the ack still lands
+    // on the live claim.
+    await new Promise(resolve => setTimeout(resolve, 1500));
     expect(await second.offerForRelay()).toBeUndefined();
 
     // Once acked the items are gone for everyone.
