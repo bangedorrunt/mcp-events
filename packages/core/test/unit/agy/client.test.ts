@@ -186,8 +186,10 @@ describe('EventsClient poll mode hardening', () => {
 });
 
 describe('EventsClient push stream mode liveness and recovery', () => {
-  it('enforces 3x granted heartbeatMs liveness and resets retry budget after healthy progress', async () => {
-    const {client, transport, requests} = await setup('push', {heartbeatMs: 50, retryMs: 10, maxRetries: 1});
+  it('enforces 2x granted heartbeatMs liveness and resets retry budget after healthy progress', async () => {
+    // Requested 5 s keeps the pre-active fuse (2x requested) far outside the
+    // test's control loop; the granted 40 ms governs once active arrives.
+    const {client, transport, requests} = await setup('push', {heartbeatMs: 5_000, retryMs: 10, maxRetries: 1});
     const accepted: Observation[] = [];
     const checkpoints: Array<string | null> = [];
     const watch = client.watch(
@@ -197,20 +199,21 @@ describe('EventsClient push stream mode liveness and recovery', () => {
     );
     await flush();
 
-    // Server grants heartbeatMs: 40 -> liveness timeout is 3 * 40 = 120ms.
+    // Server grants heartbeatMs: 40 -> liveness timeout is 2 * 40 = 80ms.
     transport.notify(requests[0]!, 'active', {cursor: 'c1', truncated: false, heartbeatMs: 40});
     await watch.ready;
     transport.notify(requests[0]!, 'event', makeEvent('e1', 'c2'));
     await flush();
-    await vi.advanceTimersByTimeAsync(110);
-    // Heartbeat after >= 2 * client.heartbeatMs (100ms) marks the stream healthy.
+    await vi.advanceTimersByTimeAsync(70);
+    // Heartbeat inside the window marks the stream healthy.
     transport.notify(requests[0]!, 'heartbeat', {cursor: 'c3'});
     await flush();
     expect(checkpoints).toEqual(['c1', 'c2', 'c3']);
 
-    // Let 3x granted heartbeat (120ms) expire -> stream reconnects with fresh retry budget.
-    await vi.advanceTimersByTimeAsync(130);
+    // Let 2x granted heartbeat (80ms) expire -> stream reconnects with fresh retry budget.
+    await vi.advanceTimersByTimeAsync(150);
     await vi.waitFor(() => expect(requests).toHaveLength(2));
+    await flush();
     transport.notify(requests[1]!, 'active', {cursor: 'c3', truncated: false, heartbeatMs: 40});
     await flush();
     transport.notify(requests[1]!, 'event', makeEvent('e2', 'c4'));

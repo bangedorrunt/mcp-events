@@ -44,6 +44,10 @@ export async function streamEvents(
         if (method === EventNotification.Active) {
           const message = activeNotification.parse(value);
           grantedHeartbeatMs = message.heartbeatMs ?? grantedHeartbeatMs;
+          // Arm the silence watchdog from the granted interval (2x), not the
+          // requested one: a server that grants 500 ms heartbeats is silent
+          // long before a requested 30 s horizon would notice.
+          resetDeadline(grantedHeartbeatMs * 2);
           await handlers.active(message.cursor, message.truncated);
           active = true;
           return;
@@ -70,7 +74,10 @@ export async function streamEvents(
         if (error instanceof z.ZodError) throw new EventsClientError(ErrorCode.InvalidResponse, 'Invalid event stream notification', {cause: error});
         throw error;
       } finally {
-        if (active && !streamSignal.aborted) resetDeadline(grantedHeartbeatMs * 3);
+        // Silence watchdog: every frame (active, event, heartbeat) proves
+        // the stream alive and restarts the 2x-granted deadline. The initial
+        // pre-active deadline above uses the requested interval instead.
+        if (active && !streamSignal.aborted) resetDeadline(grantedHeartbeatMs * 2);
       }
     });
     if (!active) throw new EventsClientError(ErrorCode.InvalidResponse, 'Event stream did not begin with active');

@@ -243,3 +243,35 @@ describe('push watches', () => {
     await watch.stop();
   });
 });
+
+describe('push silence watchdog', () => {
+  it('reconnects on heartbeat silence using the granted interval, keeping the last cursor', async () => {
+    // Granted 500 ms heartbeats go silent: the watchdog must fire from the
+    // granted interval (not the requested 30 s) and reconnect the stream
+    // from the last delivered cursor.
+    const {client, transport, requests} = await setup('push', {heartbeatMs: 30_000});
+    const accepted: Observation[] = [];
+    const checkpoint = vi.fn();
+    const watch = client.watch({...options, mode: 'push'}, item => { accepted.push(item); }, checkpoint);
+    await flush();
+    transport.notify(requests[0]!, 'active', {cursor: 'a', heartbeatMs: 500});
+    await watch.ready;
+    await flush();
+    for (const cursor of ['b', 'c', 'd', 'e']) {
+      transport.notify(requests[0]!, 'heartbeat', {cursor});
+      await flush();
+    }
+    expect(watch.cursor).toBe('e');
+    // Still connected just inside the watchdog window (2 x 500 ms).
+    await vi.advanceTimersByTimeAsync(900);
+    await flush();
+    expect(requests.length).toBe(1);
+    // Past the window with no heartbeat: the stream is dead, the client
+    // reconnects from the last cursor.
+    await vi.advanceTimersByTimeAsync(400);
+    await flush();
+    expect(requests.length).toBe(2);
+    expect((requests[1]!.params as {cursor?: unknown}).cursor).toBe('e');
+    await watch.stop();
+  });
+});
