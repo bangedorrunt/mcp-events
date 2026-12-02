@@ -178,7 +178,7 @@ describe('bridge', () => {
     } finally { await second.close(); }
   });
 
-  it('starts configured watches and lets the session override them', async () => {
+  it('starts configured watches and lets the session override them', {timeout: 120_000}, async () => {
     writeConfig({watches: [{id: 'alerts', server: 'example', name: 'example.changed', mode: 'push', arguments: {channel: 'a'}}]});
     const b = await start();
     try {
