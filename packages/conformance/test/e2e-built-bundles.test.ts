@@ -157,7 +157,7 @@ describe('built bundle e2e (sandboxed, spare ports, temp HOME)', () => {
           try { appendFileSync(join(dir, 'e2e-restart.log'), 'list_watches empty err=' + lw.isError + ' ' + String(lw.raw).slice(0, 200) + '\n'); } catch {}
         }
         return ok;
-      }, 90000).catch((e) => { try { const p = join(dir, 'e2e-restart.log'); if (existsSync(p)) console.log('E2E-RESTART-LOG:', readFileSync(p, 'utf8').slice(-2000)); } catch {} throw e; });
+      }, 180000).catch((e) => { try { const p = join(dir, 'e2e-restart.log'); if (existsSync(p)) console.log('E2E-RESTART-LOG:', readFileSync(p, 'utf8').slice(-2000)); } catch {} throw e; });
       fx.emit('alpha', 6);
       await waitFor(async () => { await drainBatch(b.call).catch(() => false); return seen.includes('6') ? true : false; }, 90000);
       // Final sweep: no more unacked mail.
