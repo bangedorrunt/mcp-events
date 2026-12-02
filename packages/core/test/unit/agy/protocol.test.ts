@@ -142,3 +142,20 @@ describe('HTTP and SSE response byte bounds', () => {
     expect(onLimit).toHaveBeenCalledOnce();
   });
 });
+
+describe('truncated omission (SEP-3415 suite mock)', () => {
+  it('treats an absent truncated as false but rejects a wrong type', async () => {
+    const {pollResult, activeNotification} = await import('../../../src/index.js');
+    // poll result without truncated (suite mock omits false).
+    const poll = {events: [], cursor: 'c1', hasMore: false, nextPollMs: 1000};
+    expect(pollResult.parse(poll).truncated).toBe(false);
+    expect(pollResult.parse({...poll, truncated: true}).truncated).toBe(true);
+    expect(() => pollResult.parse({...poll, truncated: 'yes'})).toThrow();
+    // subscribe result without truncated.
+    expect(subscribeResult.parse({id: 's', refreshBefore: null, cursor: 'c1'}).truncated).toBe(false);
+    expect(() => subscribeResult.parse({id: 's', refreshBefore: null, cursor: 'c1', truncated: 1})).toThrow();
+    // stream-active notification without truncated.
+    expect(activeNotification.parse({cursor: 'c1'}).truncated).toBe(false);
+    expect(() => activeNotification.parse({cursor: 'c1', truncated: 'no'})).toThrow();
+  });
+});

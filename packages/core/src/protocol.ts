@@ -82,7 +82,7 @@ export type EventOccurrence = z.infer<typeof occurrence>;
 export const completeResult = z.object({});
 export const catalogResult = completeResult.extend({events: z.array(descriptor), nextCursor: z.string().optional()});
 export const pollResult = completeResult.extend({
-  events: z.array(occurrence), cursor, truncated: z.boolean(),
+  events: z.array(occurrence), cursor, truncated: z.boolean().default(false),
   hasMore: z.boolean(), nextPollMs: z.number().int().nonnegative(),
 });
 export const deliveryStatusSchema = z.object({
@@ -93,13 +93,13 @@ export const deliveryStatusSchema = z.object({
 });
 export const subscribeResult = completeResult.extend({
   id: z.string().min(1), refreshBefore: timestamp.nullable(),
-  cursor, truncated: z.boolean(),
+  cursor, truncated: z.boolean().default(false),
   deliveryStatus: deliveryStatusSchema.optional(),
 });
 export type WebhookDeliveryStatus = z.infer<typeof deliveryStatusSchema>;
 export const remoteError = z.object({code: z.number().int(), message: z.string(), data: z.json().optional()});
 export const activeNotification = z.object({
-  cursor, truncated: z.boolean(), heartbeatMs: z.number().int().positive().max(Number.MAX_SAFE_INTEGER / 3).optional(),
+  cursor, truncated: z.boolean().default(false), heartbeatMs: z.number().int().positive().max(Number.MAX_SAFE_INTEGER / 3).optional(),
 });
 export const heartbeatNotification = z.object({cursor});
 export const errorNotification = z.object({error: remoteError});
