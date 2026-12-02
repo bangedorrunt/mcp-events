@@ -644,3 +644,19 @@ describe('core pending rewrite and claim session binding (core review C9)', () =
     expect(store.readWatches().overrides).toEqual({cfg2: 'w1'});
   });
 });
+
+describe('releaseClaim owner fence', () => {
+  it('releases for the owner and rejects a foreign owner', async () => {
+    const dir = tempDir();
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
+    await store.initialize();
+    await store.storeBeforeAck({watchKey: 'w1', seenEventId: 'e1', observation: {type: 'event', event: {eventId: 'e1', name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}}});
+    await store.claimPending({owner: 'A', max: 10});
+    const claimId = store.readPending().inflight![0]!.id;
+    await expect(store.releaseClaim(claimId, 'B')).rejects.toMatchObject({code: 'INVALID_OPTIONS'});
+    expect(store.readPending().inflight).toHaveLength(1);
+    expect(await store.releaseClaim(claimId, 'A')).toBe(true);
+    expect(store.readPending().inflight ?? []).toHaveLength(0);
+    expect(await store.releaseClaim(claimId)).toBe(false);
+  });
+});

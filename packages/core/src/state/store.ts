@@ -63,8 +63,9 @@ export interface StateStore {
   acknowledgePending(itemIds: readonly string[], options?: {claimId?: string; owner?: string}): Promise<void>;
   /** Release a claim early (e.g. failed host send) without dropping its items;
    * they stay pending and become claimable again. Returns false when the claim
-   * id is unknown (already released or never existed). */
-  releaseClaim(claimId: string): Promise<boolean>;
+   * id is unknown (already released or never existed). When owner is given,
+   * a foreign-owned claim is rejected instead of released. */
+  releaseClaim(claimId: string, owner?: string): Promise<boolean>;
   /** Acknowledge exactly the items of one live, owned claim. Throws when the
    * claim is unknown, stale, foreign-owned, or does not cover an item. */
   acknowledgeClaim(claimId: string, options?: {itemIds?: readonly string[]; owner?: string}): Promise<void>;
@@ -503,12 +504,16 @@ class StateStoreImpl implements StateStore {
     });
   }
 
-  async releaseClaim(claimId: string): Promise<boolean> {
+  async releaseClaim(claimId: string, owner?: string): Promise<boolean> {
     return this.withLock(() => {
       this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
       this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
       const inflight = this.pending.inflight ?? [];
-      if (!inflight.some(c => c.id === claimId)) return false;
+      const claim = inflight.find(c => c.id === claimId);
+      if (!claim) return false;
+      if (owner !== undefined && claim.owner !== owner) {
+        throw new EventsClientError(EventsClientErrorCode.InvalidOptions, `InvalidOptions: claim ${claimId} owned by ${claim.owner}, not ${owner}`);
+      }
       const next = inflight.filter(c => c.id !== claimId);
       this.pending = next.length ? {...this.pending, inflight: next} : (({inflight: _i, ...rest}: any) => rest)(this.pending);
       this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
