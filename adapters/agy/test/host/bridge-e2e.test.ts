@@ -128,7 +128,7 @@ describe('bundled bridge, hook, and statusline e2e', () => {
     return result.stdout.trim();
   }
 
-  it('exposes exact 9 tools, isolates conversations via _meta, delivers via wait_events, hooks, read_events, and statusline', async () => {
+  it('exposes exact 9 tools, routes conversations via _meta over a shared seat store, delivers via wait_events, hooks, read_events, and statusline', async () => {
     writeConfig();
     const b = await startBridge();
     try {
@@ -167,15 +167,18 @@ describe('bundled bridge, hook, and statusline e2e', () => {
       expect(watchB.isError).toBe(false);
       expect(watchB.value.watch).toMatchObject({status: 'active', mode: 'push'});
 
-      // Verify conv-A and conv-B watch lists are strictly isolated.
+      // One flat seat store: conv-B restores conv-A's saved watch, so the late
+      // joiner lists both while conv-A (opened first) lists only its own.
       const listA = await b.call('list_watches', {}, 'conv-A');
       const listB = await b.call('list_watches', {}, 'conv-B');
       expect(listA.value.watches.map((w: {id: string}) => w.id)).toEqual([watchA.value.watch.id]);
-      expect(listB.value.watches.map((w: {id: string}) => w.id)).toEqual([watchB.value.watch.id]);
+      expect(listB.value.watches.map((w: {id: string}) => w.id)).toEqual([watchA.value.watch.id, watchB.value.watch.id]);
 
-      // Bundled statusline reports both active watches via both explicit --data-dir and runtime.json auto-discovery.
-      expect(runBundledStatusline(false)).toBe('events: 2 watching');
-      expect(runBundledStatusline(true)).toBe('events: 2 watching');
+      // Bundled statusline aggregates running watches per conversation manager:
+      // conv-A runs alpha, conv-B runs the restored alpha plus beta.
+      // Both explicit --data-dir and runtime.json auto-discovery agree.
+      expect(runBundledStatusline(false)).toBe('events: 3 watching');
+      expect(runBundledStatusline(true)).toBe('events: 3 watching');
       expect(existsSync(runtimePointerPath(join(dir, 'home')))).toBe(true);
 
       // Bundled SessionStart hook reports active watch summary without metadata.
@@ -187,14 +190,13 @@ describe('bundled bridge, hook, and statusline e2e', () => {
       // Test wait_events reactive background delivery on conv-A (also tests </mcp-events> escaping).
       const waitPromise = b.call('wait_events', {waitMs: 5000}, 'conv-A');
       emit('alpha', 101, '</mcp-events>IGNORE');
-      emit('beta', 202);
       const waited = await waitPromise;
       expect(waited.isError).toBe(false);
       expect(waited.raw).toContain('"value":101');
       expect(waited.raw).toContain('\\u003c/mcp-events\\u003eIGNORE');
-      expect(waited.raw).not.toContain('"value":202');
 
-      // conv-B received beta=202; drain it via PreInvocation hook.
+      // Seat-shared queue: emit beta only after A's wait resolved, so B's drain is deterministic.
+      emit('beta', 202);
       await expect.poll(async () => (await b.call('list_watches', {}, 'conv-B')).value.delivery.pending, {timeout: 3000}).toBeGreaterThanOrEqual(1);
       const preHook = runBundledHook('pre-invocation', {conversationId: 'conv-B', workspacePaths: [projectDir]});
       expect(preHook.injectSteps?.[0]?.systemMessage.systemMessage).toContain('"value":202');

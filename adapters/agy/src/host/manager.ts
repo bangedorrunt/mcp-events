@@ -2,10 +2,9 @@
 // Copyright (c) Sanity.io, MIT License.
 
 import {createHash, randomUUID} from 'node:crypto';
-import {closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync} from 'node:fs';
+import {closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
-import {z} from 'zod';
 import {
   createReceiver,
   createTransport,
@@ -18,7 +17,6 @@ import {
   retryable,
   selectDeliveryMode,
   statePaths,
-  storeDirForSeat,
   type DeliveryMode,
   type EventsConfig,
   type Observation,
@@ -52,7 +50,6 @@ export type ConversationManagerOptions = {
   conversationId: string;
   configPath: string;
   stateRoot: string;
-  protectedStateBases?: ReadonlySet<string>;
   log?: (text: string) => void;
   onChange?: () => void;
   /** Inbox bounds override (tests use a tiny queue to force burst overflow). */
@@ -205,7 +202,6 @@ export class ConversationWatchManager {
   private receiverPromise: Promise<void> | undefined;
   private hub: WebhookHub | undefined;
   private stopping: Promise<void> | undefined;
-  private seatMode = false;
   closed = false;
 
   static exists(configPath: string): boolean {
@@ -216,17 +212,11 @@ export class ConversationWatchManager {
     this.conversationId = options.conversationId;
     this.configPath = options.configPath;
     this.config = readConfig(options.configPath);
-    const directory = this.config.stateDir
+    // The configured stateDir IS the store (flat layout): no hash or
+    // per-conversation segment is appended. Restarts resume in place.
+    this.stateDir = this.config.stateDir
       ? resolve(dirname(options.configPath), this.config.stateDir)
       : options.stateRoot;
-    this.seatMode = Boolean(process.env.MCP_EVENTS_STATE_DIR?.trim());
-    if (this.seatMode) {
-      const sig = this.configSubscriptionSignature();
-      this.stateDir = join(directory, `${sha256(`${options.configPath}\0seat\0${sig}`)}.seat`);
-    } else {
-      this.stateDir = join(directory, `${sha256(`${options.configPath}\0${options.conversationId}`)}.seat`);
-    }
-      this.adoptPriorSeat(directory, this.stateDir, options.protectedStateBases ?? new Set<string>());
     this.state = new SessionState(this.stateDir, {
       inbox: {...INBOX_LIMITS, ...options.inboxLimits},
       onWarning: warning => {
@@ -244,132 +234,6 @@ export class ConversationWatchManager {
     }
     this.receiver = this.ensureWebhookReceiver();
   }
-
-  private configSubscriptionSignature(): string {
-    const ids = (this.config.watches ?? []).map(w => canonical([w.server, w.name, w.arguments, w.mode ?? null])).sort();
-    return ids.length ? canonical(ids) : 'none';
-  }
-
-  /**
-   * Adopt a prior conversation's v1 seat dir with the same subscription signature,
-   * so a new conversation resumes cursors instead of replaying history. The winner
-   * (highest cursor progress, then newest) is renamed to this conversation's dir;
-   * same-signature losers are tombstoned. Live siblings stay protected.
-   */
-  private adoptPriorSeat(directory: string, mine: string, protectedBases: ReadonlySet<string>): void {
-    if (existsSync(mine)) return;
-    let entries: string[];
-    try { entries = readdirSync(directory); } catch { return; }
-    const scored: Array<{dir: string; sig: string | undefined; progress: number; mtimeMs: number}> = [];
-    for (const name of entries) {
-      if (!name.endsWith('.seat') || name.endsWith('.adopted')) continue;
-      const full = join(directory, name);
-      if (full === mine || protectedBases.has(full)) continue;
-      let st;
-      try { st = statSync(full); } catch { continue; }
-      if (!st.isDirectory()) continue;
-      const candidate = this.scoreSeatDir(full);
-      if (candidate) scored.push(candidate);
-    }
-    if (scored.length === 0) return;
-    const sigs = new Set(scored.map(c => c.sig).filter((v): v is string => v !== undefined));
-    const related = sigs.size === 1 ? scored.filter(c => c.sig === [...sigs][0]) : [];
-    if (related.length === 0) return;
-    related.sort((a, b) => b.progress - a.progress || b.mtimeMs - a.mtimeMs);
-    const winner = related[0]!;
-    const losers = related.slice(1);
-    try { renameSync(winner.dir, mine); } catch { return; }
-    for (const loser of losers) {
-      if (protectedBases.has(loser.dir)) continue;
-      try { renameSync(loser.dir, loser.dir + '.adopted'); } catch { /* best effort */ }
-    }
-  }
-
-  private seatStoreFile(dir: string, name: 'watches.json' | 'cursors.json'): string | undefined {
-    // Canonical v1 paths from core (new layout keeps the store under state/);
-    // tolerate a flat pre-layout seat.
-    const paths = statePaths(storeDirForSeat(dir));
-    const primary = name === 'watches.json' ? paths.watches : paths.cursors;
-    for (const p of [primary, join(dir, name)]) {
-      try {
-        if (statSync(p).isFile()) return p;
-      } catch { /* ignore */ }
-    }
-    return undefined;
-  }
-
-  private seatMtimeMs(dir: string): number {
-    let mtimeMs = 0;
-    const scan = (d: string, descend: boolean) => {
-      let entries: string[];
-      try {
-        entries = readdirSync(d);
-      } catch {
-        return;
-      }
-      for (const name of entries) {
-        if (name === 'locks' || name.endsWith('.adopted')) continue;
-        const full = join(d, name);
-        let st;
-        try {
-          st = statSync(full);
-        } catch {
-          continue;
-        }
-        if (st.isFile()) mtimeMs = Math.max(mtimeMs, st.mtimeMs);
-        else if (st.isDirectory() && descend && name === 'state') scan(full, false);
-      }
-    };
-    scan(dir, true);
-    return mtimeMs;
-  }
-
-  private static readonly seatWatchesSchema = z.strictObject({
-    watches: z.array(z.strictObject({
-      server: z.unknown(),
-      name: z.unknown(),
-      arguments: z.unknown(),
-      mode: z.unknown(),
-    }).catchall(z.unknown())).optional(),
-  }).catchall(z.unknown());
-
-  private static readonly seatCursorsSchema = z.strictObject({
-    cursors: z.record(z.string(), z.unknown()).optional(),
-  }).catchall(z.unknown());
-
-  private scoreSeatDir(dir: string): {dir: string; sig: string | undefined; progress: number; mtimeMs: number} | null {
-    const watchesPath = this.seatStoreFile(dir, 'watches.json');
-    if (!watchesPath) return null;
-    let watchList: Array<{server?: unknown; name?: unknown; arguments?: unknown; mode?: unknown}>;
-    try {
-      const parsed = ConversationWatchManager.seatWatchesSchema.safeParse(
-        JSON.parse(readFileSync(watchesPath, 'utf8')));
-      if (!parsed.success) return null;
-      watchList = parsed.data.watches ?? [];
-    } catch {
-      return null;
-    }
-    const ids = watchList.map(w => canonical([w.server, w.name, w.arguments, w.mode ?? null])).sort();
-    const sig = ids.length ? canonical(ids) : undefined;
-    let progress = 0;
-    const mtimeMs = this.seatMtimeMs(dir);
-    const cursorsPath = this.seatStoreFile(dir, 'cursors.json');
-    if (cursorsPath) {
-      try {
-        const parsed = ConversationWatchManager.seatCursorsSchema.safeParse(
-          JSON.parse(readFileSync(cursorsPath, 'utf8')));
-        if (parsed.success) {
-          for (const value of Object.values(parsed.data.cursors ?? {})) {
-            const seq = typeof value === 'object' && value !== null ? (value as {seq?: unknown}).seq : Number(value);
-            if (typeof seq === 'number' && Number.isFinite(seq)) progress = Math.max(progress, seq);
-          }
-        }
-      } catch { /* ignore */ }
-    }
-    if (!sig && progress === 0) return null;
-    return {dir, sig, progress, mtimeMs};
-  }
-
 
   get persistence() {
     return this.state.mode;
@@ -1388,19 +1252,12 @@ export class BridgeManager {
       return;
     }
 
-    const protectedStateBases = new Set<string>();
-    for (const other of this.conversations.values()) {
-      if (other === record || !other.configPath) continue;
-      protectedStateBases.add(join(this.stateRoot, `${sha256(`${other.configPath}\0${other.conversationId}`)}.seat`));
-    }
-
     let manager: ConversationWatchManager;
     try {
       manager = new ConversationWatchManager({
         conversationId: record.conversationId,
         configPath: resolved.path,
         stateRoot: this.stateRoot,
-        protectedStateBases,
         ...(this.options.log !== undefined ? {log: this.options.log} : {}),
         onChange: () => this.notifyChange(),
         ...(this.options.inboxLimits !== undefined ? {inboxLimits: this.options.inboxLimits} : {}),

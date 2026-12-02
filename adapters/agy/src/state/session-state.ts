@@ -130,7 +130,7 @@ function fromWatchRecord(record: WatchRecordV1): WatchDefinition {
  * per-watch {cursor, seq}, pending.inflight claims). Same public shape as the legacy
  * file-per-conversation store it replaces; server/watch are recovered from the stored
  * envelope and the watch record. The given dir is a seat: core places the store,
- * including the single load-marker, at `<seatDir>/state/`.
+ * including the single load-marker, directly inside it (flat layout).
  */
 export class SessionState {
   private store?: StateStore;
@@ -138,7 +138,7 @@ export class SessionState {
   private persistence: 'memory' | 'persistent' | 'degraded';
   private persistenceWarning?: PersistenceWarning;
   private readonly onWarning?: SessionStateOptions['onWarning'];
-  private readonly seatDir: string | undefined;
+  private readonly storeDir: string | undefined;
   private readonly limits: {maxItems: number; maxBytes: number};
   private initialized = false;
   private initPromise?: Promise<void>;
@@ -150,7 +150,7 @@ export class SessionState {
       maxBytes: options.inbox?.maxBytes ?? DEFAULT_INBOX_LIMITS.maxBytes,
     };
     this.persistence = path === undefined ? 'memory' : 'persistent';
-    this.seatDir = path;
+    this.storeDir = path;
     if (path !== undefined) {
       try {
         this.identities = new WebhookIdentities(join(path, 'webhook-identities.json'));
@@ -174,11 +174,11 @@ export class SessionState {
 
   private async doInitialize(): Promise<void> {
     this.initialized = true;
-    const dir = this.seatDir ?? `${join(tmpdir(), `agy-mcp-state-${process.pid}-${Date.now()}`)}`;
+    const dir = this.storeDir ?? `${join(tmpdir(), `agy-mcp-state-${process.pid}-${Date.now()}`)}`;
     try {
       mkdirSync(dir, {recursive: true, mode: 0o700});
       const store = openStateStore({
-        seatDir: dir,
+        storeDir: dir,
         adapter: 'agy',
         limits: {
           maxSeenIds: 512,
@@ -235,7 +235,7 @@ export class SessionState {
   private requireStore(): StateStore {
     if (!this.store) {
       const dir = mkdtempSync(join(tmpdir(), 'agy-mcp-state-'));
-      this.store = openStateStore({seatDir: dir, adapter: 'agy'});
+      this.store = openStateStore({storeDir: dir, adapter: 'agy'});
       void this.store.initialize().catch(() => {});
     }
     return this.store;
@@ -463,7 +463,7 @@ export class SessionState {
     try {
       const dir = mkdtempSync(join(tmpdir(), 'agy-mcp-state-'));
       const fallback = openStateStore({
-        seatDir: dir,
+        storeDir: dir,
         adapter: 'agy',
         limits: {
           maxSeenIds: 512,
