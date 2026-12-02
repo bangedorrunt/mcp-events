@@ -78,6 +78,20 @@ describe('state lock', () => {
     expect(cur.token).toBe('live-holder');
     expect(cur.pid).toBe(process.pid);
   });
+
+  it('restart is immediate after a kill leaves an empty lock file', async () => {
+    const dir = tempDir();
+    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    await store.initialize();
+    // Simulate SIGKILL between lock create and owner-record write: atomic
+    // creation (temp + link) means new code never leaves this state, but a
+    // legacy half-written lock must not stall restart to the stale horizon.
+    writeFileSync(statePaths(dir).lock, '');
+    const t0 = Date.now();
+    const restarted = openStateStore({stateDir: dir, adapter: 'pi'});
+    await restarted.initialize();
+    expect(Date.now() - t0).toBeLessThan(10_000);
+  });
 });
 
 describe('StateStore', () => {

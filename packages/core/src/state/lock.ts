@@ -37,6 +37,12 @@ function readLock(path: string): {pid?: number; ts?: number; token?: string} | u
 }
 
 function isStale(path: string, staleAfterMs: number): boolean {
+  try {
+    // Empty file: kill between O_EXCL create and owner-record write. Atomic
+    // creation (temp + link) means no live holder ever presents this state, so
+    // take over at once instead of stalling to the horizon.
+    if (statSync(path).size === 0) return true;
+  } catch { return true; }
   const info = readLock(path);
   if (info?.pid !== undefined && !pidAlive(info.pid)) return true;
   const ageRef = typeof info?.ts === 'number' ? info.ts : undefined;
@@ -71,12 +77,21 @@ export async function acquireStateLock(lockPath: string, options: LockOptions = 
   mkdirSync(dirname(lockPath), {recursive: true, mode: 0o755});
   const deadline = Date.now() + timeoutMs;
   while (true) {
+    const token = randomUUID();
+    const acquiredAt = Date.now();
+    const payload = JSON.stringify({pid: process.pid, ts: acquiredAt, token, purpose: 'state-mutation'}) + '\n';
+    // Atomic publish: write the owner record to a temp file, fsync, then link
+    // it to the lock path (link fails EEXIST like O_EXCL). A killed holder
+    // leaves either nothing or a complete record — never a half-written lock.
+    const tmp = `${lockPath}.${process.pid}.${token}.tmp`;
     try {
-      const fd = openSync(lockPath, 'wx', 0o644);
-      const acquiredAt = Date.now();
-      const token = randomUUID();
-      const payload = JSON.stringify({pid: process.pid, ts: acquiredAt, token, purpose: 'state-mutation'}) + '\n';
+      const fd = openSync(tmp, 'w', 0o644);
       try { writeSync(fd, payload, null, 'utf8'); fsyncSync(fd); } finally { closeSync(fd); }
+      try {
+        linkSync(tmp, lockPath);
+      } finally {
+        try { unlinkSync(tmp); } catch {}
+      }
       let released = false;
       return {
         path: lockPath, pid: process.pid, token, acquiredAt,
