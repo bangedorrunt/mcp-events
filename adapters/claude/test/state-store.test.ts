@@ -50,14 +50,14 @@ describe('claude state-store (mocked @mcp-events/core)', () => {
   });
 
   it('opens a v1 store for the claude adapter', async () => {
-    const state = openClaudeStateStore({stateDir: '/tmp/state'});
+    const state = openClaudeStateStore({seatDir: '/tmp/state'});
     await state.initialize();
-    expect(mocks.openStateStore).toHaveBeenCalledWith({stateDir: '/tmp/state', adapter: 'claude'});
+    expect(mocks.openStateStore).toHaveBeenCalledWith({seatDir: '/tmp/state', adapter: 'claude'});
     expect(mocks.initialize).toHaveBeenCalledTimes(1);
   });
 
   it('delegates watch/cursor/seen operations to core store', async () => {
-    const state = openClaudeStateStore({stateDir: '/tmp/state'});
+    const state = openClaudeStateStore({seatDir: '/tmp/state'});
     await state.saveWatch({id: 'w1', server: 's', name: 'n', arguments: {}, mode: 'poll', phase: 'active', status: 'active'} as any);
     await state.setCursor('wk', 'cur-1');
     await state.markDelivered('evt-1');
@@ -67,7 +67,7 @@ describe('claude state-store (mocked @mcp-events/core)', () => {
   });
 
   it('uses storeBeforeAck for store-before-ack delivery', async () => {
-    const state = openClaudeStateStore({stateDir: '/tmp/state'});
+    const state = openClaudeStateStore({seatDir: '/tmp/state'});
     const result = await state.storeBeforeAck({
       watchKey: 'wk',
       observation: {type: 'event', event: {eventId: 'e1', name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}} as any,

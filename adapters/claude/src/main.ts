@@ -1,5 +1,4 @@
 import {appendFileSync} from 'node:fs';
-import {pluginLoadMarker, pluginStateDirectory, writeLoadMarker} from './load-marker.js';
 import {randomUUID} from 'node:crypto';
 import {homedir} from 'node:os';
 import {join, resolve} from 'node:path';
@@ -14,9 +13,6 @@ const env = process.env;
 const projectDir = env.CLAUDE_PROJECT_DIR ?? process.cwd();
 const configPath = resolve(env.MCP_EVENTS_CONFIG || join(projectDir, '.claude', 'mcp-events.json'));
 const stateRoot = resolve(env.MCP_EVENTS_STATE_DIR || (env.CLAUDE_PLUGIN_DATA ? join(env.CLAUDE_PLUGIN_DATA, 'state') : join(homedir(), '.claude', 'mcp-events')));
-// The bridge process owns the events client. Stamp it at load so the live
-// verifier can report the pid the kill step must drop.
-writeLoadMarker(pluginStateDirectory(configPath, stateRoot), pluginLoadMarker());
 const channel = env.MCP_EVENTS_DELIVERY === 'channel';
 const tracePath = env.MCP_EVENTS_TRACE;
 const log = (text: string) => process.stderr.write(`[mcp-events] ${text}\n`);

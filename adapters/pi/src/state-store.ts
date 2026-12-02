@@ -1,7 +1,7 @@
 import {openStateStore, type AdapterId, type StateStore, type StoreBeforeAckInput, type StoreBeforeAckResult, type WatchRecordV1} from '@mcp-events/core';
 
 export interface PiStateStoreOptions {
-  stateDir: string;
+  seatDir: string;
   adapter?: AdapterId;
   now?: () => Date;
 }
@@ -22,7 +22,7 @@ export interface PiStateStore {
 
 export function openPiStateStore(options: PiStateStoreOptions): PiStateStore {
   const store = openStateStore({
-    stateDir: options.stateDir,
+    seatDir: options.seatDir,
     adapter: options.adapter ?? 'pi',
     ...(options.now ? {now: options.now} : {}),
   });

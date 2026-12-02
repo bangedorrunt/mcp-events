@@ -2,11 +2,12 @@ import {mkdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {
   EventsClientError, EventsClientErrorCode as ErrorCode,
-  WebhookIdentities, openStateStore, pluginLoadMarker, scopedEventSeenKey, statePaths, writeJsonFileAtomic,
+  WebhookIdentities, openStateStore, pluginLoadMarker, scopedEventSeenKey, statePaths, storeDirForSeat, writeJsonFileAtomic,
   type Observation, type StateStore, type PendingItemV1, type WatchRecordV1,
 } from '@mcp-events/core';
 
 import type {WatchDefinition} from './watch-definitions.js';
+import {coreRev} from '../load-marker.js';
 
 export type {WatchDefinition};
 export type InboxItem = {server: string; watch: string; observation: Observation};
@@ -40,7 +41,7 @@ export class SessionState {
   private persistence: 'memory' | 'persistent' | 'degraded';
   private persistenceWarning?: PersistenceWarning;
   private readonly onWarning?: SessionStateOptions['onWarning'];
-  private readonly stateDir?: string;
+  private readonly seatDir?: string;
   private readonly maxItems: number;
   private memPending: InboxItem[] = [];
   private memCursors = new Map<string, string>();
@@ -53,12 +54,12 @@ export class SessionState {
   private memIds = new WeakMap<object, string>();
   private memIdSeq = 0;
 
-  constructor(stateDir?: string, options: SessionStateOptions = {}) {
+  constructor(seatDir?: string, options: SessionStateOptions = {}) {
     this.onWarning = options.onWarning;
     this.maxItems = options.inbox?.maxItems ?? 100;
     this.identities = new WebhookIdentities(undefined, options.checkpoints);
-    this.persistence = stateDir === undefined ? 'memory' : 'persistent';
-    this.stateDir = stateDir;
+    this.persistence = seatDir === undefined ? 'memory' : 'persistent';
+    this.seatDir = seatDir;
   }
 
   async initialize(): Promise<void> {
@@ -69,12 +70,12 @@ export class SessionState {
   }
   private async doInitialize(): Promise<void> {
     this.initialized = true;
-    if (!this.stateDir) return;
+    if (!this.seatDir) return;
     try {
-      mkdirSync(this.stateDir, {recursive: true, mode: 0o755});
-      this.store = openStateStore({stateDir: this.stateDir, adapter: 'claude'});
+      mkdirSync(this.seatDir, {recursive: true, mode: 0o755});
+      this.store = openStateStore({seatDir: this.seatDir, adapter: 'claude'});
       await this.store.initialize();
-      this.identities = new WebhookIdentities(join(this.stateDir, 'webhook-identities.json'));
+      this.identities = new WebhookIdentities(join(this.seatDir, 'webhook-identities.json'));
       this.loadCache();
       await this.stamp();
     } catch (error) {
@@ -113,8 +114,8 @@ export class SessionState {
   }
 
   private async persistWatchesFile(): Promise<void> {
-    if (!this.store || !this.stateDir) return;
-    const paths = statePaths(this.stateDir);
+    if (!this.store || !this.seatDir) return;
+    const paths = statePaths(storeDirForSeat(this.seatDir));
     writeJsonFileAtomic(paths.watches, {v: 1, watches: [...this.memWatches.values()], overrides: this.memOverrides} as any);
   }
 
@@ -175,8 +176,8 @@ export class SessionState {
   }
 
   private async persistPending(): Promise<void> {
-    if (!this.store || !this.stateDir) return;
-    const paths = statePaths(this.stateDir);
+    if (!this.store || !this.seatDir) return;
+    const paths = statePaths(storeDirForSeat(this.seatDir));
     const existing = this.store.readPending();
     const inflight = existing.inflight ? {inflight: existing.inflight} : {};
     const items = this.memPending.map((item, i) => ({
@@ -386,7 +387,7 @@ export class SessionState {
       const allIds = pending.items.map(i => i.id);
       if (allIds.length) await this.store.acknowledgePending(allIds);
       await this.persistPending();
-      const paths = statePaths(this.stateDir!);
+      const paths = statePaths(storeDirForSeat(this.seatDir!));
       const {readJsonFile} = await import('@mcp-events/core');
       const next = readJsonFile(paths.pending, {parse: (r: any) => r});
       (this.store as any).pending = next ?? {v: 1, items: []};
@@ -422,7 +423,7 @@ export class SessionState {
 
   private async stamp() {
     if (!this.store || this.persistence !== 'persistent') return;
-    try { await this.store.writeLoadMarker({...pluginLoadMarker('claude-mcp-events', 'claude'), pid: process.pid, ppid: process.ppid, startedAt: new Date().toISOString()} as any); } catch {}
+    try { await this.store.writeLoadMarker({...pluginLoadMarker('claude-mcp-events', 'claude', coreRev()), pid: process.pid, ppid: process.ppid, startedAt: new Date().toISOString()} as any); } catch {}
   }
 
   private handleWrite(error: unknown) {

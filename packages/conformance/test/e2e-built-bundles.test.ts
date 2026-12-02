@@ -504,6 +504,7 @@ setInterval(() => {}, 100000);
       expect(readJson(join(dir, 'state', 'layout.json')).v, `${adapter} layout not v1`).toBe(1);
     }
     // pi adapter SessionState stamps a v1 load marker on initialize.
+    // The seat dir becomes the store's parent: the marker lands in state/.
     const {SessionState: PiState} = await import(join(piDist, 'session-state.js'));
     {
       const dir = tdir('mcp-events-e2e-legacy-pi-state-');
@@ -512,7 +513,7 @@ setInterval(() => {}, 100000);
       cpSync(join(legacyRoot, 'pi'), stateDir, {recursive: true});
       const state = new PiState(stateDir);
       await state.initialize();
-      expectV1Marker(join(stateDir, 'load-marker.json'));
+      expectV1Marker(join(stateDir, 'state', 'load-marker.json'));
     }
   }, 120000);
 });

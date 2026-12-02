@@ -15,7 +15,6 @@ import type {z} from 'zod';
 import {INBOX_LIMITS, type BatchId} from './delivery-core.js';
 import {Delivery, type Clock, type DeliveryRoute, type TraceObservation} from './delivery.js';
 import {failureDiagnostic, webhookDiagnostic} from '@mcp-events/core';
-import {pluginLoadMarker, pluginStateDirectory, writeLoadMarker} from './load-marker.js';
 import {WebhookHub} from './webhook-hub.js';
 
 type Phase = 'active' | 'catching-up' | 'stopped' | 'expired';
@@ -80,7 +79,6 @@ export class WatchManager {
   readonly state: SessionState;
   readonly statePath?: string;
   private readonly config: EventsConfig;
-  private readonly markerDir: string;
   private readonly clients = new Map<string, Connection>();
   readonly watches = new Map<string, SessionWatch>();
   private receiver?: WebhookReceiver;
@@ -94,12 +92,11 @@ export class WatchManager {
 
   constructor(private readonly options: ManagerOptions) {
     this.config = readLocalConfig(options.configPath);
-    this.markerDir = pluginStateDirectory(options.configPath, options.stateRoot);
     if (options.sessionId) {
       const directory = this.config.stateDir ? resolve(dirname(options.configPath), this.config.stateDir) : options.stateRoot;
       this.statePath = join(directory, hash(`${options.configPath}\0${options.sessionId}`));
     }
-    this.state = this.stampOnWrite(new SessionState(this.statePath, {inbox: INBOX_LIMITS, onWarning: warning => this.delivery?.notice(`${warning.message} Event state: ${this.statePath}`)}));
+    this.state = new SessionState(this.statePath, {inbox: INBOX_LIMITS, onWarning: warning => this.delivery?.notice(`${warning.message} Event state: ${this.statePath}`)});
     const {clock, newBatchId, trace} = options.services;
     this.delivery = new Delivery({state: this.state, route: options.route, clock, newBatchId, limits: INBOX_LIMITS, trace});
     this.receiver = this.webhookReceiver();
@@ -110,25 +107,6 @@ export class WatchManager {
       if (this.state.warning) this.delivery.notice(`${this.state.warning.message} Event state: ${this.statePath}`);
     });
     return this.initPromise;
-  }
-
-  private stampMarker() {
-    try { writeLoadMarker(this.markerDir, pluginLoadMarker()); }
-    catch { /* best-effort: delivery state was already written */ }
-  }
-
-  private stampOnWrite(state: SessionState): SessionState {
-    const stamp = () => this.stampMarker();
-    for (const method of ['setCursor', 'saveWatch', 'removeWatch', 'accept', 'acknowledge', 'retainCursors', 'retainWebhookIdentities', 'webhookIdentity'] as const) {
-      const orig = (state as any)[method].bind(state);
-      (state as any)[method] = (...args: unknown[]) => {
-        const result = orig(...args);
-        if (result && typeof (result as any).then === 'function') return (result as Promise<unknown>).then(v => { stamp(); return v; });
-        stamp();
-        return result;
-      };
-    }
-    return state;
   }
 
   private webhookReceiver(): WebhookReceiver | undefined {

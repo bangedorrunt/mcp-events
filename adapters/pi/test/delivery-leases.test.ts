@@ -2,7 +2,7 @@ import {mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync} from 'node:fs
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {acquireStateLock, statePaths} from '@mcp-events/core';
+import {acquireStateLock, statePaths, storeDirForSeat} from '@mcp-events/core';
 import {SessionState} from '../src/session-state.js';
 
 const dirs: string[] = [];
@@ -63,8 +63,8 @@ describe('delivery leases', () => {
     // A SIGKILL between lock-file create and payload write leaves an empty
     // lock file; once stale, core takes it over at once instead of wedging open.
     const dir = tempDir();
-    const paths = statePaths(dir);
-    mkdirSync(join(dir, 'locks'), {recursive: true});
+    const paths = statePaths(storeDirForSeat(dir));
+    mkdirSync(join(storeDirForSeat(dir), 'locks'), {recursive: true});
     writeFileSync(paths.lock, '');
     const old = new Date(Date.now() - 60_000);
     utimesSync(paths.lock, old, old);
@@ -81,7 +81,7 @@ describe('delivery leases', () => {
     const dir = tempDir();
     const first = new SessionState(dir);
     await first.initialize();
-    const paths = statePaths(dir);
+    const paths = statePaths(storeDirForSeat(dir));
     const held = await acquireStateLock(paths.lock);
     try {
       const second = new SessionState(dir);

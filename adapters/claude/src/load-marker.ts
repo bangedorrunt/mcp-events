@@ -1,11 +1,21 @@
-import {readFileSync} from 'node:fs';
-import {dirname, resolve} from 'node:path';
-import {writeLoadMarkerV1, type LoadMarker} from '@mcp-events/core';
+import {existsSync, readFileSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
+import {type LoadMarker} from '@mcp-events/core';
 
 export type {LoadMarker};
 
-export function writeLoadMarker(directory: string, _marker?: unknown): void {
-  writeLoadMarkerV1({stateDir: directory, adapter: 'claude'});
+/**
+ * Pinned build rev for the v1 load marker. The installer stamps dist/REVISION
+ * (from FLYWHEEL_PLUGIN_REV or the pin); read it at runtime like agy and
+ * opencode do, so the marker carries the real rev instead of "unknown". No
+ * runtime package.json read: in a bundle import.meta.url is the bundle.
+ */
+export function coreRev(): string {
+  try {
+    const revPath = fileURLToPath(new URL('./REVISION', import.meta.url));
+    if (existsSync(revPath)) return readFileSync(revPath, 'utf8').trim() || 'unknown';
+  } catch {}
+  return 'unknown';
 }
 
 export function readLoadMarker(directory: string): LoadMarker | undefined {
@@ -14,18 +24,4 @@ export function readLoadMarker(directory: string): LoadMarker | undefined {
   } catch {
     return undefined;
   }
-}
-
-export function pluginStateDirectory(configPath: string, stateRoot: string): string {
-  try {
-    const config = JSON.parse(readFileSync(configPath, 'utf8')) as {stateDir?: unknown};
-    if (typeof config.stateDir === 'string' && config.stateDir.length > 0) {
-      return resolve(dirname(configPath), config.stateDir);
-    }
-  } catch {}
-  return stateRoot;
-}
-
-export function pluginLoadMarker(): {package: string} {
-  return {package: 'claude-mcp-events'};
 }
