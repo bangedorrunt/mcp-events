@@ -247,7 +247,10 @@ export default function mcpEvents(pi: ExtensionAPI) {
         session.watches.set(configured.id, entry);
         const openWatch = async (id: string): Promise<void> => {
           const entry = session.watches.get(id);
-          if (!entry?.definition) return;
+          if (!entry) return;
+          // Configured watches register without a saved definition; define
+          // one in-memory (active) so the fold has a phase to persist.
+          entry.definition = define(id, entry);
           const interp = await supervisor();
           if (!interp || session.closed || entry.stopped) return;
           const failed = async (reason: string, failure: 'connection failed' | 'could not start' | 'unsupported schema' | 'failed', retryable: boolean): Promise<void> => {
@@ -518,6 +521,9 @@ export default function mcpEvents(pi: ExtensionAPI) {
       await Promise.all(defaults.map(({id}) => session.watches.get(id)!.start!()));
       await Promise.all([...session.watches].map(async ([id, entry]) => {
         if (!entry.definition || ['stopped', 'expired'].includes(entry.definition.phase)) return;
+        // The defaults themselves just started above; only saved watches can
+        // conflict with them (in-memory definitions make defaults match too).
+        if (defaults.some(configured => configured.id === id)) return;
         if (defaults.some(configured => subscriptionKey(configured as any) === subscriptionKey({...entry.options, server: entry.server}))) {
           entry.failure = 'could not start';
           await warn(entry, `MCP Events saved watch "${id}" conflicts with a configured subscription. Only the configured watch will start.`);

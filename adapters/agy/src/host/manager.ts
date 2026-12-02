@@ -498,7 +498,10 @@ export class ConversationWatchManager {
    */
   private async openWatch(id: string): Promise<void> {
     const entry = this.watches.get(id);
-    if (!entry?.definition) return;
+    if (!entry) return;
+    // Configured watches register without a saved definition; define one
+    // in-memory (active) so the fold has a phase to transition and persist.
+    entry.definition = this.define(id, entry);
     const interp = await this.supervisor();
     if (!interp || this.closed || entry.stopped) return;
     const failed = async (reason: string, failure: 'connection failed' | 'could not start' | 'unsupported schema' | 'failed', retryable: boolean): Promise<void> => {
@@ -1073,6 +1076,9 @@ export class ConversationWatchManager {
     await Promise.all(defaults.map(({id}) => this.watches.get(id)!.start!()));
     await Promise.all([...this.watches].map(async ([id, entry]) => {
       if (!entry.definition || entry.definition.phase === 'stopped' || entry.definition.phase === 'expired') return;
+      // The defaults themselves just started above; only saved watches can
+      // conflict with them (in-memory definitions make defaults match too).
+      if (defaults.some(configured => configured.id === id)) return;
       const entryKey = this.subscriptionKey({
         server: entry.server,
         name: entry.name,
