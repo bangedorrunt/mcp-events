@@ -8,6 +8,7 @@ import {
   type ObservationDescriptor,
   type TimerControl,
   type WatchPhase,
+  type WatchRuntimeState,
   type WatchStatus,
 } from '@mcp-events/core';
 import type {SessionState} from '../state/index.js';
@@ -24,6 +25,15 @@ export type Batch = {
   claims: readonly {claimId: string; itemIds: readonly string[]}[];
 };
 
+export type WatchArms = {
+  /** Run the open-watch effect for a fold client.start command. */
+  onClientStart?: (watchId: string) => void | Promise<void>;
+  /** Run the close-watch effect for a fold client.stop command. */
+  onClientStop?: (watchId: string) => void | Promise<void>;
+  /** Persist a fold phase/status transition for a watch. */
+  onPersistPhase?: (watchId: string, phase: WatchPhase, status: WatchStatus) => void | Promise<void>;
+};
+
 export type DeliveryOptions = {
   scope?: string;
   coalesceMs?: number;
@@ -33,6 +43,9 @@ export type DeliveryOptions = {
   claimCeilingMs?: number;
   /** Timer control override (tests freeze renewal by never firing). */
   timers?: TimerControl;
+  /** Watch/client arm implementations (the manager's open/close/persist effects).
+   * Without them the watch fold still decides, but its commands are no-ops. */
+  watch?: WatchArms;
 };
 
 export const INBOX_LIMITS = {maxItems: 100, maxPendingBytes: 256 * 1024};
@@ -61,6 +74,7 @@ export class Delivery {
   private readonly owner: string;
   private readonly claimCeilingMs: number;
   private readonly timers: TimerControl;
+  private readonly watchArms: WatchArms;
   private interp: EventsInterpreter | null = null;
   private readonly waiters = new Set<() => void>();
   private parkedWaiters = 0;
@@ -77,6 +91,7 @@ export class Delivery {
     this.owner = `agy:${process.pid}:${this.scope}`;
     this.claimCeilingMs = options.claimCeilingMs ?? CLAIM_CEILING_MS;
     this.timers = options.timers ?? systemTimers();
+    this.watchArms = options.watch ?? {};
   }
 
   notice(text: string) {
@@ -101,6 +116,20 @@ export class Delivery {
 
   get parkedWaiterCount(): number {
     return this.parkedWaiters;
+  }
+
+  /**
+   * The shared interpreter, supervising delivery plus one watch fold per
+   * watch id. Ensures it is started; null when closed or storeless.
+   * The manager drives watch lifecycles through this (dispatchWatch).
+   */
+  async supervisor(): Promise<EventsInterpreter | null> {
+    return this.ready();
+  }
+
+  /** The fold's watch model, or undefined when no interpreter is running. */
+  watchModel(watchId: string): WatchRuntimeState | undefined {
+    return this.interp?.watchModel(watchId);
   }
 
   get hasParkedWaiter(): boolean {
@@ -160,8 +189,8 @@ export class Delivery {
           if (this.notices.length > MAX_NOTICES) this.notices.splice(0, this.notices.length - MAX_NOTICES);
           this.schedule();
         },
-        // Watch/client/transport/deliver/checkpoint arms belong to later
-        // Phase B steps; the delivery fold never emits them.
+        // Transport/deliver/checkpoint arms belong to later Phase B steps;
+        // the delivery fold never emits them.
         notifyStatus: () => {},
         respondBatch: view => {
           this.answer(view);
@@ -169,9 +198,9 @@ export class Delivery {
         respondEmpty: () => {
           this.answer(undefined);
         },
-        persistPhase: (_watchId: string, _phase: WatchPhase, _status: WatchStatus) => {},
-        clientStart: (_watchId: string) => {},
-        clientStop: (_watchId: string) => {},
+        persistPhase: (watchId, phase, status) => this.watchArms.onPersistPhase?.(watchId, phase, status),
+        clientStart: watchId => this.watchArms.onClientStart?.(watchId),
+        clientStop: watchId => this.watchArms.onClientStop?.(watchId),
         transportFetchPage: (_cursor: string | null) => {},
         transportOpenStream: (_cursor: string | null) => {},
         deliverObservation: (_observation: ObservationDescriptor) => {},

@@ -334,6 +334,30 @@ describe('BridgeManager & ConversationWatchManager', () => {
     }
   });
 
+  it('drives watch lifecycle through the fold: starting -> running -> stopped', async () => {
+    const cfgPath = join(dir, 'mcp-events.json');
+    writeStdioConfig(cfgPath);
+    const bridge = new BridgeManager({dataDir: join(dir, 'data-fold'), envConfig: cfgPath, homeDir: join(dir, 'home')});
+    try {
+      const started = await bridge.start('conv-fold', {
+        server: 'example',
+        name: 'example.changed',
+        arguments: {channel: 'a'},
+      });
+      const id = started.watch.id;
+      const mgr = await bridge.requireManager('conv-fold');
+      const interp = await mgr.delivery.supervisor();
+      expect(interp?.watchModel(id)?.state).toBe('running');
+      await bridge.stop('conv-fold', {id});
+      expect(interp?.watchModel(id)?.state).toBe('stopped');
+      const restarted = await bridge.restart('conv-fold', {id});
+      expect(restarted.watch.status).toBe('active');
+      expect(interp?.watchModel(id)?.state).toBe('running');
+    } finally {
+      await bridge.close();
+    }
+  });
+
   it('enforces post-invocation continuation cap when workspacePaths/cwd are passed on every call', async () => {
     const cfgPath = join(dir, 'mcp-events.json');
     writeStdioConfig(cfgPath);
