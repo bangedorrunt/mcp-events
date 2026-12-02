@@ -1,8 +1,8 @@
 import {mkdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {
-  EventsClientError, EventsClientErrorCode as ErrorCode,
-  WebhookIdentities, openStateStore, pluginLoadMarker, scopedEventSeenKey, statePaths, storeDirForSeat, writeJsonFileAtomic,
+  ConsumerError, EventsClientError, EventsClientErrorCode as ErrorCode,
+  WebhookIdentities, openStateStore, pluginLoadMarker, scopedEventPendingId, scopedEventSeenKey, scopedGapPendingId,
   type Observation, type StateStore, type PendingItemV1, type WatchRecordV1,
 } from '@mcp-events/core';
 
@@ -34,6 +34,16 @@ function toInboxItem(item: PendingItemV1): InboxItem {
   return {server: item.watchKey, watch: item.watchKey, observation: obs as Observation};
 }
 function toStored(item: InboxItem): StoredInbox { return {server: item.server, watch: item.watch, observation: item.observation}; }
+
+/** Scoped store id for a mem item, matching what storeBeforeAck writes. */
+function memScopedId(item: InboxItem): string | undefined {
+  const obs: any = item.observation;
+  if (obs?.type === 'event' && typeof obs.event?.eventId === 'string' && obs.event.eventId) {
+    return scopedEventPendingId(item.watch, obs.event.eventId);
+  }
+  if (obs?.type === 'gap') return scopedGapPendingId(item.watch, obs.cursor ?? null);
+  return undefined;
+}
 
 export class SessionState {
   private store?: StateStore;
@@ -79,6 +89,9 @@ export class SessionState {
       this.loadCache();
       await this.stamp();
     } catch (error) {
+      // Defects fail loudly; only known store errors degrade to memory.
+      if (error instanceof TypeError || error instanceof RangeError
+        || error instanceof ReferenceError || error instanceof SyntaxError) throw error;
       const e = error instanceof EventsClientError ? error
         : new EventsClientError(ErrorCode.StateReadFailed, 'Could not open MCP Events state', {cause: error});
       this.degrade(e, 'read');
@@ -108,15 +121,9 @@ export class SessionState {
     if (!this.store || this.persistence === 'degraded') return;
     try {
       await this.store.saveWatch(value as unknown as WatchRecordV1);
-      await this.persistWatchesFile();
+      await this.store.saveWatchOverrides({...this.memOverrides});
       await this.stamp();
     } catch (error) { this.handleWrite(error); }
-  }
-
-  private async persistWatchesFile(): Promise<void> {
-    if (!this.store || !this.seatDir) return;
-    const paths = statePaths(storeDirForSeat(this.seatDir));
-    writeJsonFileAtomic(paths.watches, {v: 1, watches: [...this.memWatches.values()], overrides: this.memOverrides} as any);
   }
 
   async removeWatch(id: string): Promise<void> {
@@ -126,7 +133,7 @@ export class SessionState {
     if (!this.store || this.persistence === 'degraded') return;
     try {
       await this.store.removeWatch(id);
-      await this.persistWatchesFile();
+      await this.store.saveWatchOverrides({...this.memOverrides});
       await this.stamp();
     } catch (error) { this.handleWrite(error); }
   }
@@ -148,7 +155,7 @@ export class SessionState {
       const seenKey = scopedEventSeenKey(item.watch, eventId);
       if (this.memSeen.has(seenKey) || this.memSeen.has(eventId)) return; // already delivered/seen
     }
-    if (this.memPending.length >= this.maxItems) throw new EventsClientError(ErrorCode.LimitExceeded, `Limit exceeded: maxItems ${this.maxItems}`);
+    if (this.memPending.length >= this.maxItems) throw new ConsumerError(`MCP Events inbox is full (${this.maxItems} items); back off and retry`, {retryable: true});
     if (!this.store || this.persistence === 'degraded') {
       markSeen(eventId);
       this.memPending.push({server: item.server, watch: item.watch, observation: item.observation});
@@ -157,15 +164,18 @@ export class SessionState {
     try {
       const result = await this.store.storeBeforeAck({
         watchKey: item.watch,
-        observation: toStored(item) as any,
+        observation: item.observation as any,
         seenEventId: eventId,
       });
       if (result.duplicate) {
         markSeen(eventId);
+        // Re-queue only when the duplicate is still pending in the store: a
+        // delivered-and-acked replay must not come back.
+        const stillPending = result.itemId !== undefined
+          && this.store.readPending().items.some(i => i.id === result.itemId);
         const pendingHas = this.memPending.some(p => p.watch === item.watch && (p.observation as any)?.event?.eventId === eventId);
-        if (eventId && !pendingHas) {
+        if (eventId && !pendingHas && stillPending) {
           this.memPending.push({server: item.server, watch: item.watch, observation: item.observation});
-          await this.persistPending();
         }
         return;
       }
@@ -173,20 +183,6 @@ export class SessionState {
       this.memPending.push({server: item.server, watch: item.watch, observation: item.observation});
       await this.stamp();
     } catch (error) { this.handleWrite(error); }
-  }
-
-  private async persistPending(): Promise<void> {
-    if (!this.store || !this.seatDir) return;
-    const paths = statePaths(storeDirForSeat(this.seatDir));
-    const existing = this.store.readPending();
-    const inflight = existing.inflight ? {inflight: existing.inflight} : {};
-    const items = this.memPending.map((item, i) => ({
-      id: (item.observation as any)?.type === 'event' ? `event:${(item.observation as any).event.eventId}` : `obs:${i}:${Date.now()}`,
-      watchKey: item.watch,
-      observation: toStored(item),
-      enqueuedAt: new Date().toISOString(),
-    }));
-    writeJsonFileAtomic(paths.pending, {v: 1, items, ...inflight} as any);
   }
 
   async acknowledge(count: number): Promise<void> {
@@ -224,7 +220,7 @@ export class SessionState {
         const id = this.memIdFor(ref, item);
         if (leased.has(id) || ids.has(id)) continue;
         ids.set(id, ref);
-        items.push({id, watchKey: item.watch, observation: toStored(item) as any, enqueuedAt: new Date().toISOString()});
+        items.push({id, watchKey: item.watch, observation: item.observation as any, enqueuedAt: new Date().toISOString()});
         if (items.length >= n) break;
       }
       if (items.length) {
@@ -244,10 +240,27 @@ export class SessionState {
     } catch (error) { this.handleWrite(error); return []; }
   }
 
+  private lastRenew = new Map<string, number>();
+
   async renewDeliveryClaim(owner: string): Promise<void> {
     try { await this.initialize(); } catch { return; }
     if (!this.store || this.persistence === 'degraded') return;
-    try { await this.store.renewClaim(owner); } catch { /* best-effort: lease still valid until ceiling */ }
+    try {
+      const claim = (this.store.readPending().inflight ?? []).find(c => c.owner === owner);
+      if (!claim) return;
+      // Renew at most every ceiling/3; an expired claim is dead (re-claim
+      // picks its items up) so renewing it would only mask the takeover.
+      const now = Date.now();
+      const claimedAt = Date.parse(claim.claimedAt);
+      const ceilingMs = claim.ceilingMs ?? 10 * 60_000;
+      if (!Number.isFinite(claimedAt) || now - claimedAt > ceilingMs) return;
+      if (now - (this.lastRenew.get(owner) ?? 0) < ceilingMs / 3) return;
+      await this.store.renewClaim(owner, claim.id);
+      this.lastRenew.set(owner, now);
+    } catch (error) {
+      this.lastRenew.delete(owner);
+      this.handleWrite(error);
+    }
   }
 
   async acknowledgeDelivered(itemIds: readonly string[]): Promise<void> {
@@ -267,7 +280,14 @@ export class SessionState {
       return;
     }
     try {
-      await this.store.acknowledgePending(ids);
+      const inflight = this.store.readPending().inflight ?? [];
+      const covering = inflight.filter(c => c.itemIds.length > 0 && c.itemIds.every(id => ids.includes(id)));
+      const single = covering.length === 1 ? covering[0] : undefined;
+      if (single !== undefined) {
+        await this.store.acknowledgeClaim(single.id, {itemIds: ids, owner: single.owner});
+      } else {
+        await this.store.acknowledgePending(ids);
+      }
       this.syncMemFromStore();
       await this.stamp();
     } catch (error) { this.handleWrite(error); }
@@ -285,7 +305,7 @@ export class SessionState {
       for (const item of items) {
         const obs: any = item.observation;
         const eventId = obs?.type === 'event' ? obs.event?.eventId as string | undefined : undefined;
-        if (typeof eventId === 'string' && eventId) eventDrop.add(`event:${eventId}`);
+        if (typeof eventId === 'string' && eventId) eventDrop.add(scopedEventPendingId(item.watch, eventId));
         else blobNeed.set(JSON.stringify(toStored(item)), (blobNeed.get(JSON.stringify(toStored(item))) ?? 0) + 1);
       }
       const keep: InboxItem[] = [];
@@ -294,8 +314,8 @@ export class SessionState {
         const item = ref as InboxItem;
         const obs: any = item.observation;
         const eventId = obs?.type === 'event' ? obs.event?.eventId as string | undefined : undefined;
-        if (typeof eventId === 'string' && eventId && eventDrop.has(`event:${eventId}`)) {
-          eventDrop.delete(`event:${eventId}`);
+        if (typeof eventId === 'string' && eventId && eventDrop.has(scopedEventPendingId(item.watch, eventId))) {
+          eventDrop.delete(scopedEventPendingId(item.watch, eventId));
           this.memIds.delete(ref);
           continue;
         }
@@ -325,12 +345,15 @@ export class SessionState {
         const obs: any = item.observation;
         const eventId = obs?.type === 'event' ? obs.event?.eventId as string | undefined : undefined;
         if (typeof eventId === 'string' && eventId) {
-          const id = `event:${eventId}`;
+          const id = scopedEventPendingId(item.watch, eventId);
           if (take.has(id) && !used.has(id)) { ids.push(id); used.add(id); continue; }
-          // Fall through to observation match: wrapped observations get random store ids.
+          // Fall through to observation match for legacy wrapped items.
         }
-        const key = JSON.stringify({watchKey: item.watch, observation: toStored(item)});
-        const found = pending.find(i => !used.has(i.id) && JSON.stringify({watchKey: i.watchKey, observation: i.observation}) === key);
+        const bare = JSON.stringify({watchKey: item.watch, observation: obs});
+        const wrapped = JSON.stringify({watchKey: item.watch, observation: toStored(item)});
+        const found = pending.find(i => !used.has(i.id)
+          && (JSON.stringify({watchKey: i.watchKey, observation: i.observation}) === bare
+            || JSON.stringify({watchKey: i.watchKey, observation: i.observation}) === wrapped));
         if (found) { ids.push(found.id); used.add(found.id); }
       }
       await this.acknowledgeDelivered(ids);
@@ -344,20 +367,29 @@ export class SessionState {
 
   async releaseDelivered(owner: string): Promise<void> {
     try { await this.initialize(); } catch { return; }
-    // Memory leases free immediately; store claims expire via ceiling/pid-dead.
+    // Memory leases free immediately; a live store claim is dropped so its
+    // items become claimable again at once instead of at the ceiling.
     this.memLeases.delete(owner);
+    if (!this.store || this.persistence === 'degraded') return;
+    try {
+      const inflight = this.store.readPending().inflight ?? [];
+      for (const claim of inflight.filter(c => c.owner === owner)) {
+        await this.store.releaseClaim(claim.id, owner);
+      }
+    } catch (error) { this.handleWrite(error); }
   }
 
   leaseInbox(items: readonly PendingItemV1[]): InboxItem[] {
-    return items.map(toInboxItem);
+    return items.map(item => {
+      const found = this.memPending.find(m => m.watch === item.watchKey && memScopedId(m) === item.id);
+      return found ?? toInboxItem(item);
+    });
   }
 
   private memIdFor(ref: object, item: InboxItem): string {
     const hit = this.memIds.get(ref);
     if (hit) return hit;
-    const obs: any = item.observation;
-    const eventId = obs?.type === 'event' ? obs.event?.eventId as string | undefined : undefined;
-    const id = typeof eventId === 'string' && eventId ? `event:${eventId}` : `mem:${this.memIdSeq++}`;
+    const id = memScopedId(item) ?? `mem:${this.memIdSeq++}`;
     this.memIds.set(ref, id);
     return id;
   }
@@ -373,26 +405,6 @@ export class SessionState {
     }
     this.memCursors = next;
     this.memSeen = new Set(this.store.readSeen().ids);
-  }
-
-  async rewrite(keep: InboxItem[], drop: number): Promise<void> {
-    await this.initialize();
-    if (!Number.isInteger(drop) || drop < 0 || drop > this.memPending.length) {
-      throw new EventsClientError(ErrorCode.InvalidOptions, 'Inbox rewrite must drop a valid prefix count');
-    }
-    this.memPending = keep.map(i => ({server: i.server, watch: i.watch, observation: i.observation}));
-    if (!this.store || this.persistence === 'degraded') return;
-    try {
-      const pending = this.store.readPending();
-      const allIds = pending.items.map(i => i.id);
-      if (allIds.length) await this.store.acknowledgePending(allIds);
-      await this.persistPending();
-      const paths = statePaths(storeDirForSeat(this.seatDir!));
-      const {readJsonFile} = await import('@mcp-events/core');
-      const next = readJsonFile(paths.pending, {parse: (r: any) => r});
-      (this.store as any).pending = next ?? {v: 1, items: []};
-      await this.stamp();
-    } catch (error) { this.handleWrite(error); }
   }
 
   getCursor(key: string): string | null { return this.memCursors.get(key) ?? null; }

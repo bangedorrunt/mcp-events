@@ -53,7 +53,7 @@ export {
 } from "./internals.js";
 
 // Non-state core (ported from pi-mcp-events fork, stronger pieces from agy/opencode where noted)
-export { EventsClient, type ClientOptions, type CatchUpOptions, type WatchOptions, type Watch, type WatchStatus as ClientWatchStatus, type Observation } from "./client.js";
+export { EventsClient, type ClientOptions, type CatchUpOptions, type WatchOptions, type Watch, type WatchStatus as ClientWatchStatus, type Observation, ConsumerError } from "./client.js";
 export { selectDeliveryMode, type ModeCapabilities } from "./mode.js";
 export { EventsClientError, EventsClientErrorCode, limitExceeded } from "./errors.js";
 export { createHttpTransport, EventsWire, nameHeader } from "./wire.js";

@@ -1,10 +1,10 @@
 import {spawnSync} from 'node:child_process';
-import {mkdtempSync, writeFileSync} from 'node:fs';
+import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {SessionState} from '../src/core/index.js';
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
 import {step, type DeliveryMsg, type DeliveryModel} from '../src/delivery-core.js';
 import {Delivery, type ChannelPush, type DeliveryRoute, type TraceObservation} from '../src/delivery.js';
 import {FakeClock, batchIds, event, ids, settle} from './support.js';
@@ -165,5 +165,53 @@ describe.skipIf(!everystate)('trace conformance with Delivery.tla', () => {
   it('a run of the old read_events, which cancelled the offer, does not conform', async () => {
     const result = conform(await leaseRun(drainCancelsOffer), 'conform-lease.cfg');
     expect(result.status).toBe(20);
+  });
+});
+
+describe('claimed batch (P5)', () => {
+  function leasedSetup() {
+    const dir = mkdtempSync(join(tmpdir(), 'claude-claimed-batch-'));
+    const state = new SessionState(dir);
+    const clock = new FakeClock();
+    const delivery = new Delivery({state, route: {kind: 'lease'}, clock, newBatchId: batchIds()});
+    return {dir, state, clock, delivery};
+  }
+
+  it('does not offer items already claimed by another bridge', async () => {
+    const {dir, state, delivery} = leasedSetup();
+    try {
+      await state.accept({server: 's', watch: 'w', observation: event(1).observation});
+      await state.claimForDelivery('other-owner', 10);
+      const res = await delivery.next(0);
+      expect(res.batch).toBeUndefined();
+    } finally {
+      delivery.close();
+      rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
+  it('acks the offered batch by claim id, not by position', async () => {
+    const {dir, state, delivery} = leasedSetup();
+    try {
+      await state.accept({server: 's', watch: 'w', observation: event(1).observation});
+      await state.accept({server: 's', watch: 'w', observation: event(2).observation});
+      const first = await delivery.next(0);
+      expect(first.batch).toBeDefined();
+      expect(ids(first.batch!.events)).toEqual(['e1', 'e2']);
+      const store = (state as any).store;
+      const ackClaim = vi.spyOn(store, 'acknowledgeClaim');
+      const ackIds = vi.spyOn(store, 'acknowledgePending');
+      expect(await delivery.ack(first.batch!.batchId)).toBe(true);
+      expect(ackClaim).toHaveBeenCalledTimes(1);
+      expect(ackIds).not.toHaveBeenCalled();
+      const [claimId, opts] = ackClaim.mock.calls[0] as [string, {itemIds: string[]}];
+      expect(typeof claimId).toBe('string');
+      expect(opts.itemIds).toHaveLength(2);
+      expect(state.size).toBe(0);
+      expect(store.readPending().items).toHaveLength(0);
+    } finally {
+      delivery.close();
+      rmSync(dir, {recursive: true, force: true});
+    }
   });
 });

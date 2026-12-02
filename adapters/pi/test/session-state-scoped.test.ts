@@ -1,14 +1,24 @@
-import {mkdtempSync, writeFileSync} from 'node:fs';
+import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {describe, expect, it} from 'vitest';
-import {scopedEventSeenKey} from '@mcp-events/core';
+import {afterEach, describe, expect, it} from 'vitest';
+import {scopedEventPendingId, scopedEventSeenKey} from '@mcp-events/core';
 import {SessionState} from '../src/session-state.js';
 
 const evt = (eventId: string) => ({
   type: 'event',
   event: {eventId, name: 'example.changed', timestamp: '2026-10-29T12:00:00Z', data: {value: 1}, cursor: eventId},
 }) as any;
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, {recursive: true, force: true});
+});
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-scoped-'));
+  dirs.push(dir);
+  return dir;
+}
 
 describe('pi inbox per-subscription dedupe', () => {
   it('two watches with the same eventId both deliver', async () => {
@@ -40,5 +50,50 @@ describe('pi inbox per-subscription dedupe', () => {
     await state.accept({server: 's', watch: 'wk1', observation: evt('e9')});
     await state.accept({server: 's', watch: 'wk2', observation: evt('e9')});
     expect(state.snapshot().map(item => item.watch)).toEqual(['wk2']);
+  });
+
+  it('stores the bare observation under a scoped deterministic id (P2)', async () => {
+    const dir = tempDir();
+    const state = new SessionState(dir);
+    await state.accept({server: 's', watch: 'wk1', observation: evt('e1')});
+    const store = (state as any).store;
+    const items = store.readPending().items;
+    expect(items).toHaveLength(1);
+    expect(items[0].id).toBe(scopedEventPendingId('wk1', 'e1'));
+    expect(items[0].observation).toEqual(evt('e1'));
+    expect(items[0].observation).not.toHaveProperty('server');
+  });
+
+  it('does not re-queue an acked duplicate whose item left the store (P3)', async () => {
+    const dir = tempDir();
+    const first = new SessionState(dir);
+    await first.initialize();
+    const second = new SessionState(dir);
+    await second.initialize();
+    await first.accept({server: 's', watch: 'wk1', observation: evt('e1')});
+    await first.acknowledgeDelivered([scopedEventPendingId('wk1', 'e1')]);
+    await second.accept({server: 's', watch: 'wk1', observation: evt('e1')});
+    expect(second.snapshot()).toHaveLength(0);
+    const store = (second as any).store;
+    expect(store.readPending().items).toHaveLength(0);
+  });
+
+  it('memory claims use scoped ids so a second watch is not skipped (P8)', async () => {
+    const state = new SessionState();
+    await state.accept({server: 's', watch: 'wk1', observation: evt('e1')});
+    await state.accept({server: 's', watch: 'wk2', observation: evt('e1')});
+    const claimed = await state.claimForDelivery('owner-a', 10);
+    expect(claimed.map(i => i.id).sort()).toEqual(
+      [scopedEventPendingId('wk1', 'e1'), scopedEventPendingId('wk2', 'e1')].sort(),
+    );
+  });
+
+  it('persists configured overrides across restart (P1 wiring)', async () => {
+    const dir = tempDir();
+    const first = new SessionState(dir);
+    await first.saveWatch({id: 'w1', server: 's', name: 'n', arguments: {}, mode: 'poll', phase: 'active', status: 'active'} as any, 'cfg1');
+    const second = new SessionState(dir);
+    await second.initialize();
+    expect(second.configuredOverrides).toEqual({cfg1: 'w1'});
   });
 });

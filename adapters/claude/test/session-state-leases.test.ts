@@ -31,8 +31,10 @@ describe('delivery leases', () => {
     expect(claim).toHaveBeenCalledWith({owner: 'owner-a', max: 10});
     expect(claim.mock.calls[0]![0]).not.toHaveProperty('ceilingMs');
 
+    const claimId = store.readPending().inflight?.[0]?.id;
+    expect(claimId).toBeDefined();
     await state.renewDeliveryClaim('owner-a');
-    expect(renew).toHaveBeenCalledWith('owner-a');
+    expect(renew).toHaveBeenCalledWith('owner-a', claimId);
     // Still leased: a second deliverer must not take it.
     expect(await state.claimForDelivery('owner-b', 10)).toEqual([]);
     await state.acknowledgeDelivered(first.map(i => i.id));
@@ -58,6 +60,7 @@ describe('delivery leases', () => {
     await state.acknowledgeDelivered(second.map(i => i.id));
     expect(state.size).toBe(0);
   });
+
   it('recovers a lock file left half-written by a killed holder instead of degrading', async () => {
     // A SIGKILL between lock-file create and payload write leaves an empty
     // lock file; once stale, core takes it over at once instead of wedging open.
@@ -105,4 +108,35 @@ describe('delivery leases', () => {
     expect(Date.now() - t0).toBeLessThan(15000);
     expect(state.warning).toBeDefined();
   }, 30000);
+
+  it('releasing a failed send drops the claim but keeps the items claimable (P4)', async () => {
+    const state = new SessionState(tempDir());
+    await state.initialize();
+    await state.accept(event('e1', 'c1'));
+    const first = await state.claimForDelivery('owner-a', 10);
+    expect(first).toHaveLength(1);
+    const store = (state as any).store;
+    expect(store.readPending().inflight).toHaveLength(1);
+    await state.releaseDelivered('owner-a');
+    expect(store.readPending().inflight ?? []).toHaveLength(0);
+    const again = await state.claimForDelivery('owner-b', 10);
+    expect(again.map(i => i.id)).toEqual(first.map(i => i.id));
+  });
+
+  it('renew is throttled and fenced by claim id (P4)', async () => {
+    const state = new SessionState(tempDir());
+    await state.initialize();
+    await state.accept(event('e1', 'c1'));
+    const store = (state as any).store;
+    await state.claimForDelivery('owner-a', 10);
+    const renew = vi.spyOn(store, 'renewClaim');
+    const c0 = store.readPending().inflight[0].claimedAt;
+    await state.renewDeliveryClaim('owner-a');
+    const c1 = store.readPending().inflight[0].claimedAt;
+    expect(Date.parse(c1)).toBeGreaterThanOrEqual(Date.parse(c0));
+    await state.renewDeliveryClaim('owner-a');
+    expect(store.readPending().inflight[0].claimedAt).toBe(c1);
+    expect(renew).toHaveBeenCalledTimes(1);
+    expect(renew).toHaveBeenCalledWith('owner-a', store.readPending().inflight[0].id);
+  });
 });

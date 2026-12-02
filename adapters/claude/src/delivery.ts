@@ -157,11 +157,18 @@ export class Delivery {
     const batchId = this.options.newBatchId();
     const before = this.options.state.snapshot();
     // Lease the exact prefix this offer can drop or deliver (skipped status +
-    // this batch). New arrivals append after the lease.
+    // this batch). New arrivals append after the lease. The batch is built
+    // from the claimed items (full mem fidelity via leaseInbox), never from
+    // an unleased re-read that another bridge may hold.
     const {batch: previewBatch, skipped} = firstBatch(batchId, before);
     const want = skipped + (previewBatch ? previewBatch.count : 0);
-    if (want > 0) await this.options.state.claimForDelivery(batchId, want);
-    const reply = await this.apply({kind: 'offer', batchId, queued: before}, {items: before});
+    let queued = before;
+    if (want > 0) {
+      const claimed = await this.options.state.claimForDelivery(batchId, want);
+      if (claimed.length) queued = this.options.state.leaseInbox(claimed);
+      else queued = [];
+    }
+    const reply = await this.apply({kind: 'offer', batchId, queued}, {items: queued});
     if (reply.kind !== 'batch') {
       await this.options.state.releaseDelivered(batchId);
       return undefined;
@@ -226,9 +233,16 @@ export class Delivery {
     const before = this.options.state.snapshot();
     const base = this.model.offered?.count ?? 0;
     // Lease this drain's prefix window; offered items stay on their lease.
+    // The batch is built from the claimed items so a concurrent lease cannot
+    // slip already-taken items into the offer.
     const want = batchPrefix(before.slice(base)).length;
-    if (want > 0) await this.options.state.claimForDelivery(batchId, want);
-    const reply = await this.apply({kind: 'drain', batchId, queued: before}, {items: before, base});
+    let queued = before;
+    if (want > 0) {
+      const claimed = await this.options.state.claimForDelivery(batchId, want);
+      const offered = this.model.offered?.events ?? [];
+      queued = [...offered, ...this.options.state.leaseInbox(claimed)];
+    }
+    const reply = await this.apply({kind: 'drain', batchId, queued}, {items: queued, base});
     if (reply.kind === 'batch') {
       this.observe('ReadEvents');
       return reply;
