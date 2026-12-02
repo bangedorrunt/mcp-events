@@ -94,6 +94,8 @@ export type InterpreterOptions = {
   arms: HostArms;
   /** Owner stamped on store.claim orders. */
   owner: string;
+  /** Claim ceiling forwarded to the delivery fold's renewal cadence. */
+  claimCeilingMs?: number;
   clock?: Clock;
   timers?: TimerControl;
   /** Jitter source for hang timeouts only; folds stay deterministic. */
@@ -156,7 +158,10 @@ export class EventsInterpreter {
     this.timers = options.timers ?? systemTimers();
     this.rng = options.rng ?? Math.random;
     this.opTimeoutMs = options.opTimeoutMs ?? DEFAULT_OP_TIMEOUT_MS;
-    this.deliveryFold = createDeliveryFold({owner: options.owner});
+    this.deliveryFold = createDeliveryFold({
+      owner: options.owner,
+      ...(options.claimCeilingMs === undefined ? {} : {claimCeilingMs: options.claimCeilingMs}),
+    });
     this.notices = createNotices(options.noticeCapacity ?? NOTICE_DEFAULT_CAPACITY);
     this.client = initialClient(options.maxSeen === undefined ? undefined : {maxSeen: options.maxSeen});
   }
