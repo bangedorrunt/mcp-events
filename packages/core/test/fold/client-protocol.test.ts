@@ -186,3 +186,108 @@ describe('client protocol fold', () => {
     expect(flat(second).some(cmd => cmd.type === 'transport.openStream' || cmd.type === 'transport.fetchPage')).toBe(true);
   });
 });
+
+describe('catch-up bounds', () => {
+  const catchup = {untilMs: 5000, maxPages: 2};
+
+  it('stores bounds, resets the page count and opens nothing on its own', () => {
+    const {model, cmds} = run([{type: 'catchup.started', ...catchup, nowMs: 100}]);
+    expect(model.catchUp).toEqual(catchup);
+    expect(model.pages).toBe(0);
+    expect(model.replayComplete).toBe(false);
+    expect(cmds).toEqual([[]]);
+  });
+
+  it('filters late events during catch-up but still advances past them', () => {
+    const {model, cmds} = run([
+      {type: 'catchup.started', ...catchup, nowMs: 100},
+      {type: 'stream.event', event: {...evt('late', 'c1'), timestampMs: 6000}},
+      {type: 'stream.event', event: {...evt('ontime', 'c2'), timestampMs: 4000}},
+    ]);
+    const flatCmds = flat(cmds);
+    expect(flatCmds.filter(cmd => cmd.type === 'deliver.observation')).toHaveLength(1);
+    expect(flatCmds.filter(cmd => cmd.type === 'checkpoint.write')).toHaveLength(2);
+    expect(model.cursor).toBe('c2');
+    expect(model.seenIds.ids).toEqual(['late', 'ontime']);
+  });
+
+  it('stops with replayComplete when the bounded pages run out', () => {
+    const {model, cmds} = run([
+      {type: 'catchup.started', ...catchup, nowMs: 100},
+      {type: 'stream.active', next: 'c1', truncated: false, nowMs: 150},
+      {type: 'poll.page-requested', nowMs: 200},
+      {type: 'poll.page-requested', nowMs: 300},
+      {type: 'poll.page-requested', nowMs: 400},
+    ]);
+    const flatCmds = flat(cmds);
+    expect(flatCmds.filter(cmd => cmd.type === 'transport.fetchPage')).toHaveLength(2);
+    const stop = flatCmds.find(cmd => cmd.type === 'transport.stop');
+    expect(stop).toEqual({type: 'transport.stop', reason: 'catchup-complete', replayComplete: true});
+    expect(model.catchUp).toBeUndefined();
+    expect(model.replayComplete).toBe(true);
+  });
+
+  it('stops with replayComplete false when gaps were recorded', () => {
+    const {model, cmds} = run([
+      {type: 'catchup.started', ...catchup, nowMs: 100},
+      {type: 'stream.active', next: 'c1', truncated: false, nowMs: 200},
+      {type: 'stream.active', next: 'c2', truncated: true, nowMs: 250},
+      {type: 'stream.active', next: 'c3', truncated: false, complete: true, nowMs: 300},
+    ]);
+    const stop = flat(cmds).find(cmd => cmd.type === 'transport.stop');
+    expect(stop).toEqual({type: 'transport.stop', reason: 'catchup-complete', replayComplete: false});
+    expect(model.replayComplete).toBe(false);
+  });
+
+  it('ignores completion on live watches without bounds', () => {
+    const {model, cmds} = run([
+      {type: 'stream.active', next: 'c1', truncated: false, complete: true, nowMs: 100},
+    ]);
+    expect(flat(cmds).some(cmd => cmd.type === 'transport.stop')).toBe(false);
+    expect(model.replayComplete).toBe(false);
+  });
+});
+
+describe('catalog rediscovery', () => {
+  it('re-lists once per stale report until fresh', () => {
+    const first = run([{type: 'catalog.stale', reason: 'not-found', nowMs: 100}]);
+    expect(first.cmds).toEqual([[{type: 'transport.relist'}]]);
+    expect(first.model.relisting).toBe(true);
+    const again = run([{type: 'catalog.stale', reason: 'list-changed', nowMs: 200}], first.model);
+    expect(flat(again.cmds)).toEqual([]);
+    const fresh = run([{type: 'catalog.fresh', nowMs: 300}], again.model);
+    expect(fresh.model.relisting).toBe(false);
+    const restaled = run([{type: 'catalog.stale', reason: 'list-changed', nowMs: 400}], fresh.model);
+    expect(restaled.cmds).toEqual([[{type: 'transport.relist'}]]);
+  });
+
+  it('ignores stale reports on stopped watches', () => {
+    const stopped = {...initialClient(), status: {state: 'stopped'} as const};
+    const {model, cmds} = run([{type: 'catalog.stale', reason: 'not-found', nowMs: 100}], stopped);
+    expect(cmds).toEqual([[]]);
+    expect(model.relisting).toBe(false);
+  });
+});
+
+describe('transport kickoff and source status', () => {
+  it('opens the stream on request while starting', () => {
+    const {model, cmds} = run([{type: 'stream.requested', nowMs: 100}]);
+    expect(cmds).toEqual([[{type: 'transport.openStream', cursor: null}]]);
+    expect(model.status).toEqual({state: 'starting'});
+  });
+
+  it('delivers source status without touching cursor or seen', () => {
+    const {model, cmds} = run([
+      {type: 'stream.active', next: 'c1', truncated: false, nowMs: 100},
+      {type: 'source.status', detail: {status: 'source-error', error: 'boom'}, nowMs: 200},
+    ]);
+    const flatCmds = flat(cmds);
+    expect(flatCmds).toContainEqual({
+      type: 'deliver.observation',
+      observation: {watch: '', kind: 'status', detail: {status: 'source-error', error: 'boom'}},
+    });
+    expect(flatCmds.filter(cmd => cmd.type === 'checkpoint.write')).toHaveLength(1);
+    expect(model.cursor).toBe('c1');
+    expect(model.seenIds.ids).toEqual([]);
+  });
+});

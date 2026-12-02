@@ -36,6 +36,8 @@ export type EventDescriptor = {
   cursor: string;
   watch: string;
   kind: 'event' | 'gap' | 'status';
+  /** ms since epoch of the occurrence; catch-up until-bounds compare it. */
+  timestampMs?: number | undefined;
 };
 
 export type ObservationDescriptor = {
@@ -43,6 +45,8 @@ export type ObservationDescriptor = {
   kind: 'event' | 'gap' | 'status';
   eventId?: string;
   cursor?: string;
+  /** Opaque status payload for kind 'status' (source errors, webhook delivery). */
+  detail?: unknown;
 };
 
 export type ClientModel = {
@@ -54,24 +58,50 @@ export type ClientModel = {
   rediscovered: boolean;
   /** Webhook-only: grant refresh timing. Absent for poll/push transports. */
   webhook: {grantRefreshAtMs: number} | undefined;
+  /** Catch-up bounds: while set, late events filter and completion stops the loop. */
+  catchUp: {untilMs: number; maxPages: number} | undefined;
+  /** Whether the bounded catch-up drained cleanly (no gaps, cursor set). */
+  replayComplete: boolean;
+  /** A catalog re-list is already running; further stale reports wait. */
+  relisting: boolean;
 };
 
 export type ClientMsg =
   | {type: 'poll.page-requested'; nowMs: number}
-  | {type: 'stream.active'; next: string | null; truncated: boolean; nowMs: number}
+  | {type: 'stream.requested'; nowMs: number}
+  | {type: 'stream.active'; next: string | null; truncated: boolean; complete?: boolean | undefined; nowMs: number}
   | {type: 'stream.event'; event: EventDescriptor}
-  | {type: 'heartbeat'; next: string; nowMs: number}
+  | {type: 'heartbeat'; next: string | null; nowMs: number}
   | {type: 'grant.received'; refreshInMs: number | null; nowMs: number}
   | {type: 'failed'; error: string; retryable: boolean; nowMs: number; jitter01: number}
+  | {type: 'catalog.stale'; reason: 'list-changed' | 'not-found'; nowMs: number}
+  | {type: 'catalog.fresh'; nowMs: number}
+  | {type: 'source.status'; detail: unknown; nowMs: number}
+  | {type: 'catchup.started'; untilMs: number; maxPages: number; nowMs: number}
   | {type: 'tick'; nowMs: number};
 
 export type ClientCmd =
   | {type: 'transport.fetchPage'; cursor: string | null}
   | {type: 'transport.openStream'; cursor: string | null}
+  | {type: 'transport.relist'}
+  | {type: 'transport.stop'; reason: 'catchup-complete'; replayComplete: boolean}
   | {type: 'deliver.observation'; observation: ObservationDescriptor}
   | {type: 'checkpoint.write'; cursor: string | null}
   | {type: 'timer.schedule'; tag: 'retry' | 'refresh'; ms: number}
   | {type: 'notify.status'; status: ClientModel['status']};
+
+/**
+ * The interpreter routes a watch's transport commands here when a runner is
+ * attached (adapters attach the runner their client.start arm creates).
+ * Without an attached runner the interpreter falls back to the HostArms
+ * transport callbacks.
+ */
+export type TransportEndpoint = {
+  fetchPage(cursor: string | null): void | Promise<void>;
+  openStream(cursor: string | null): void | Promise<void>;
+  relist(): void | Promise<void>;
+  stop(reason: 'catchup-complete', replayComplete: boolean): void | Promise<void>;
+};
 
 /** Reconnect backoff unit (grounded on the 1s poll floor). */
 export const CLIENT_RETRY_BASE_MS = 1000;
@@ -90,6 +120,9 @@ export function initialClient(options?: {maxSeen?: number}): ClientModel {
     pages: 0,
     rediscovered: false,
     webhook: undefined,
+    catchUp: undefined,
+    replayComplete: false,
+    relisting: false,
   };
 }
 
@@ -121,27 +154,61 @@ function retryAtMs(nowMs: number, failures: number, jitter01: number): number {
   return nowMs + backoff * Math.max(0, Math.min(1, jitter01));
 }
 
+/** A live client loop state: the fold still drives reconnects and refreshes. */
+function isLiveClient(model: ClientModel): boolean {
+  return model.status.state === 'starting'
+    || model.status.state === 'active'
+    || model.status.state === 'retrying';
+}
+
+/**
+ * End a bounded catch-up: the loop stops, the runner reports closed, and the
+ * replay verdict (clean drain or gappy) rides along for the watch fold.
+ */
+function completeCatchUp(
+  model: ClientModel,
+  next: ClientModel,
+  cmds: ClientCmd[],
+): {model: ClientModel; cmds: ClientCmd[]} {
+  const replayComplete = next.cursor !== null && next.pendingGaps.length === 0;
+  const done: ClientModel = {...next, catchUp: undefined, replayComplete};
+  return {
+    model: done,
+    cmds: [...cmds, {type: 'transport.stop', reason: 'catchup-complete', replayComplete}],
+  };
+}
+
 export function protocolFold(
   model: ClientModel,
   msg: ClientMsg,
 ): {model: ClientModel; cmds: ClientCmd[]} {
   switch (msg.type) {
     case 'poll.page-requested': {
+      if (model.catchUp !== undefined && model.pages >= model.catchUp.maxPages) {
+        return completeCatchUp(model, model, []);
+      }
       const next: ClientModel = {...model, pages: model.pages + 1};
       return {model: next, cmds: [{type: 'transport.fetchPage', cursor: next.cursor}]};
+    }
+    case 'stream.requested': {
+      if (!isLiveClient(model)) return {model, cmds: []};
+      return {model, cmds: [{type: 'transport.openStream', cursor: model.cursor}]};
     }
     case 'stream.active': {
       const before = model.cursor;
       const cursor = msg.next ?? before;
       const advanced = msg.next !== null && msg.next !== before;
       let next: ClientModel = {...model, cursor, rediscovered: msg.next === null};
-      const cmds: ClientCmd[] = [];
+      let cmds: ClientCmd[] = [];
       if (msg.truncated && msg.next !== null && before !== null) {
         next = {...next, pendingGaps: [...next.pendingGaps, `${before}..${msg.next}`]};
         cmds.push({type: 'deliver.observation', observation: {watch: '', kind: 'gap', cursor: msg.next}});
       }
-      if (!msg.truncated && msg.next !== null) next = {...next, pendingGaps: []};
+      if (!msg.truncated && msg.next !== null && model.catchUp === undefined) next = {...next, pendingGaps: []};
       if (advanced) cmds.push({type: 'checkpoint.write', cursor: msg.next});
+      if (model.catchUp !== undefined && msg.complete === true) {
+        return completeCatchUp(model, next, cmds);
+      }
       if (model.status.state !== 'active') {
         return withStatus(next, {state: 'active', sinceMs: msg.nowMs, healthy: true}, cmds);
       }
@@ -154,7 +221,13 @@ export function protocolFold(
       const {event} = msg;
       const cmds: ClientCmd[] = [];
       let next = model;
-      if (event.kind === 'event' && !boundedHas(model.seenIds, event.eventId)) {
+      const late = event.kind === 'event'
+        && model.catchUp !== undefined
+        && event.timestampMs !== undefined
+        && event.timestampMs > model.catchUp.untilMs;
+      if (late) {
+        next = {...next, seenIds: boundedAdd(next.seenIds, event.eventId)};
+      } else if (event.kind === 'event' && !boundedHas(model.seenIds, event.eventId)) {
         cmds.push({
           type: 'deliver.observation',
           observation: {watch: event.watch, kind: 'event', eventId: event.eventId, cursor: event.cursor},
@@ -208,6 +281,31 @@ export function protocolFold(
       const retryAt = retryAtMs(msg.nowMs, failures, msg.jitter01);
       const next: ClientModel = {...model, status: {state: 'retrying', retries: failures, retryAtMs: retryAt}};
       return withStatus(model, next.status, [{type: 'timer.schedule', tag: 'retry', ms: retryAt - msg.nowMs}]);
+    }
+    case 'catchup.started': {
+      if (!isLiveClient(model)) return {model, cmds: []};
+      const next: ClientModel = {
+        ...model,
+        catchUp: {untilMs: msg.untilMs, maxPages: msg.maxPages},
+        pages: 0,
+        replayComplete: false,
+      };
+      return {model: next, cmds: []};
+    }
+    case 'catalog.stale': {
+      if (!isLiveClient(model) || model.relisting) return {model, cmds: []};
+      return {model: {...model, relisting: true}, cmds: [{type: 'transport.relist'}]};
+    }
+    case 'catalog.fresh': {
+      if (!model.relisting) return {model, cmds: []};
+      return {model: {...model, relisting: false}, cmds: []};
+    }
+    case 'source.status': {
+      if (!isLiveClient(model)) return {model, cmds: []};
+      return {
+        model,
+        cmds: [{type: 'deliver.observation', observation: {watch: '', kind: 'status', detail: msg.detail}}],
+      };
     }
     case 'tick': {
       if (model.status.state === 'stopped' || model.status.state === 'failed') {

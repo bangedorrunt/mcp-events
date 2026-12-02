@@ -434,7 +434,7 @@ describe('store interpreter', () => {
     await interp.dispatchWatch('w1', {type: 'client.connected', nowMs: 200});
     expect(calls.clientStart).toEqual(['w1']);
     expect(calls.persistPhase).toContainEqual({watchId: 'w1', phase: 'active', status: 'active'});
-    await interp.dispatchClient({type: 'poll.page-requested', nowMs: 300});
+    await interp.dispatchClient('w1', {type: 'poll.page-requested', nowMs: 300});
     expect(calls.transportFetchPage).toEqual([null]);
     await interp.dispatchNotice({type: 'notice.queued', text: 'hello'});
     await interp.dispatchNotice({type: 'notices.taken'});
@@ -510,11 +510,11 @@ describe('client loop proof', () => {
   it('fetches pages, delivers before advancing, and dedupes by seen id', async () => {
     const {calls, interp} = setup();
     await interp.start();
-    await interp.dispatchClient({type: 'poll.page-requested', nowMs: 100});
+    await interp.dispatchClient('w1', {type: 'poll.page-requested', nowMs: 100});
     expect(calls.transportFetchPage).toEqual([null]);
-    await interp.dispatchClient({type: 'stream.active', next: 'c1', truncated: false, nowMs: 200});
-    await interp.dispatchClient({type: 'stream.event', event: evt('e1', 'c2')});
-    await interp.dispatchClient({type: 'stream.event', event: evt('e1', 'c3')});
+    await interp.dispatchClient('w1', {type: 'stream.active', next: 'c1', truncated: false, nowMs: 200});
+    await interp.dispatchClient('w1', {type: 'stream.event', event: evt('e1', 'c2')});
+    await interp.dispatchClient('w1', {type: 'stream.event', event: evt('e1', 'c3')});
     // One delivery for e1 despite two sightings; every advance checkpoints.
     expect(calls.deliverObservation).toHaveLength(1);
     expect(calls.checkpointWrite).toEqual(['c1', 'c2', 'c3']);
@@ -530,15 +530,15 @@ describe('client loop proof', () => {
   it('backs off on retryable failure, then reopens the stream on tick', async () => {
     const {calls, timers, interp, setNow} = setup();
     await interp.start();
-    await interp.dispatchClient({type: 'poll.page-requested', nowMs: 100});
-    await interp.dispatchClient({type: 'failed', error: 'reset', retryable: true, nowMs: 100, jitter01: 1});
+    await interp.dispatchClient('w1', {type: 'poll.page-requested', nowMs: 100});
+    await interp.dispatchClient('w1', {type: 'failed', error: 'reset', retryable: true, nowMs: 100, jitter01: 1});
     expect(calls.notifyStatus.at(-1)).toMatchObject({state: 'retrying'});
     expect([...timers.pending.values()].some(timer => timer.tag === 'retry')).toBe(true);
     setNow(5000);
     timers.fireTag('retry');
     // A polled page was already fetched, so the retry re-fetches it.
     await vi.waitFor(() => expect(calls.transportFetchPage).toEqual([null, null]));
-    expect(interp.clientModel.status).toMatchObject({state: 'starting'});
+    expect(interp.clientModel('w1')?.status).toMatchObject({state: 'starting'});
     expect(interp.errors).toEqual([]);
     interp.close();
     expect(timers.pending.size).toBe(0);
@@ -547,7 +547,7 @@ describe('client loop proof', () => {
   it('fails terminally on non-retryable errors with no retry timer', async () => {
     const {calls, timers, interp} = setup();
     await interp.start();
-    await interp.dispatchClient({type: 'failed', error: 'bad schema', retryable: false, nowMs: 100, jitter01: 0});
+    await interp.dispatchClient('w1', {type: 'failed', error: 'bad schema', retryable: false, nowMs: 100, jitter01: 0});
     expect(calls.notifyStatus.at(-1)).toMatchObject({state: 'failed'});
     expect([...timers.pending.values()]).toHaveLength(0);
     expect(interp.errors).toEqual([]);
@@ -557,8 +557,8 @@ describe('client loop proof', () => {
   it('delivers truncated-stream gaps before advancing past them', async () => {
     const {calls, interp} = setup();
     await interp.start();
-    await interp.dispatchClient({type: 'stream.active', next: 'c1', truncated: false, nowMs: 100});
-    await interp.dispatchClient({type: 'stream.active', next: 'c9', truncated: true, nowMs: 200});
+    await interp.dispatchClient('w1', {type: 'stream.active', next: 'c1', truncated: false, nowMs: 100});
+    await interp.dispatchClient('w1', {type: 'stream.active', next: 'c9', truncated: true, nowMs: 200});
     const gap = calls.deliverObservation.find(obs => (obs as {kind: string}).kind === 'gap');
     expect(gap).toBeDefined();
     const order = calls.order;
@@ -566,6 +566,39 @@ describe('client loop proof', () => {
     const checkpointIdx = order.findIndex(entry => entry === 'checkpoint:c9');
     expect(gapIdx).toBeGreaterThanOrEqual(0);
     expect(checkpointIdx).toBeGreaterThan(gapIdx);
+    expect(interp.errors).toEqual([]);
+    interp.close();
+  });
+});
+
+describe('transport attach', () => {
+  it('routes transport commands to the attached runner, arms when detached', async () => {
+    const {calls, interp} = setup();
+    await interp.start();
+    const routed: string[] = [];
+    interp.attachTransport('w1', {
+      fetchPage: async cursor => {
+        routed.push(`fetch:${cursor ?? 'null'}`);
+      },
+      openStream: async cursor => {
+        routed.push(`stream:${cursor ?? 'null'}`);
+      },
+      relist: async () => {
+        routed.push('relist');
+      },
+      stop: async () => {
+        routed.push('stop');
+      },
+    });
+    await interp.dispatchClient('w1', {type: 'poll.page-requested', nowMs: 100});
+    await interp.dispatchClient('w1', {type: 'stream.requested', nowMs: 200});
+    await interp.dispatchClient('w1', {type: 'catalog.stale', reason: 'not-found', nowMs: 300});
+    expect(routed).toEqual(['fetch:null', 'stream:null', 'relist']);
+    expect(calls.transportFetchPage).toEqual([]);
+    interp.detachTransport('w1');
+    expect(interp.clientModel('w1')).toBeUndefined();
+    await interp.dispatchClient('w1', {type: 'poll.page-requested', nowMs: 400});
+    expect(calls.transportFetchPage).toEqual([null]);
     expect(interp.errors).toEqual([]);
     interp.close();
   });

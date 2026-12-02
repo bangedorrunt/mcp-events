@@ -1,0 +1,270 @@
+import {describe, expect, it, vi} from 'vitest';
+import {EventNotification, EventProtocolError, EventProtocolErrorCode} from '../../src/protocol.js';
+import {TransportRunner, type RunnerDeps, type RunnerSpec} from '../../src/fold/transport.js';
+import type {ClientMsg} from '../../src/fold/client-protocol.js';
+import type {EventsWire} from '../../src/wire.js';
+
+const occurrence = (eventId: string, cursor: string) => ({
+  eventId,
+  name: 'example.changed',
+  timestamp: '2026-01-01T00:00:00.000Z',
+  data: {channel: 'a', value: 1},
+  cursor,
+});
+
+function fakeWire(scripts: {
+  poll?: Array<unknown | {throw: unknown}>;
+  subscribe?: unknown;
+  streams?: Array<Array<{method: string; value: unknown} | {hang: true} | {throw: unknown}>>;
+}): {wire: EventsWire; requests: Array<{method: string; params: Record<string, unknown>}>; receivedFrames: unknown[][]} {
+  const requests: Array<{method: string; params: Record<string, unknown>}> = [];
+  const receivedFrames: unknown[][] = [];
+  const poll = [...(scripts.poll ?? [])];
+  const streams = [...(scripts.streams ?? [])];
+  const wire = {
+    usesHttpHeaders: false,
+    request: async (method: string, params: Record<string, unknown>) => {
+      requests.push({method, params});
+      if (method === 'events/poll') {
+        const next = poll.shift();
+        if (next !== undefined && typeof next === 'object' && next !== null && 'throw' in next) {
+          throw (next as {throw: unknown}).throw;
+        }
+        return next;
+      }
+      return scripts.subscribe;
+    },
+    stream: async (_method: string, _params: Record<string, unknown>, signal: AbortSignal, onMessage: (method: string, value: unknown) => Promise<void>) => {
+      const frames = streams.shift() ?? [{hang: true}];
+      for (const frame of frames) {
+        signal.throwIfAborted();
+        if ('hang' in frame) {
+          await new Promise<never>((_, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), {once: true});
+          });
+        } else if ('throw' in frame) {
+          throw (frame as {throw: unknown}).throw;
+        } else {
+          receivedFrames.push([frame.method, frame.value]);
+          await onMessage(frame.method, frame.value);
+        }
+      }
+      // A scripted stream that ends cleanly emulates a server-side close.
+      throw new Error('Event stream ended');
+    },
+  };
+  return {wire: wire as unknown as EventsWire, requests, receivedFrames};
+}
+
+function fakeReceiver() {
+  const accepted: Array<(body: Record<string, unknown>) => Promise<void>> = [];
+  const registration = {
+    url: 'https://example.test/hook',
+    secret: 's3cret',
+    routeId: 'route-1',
+    bound: [] as string[],
+    rotated: 0,
+    drained: 0,
+    closed: 0,
+    bind(id: string) {
+      this.bound.push(id);
+    },
+    rotateSecret() {
+      this.rotated += 1;
+    },
+    async drain() {
+      this.drained += 1;
+    },
+    async close() {
+      this.closed += 1;
+    },
+  };
+  return {
+    registration,
+    accepted,
+    receiver: {
+      start: async () => {},
+      address: () => undefined,
+      close: async () => {},
+      register: (accept: (body: Record<string, unknown>) => Promise<void>) => {
+        accepted.push(accept);
+        return registration;
+      },
+    },
+  };
+}
+
+function setup(
+  spec: Partial<RunnerSpec> & {mode: 'poll' | 'push' | 'webhook'},
+  wire: EventsWire,
+  extra?: {receiver?: RunnerDeps['receiver']},
+) {
+  const reported: ClientMsg[] = [];
+  const refreshed: unknown[] = [];
+  const validated: unknown[] = [];
+  const full: RunnerSpec = {
+    watchId: 'w1',
+    cursor: null,
+    maxEvents: 50,
+    heartbeatMs: 1000,
+    pollFloorMs: 5,
+    maxPollBytes: 1024 * 1024,
+    resumeMaxAgeMs: 0,
+    name: 'example.changed',
+    args: {channel: 'a'},
+    ...spec,
+  };
+  const deps: RunnerDeps = {
+    wire,
+    receiver: extra?.receiver,
+    refreshMs: 60_000,
+    unsubscribeTimeoutMs: 50,
+    refreshCatalog: async () => {
+      refreshed.push(true);
+    },
+    validateEvent: event => {
+      validated.push(event);
+    },
+    onListChanged: () => () => {},
+  };
+  const runner = new TransportRunner(full, deps, async msg => {
+    reported.push(msg);
+  });
+  return {runner, reported, refreshed, validated};
+}
+
+const notFound = () => new EventProtocolError({code: EventProtocolErrorCode.NotFound, message: 'gone'});
+
+describe('transport runner', () => {
+  it('polls pages, reports active then events, and chains while pages remain', async () => {
+    const {wire} = fakeWire({
+      poll: [
+        {events: [occurrence('e1', 'c1')], cursor: 'c1', truncated: false, hasMore: true, nextPollMs: 0},
+        {events: [occurrence('e2', 'c2')], cursor: 'c2', truncated: false, hasMore: false, nextPollMs: 0},
+      ],
+    });
+    const {runner, reported} = setup({mode: 'poll', cursor: null}, wire);
+    runner.start();
+    await vi.waitFor(() => expect(reported.some(msg => msg.type === 'poll.page-requested')).toBe(true));
+    await runner.fetchPage(null);
+    await vi.waitFor(() => expect(reported.filter(msg => msg.type === 'stream.event')).toHaveLength(1));
+    const kinds = reported.map(msg => msg.type);
+    expect(kinds[0]).toBe('poll.page-requested');
+    const activeIdx = reported.findIndex(msg => msg.type === 'stream.active');
+    const eventIdx = reported.findIndex(msg => msg.type === 'stream.event');
+    expect(activeIdx).toBeGreaterThanOrEqual(0);
+    expect(eventIdx).toBeGreaterThan(activeIdx);
+    // hasMore chains the next page through the fold.
+    await vi.waitFor(() => expect(reported.filter(msg => msg.type === 'poll.page-requested')).toHaveLength(2));
+    await runner.fetchPage('c1');
+    await vi.waitFor(() => expect(reported.filter(msg => msg.type === 'stream.event')).toHaveLength(2));
+    await runner.close();
+  });
+
+  it('stops chaining after a complete catch-up page and resolves closed on stop', async () => {
+    const {wire} = fakeWire({
+      poll: [{events: [occurrence('e1', 'c1')], cursor: 'c1', truncated: false, hasMore: false, nextPollMs: 0}],
+    });
+    const {runner, reported} = setup({mode: 'poll', cursor: null, catchUp: {untilMs: 9_999_999_999_999, maxPages: 10}}, wire);
+    runner.start();
+    await vi.waitFor(() => expect(reported.some(msg => msg.type === 'poll.page-requested')).toBe(true));
+    await runner.fetchPage(null);
+    await vi.waitFor(() => expect(reported.some(msg => msg.type === 'stream.active' && (msg as {complete?: boolean}).complete === true)).toBe(true));
+    const before = reported.length;
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(reported.length).toBe(before);
+    await runner.stop('catchup-complete', true);
+    await expect(runner.closed).resolves.toEqual({replayComplete: true});
+  });
+
+  it('re-lists on not-found, then retries the page', async () => {
+    const {wire, requests} = fakeWire({
+      poll: [{throw: notFound()}, {events: [occurrence('e1', 'c1')], cursor: 'c1', truncated: false, hasMore: true, nextPollMs: 0}],
+    });
+    const {runner, reported, refreshed} = setup({mode: 'poll', cursor: 'c0'}, wire);
+    const fetched = runner.fetchPage('c0');
+    await vi.waitFor(() => expect(reported.some(msg => msg.type === 'catalog.stale')).toBe(true));
+    await runner.relist();
+    await fetched;
+    expect(refreshed).toHaveLength(1);
+    expect(reported.some(msg => msg.type === 'catalog.fresh')).toBe(true);
+    expect(requests.filter(req => req.method === 'events/poll')).toHaveLength(2);
+    await vi.waitFor(() => expect(reported.some(msg => msg.type === 'stream.event')).toBe(true));
+    await runner.close();
+  });
+
+  it('reports push frames, then fails retryable on silence and reopens', async () => {
+    const {wire} = fakeWire({
+      streams: [
+        [{hang: true}],
+        [
+          {method: EventNotification.Active, value: {cursor: 'c0', truncated: false}},
+          {method: EventNotification.Event, value: occurrence('e1', 'c1')},
+        ],
+      ],
+    });
+    const {runner, reported} = setup({mode: 'push', cursor: null, heartbeatMs: 30}, wire);
+    const first = runner.openStream(null);
+    await vi.waitFor(() => expect(reported.some(msg => msg.type === 'failed' && (msg as {retryable: boolean}).retryable === true)).toBe(true), {timeout: 5000});
+    await first;
+    // Fold backoff elapses: reopen against the next scripted stream.
+    await runner.openStream(null);
+    await vi.waitFor(() => expect(reported.some(msg => msg.type === 'stream.event')).toBe(true));
+    await runner.close();
+  });
+
+  it('subscribes webhooks, reports the grant, and re-subscribes on reopen', async () => {
+    const grant = (id: string) => ({id, refreshBefore: new Date(Date.now() + 60_000).toISOString(), cursor: 'c1', truncated: false});
+    const {wire, requests} = fakeWire({subscribe: grant('g1')});
+    const {receiver, registration} = fakeReceiver();
+    const rotated: unknown[] = [];
+    const {runner, reported} = setup({
+      mode: 'webhook',
+      cursor: null,
+      webhook: {
+        identity: {routeId: 'route-1', secret: 's3cret'} as never,
+        onSecretRotated: async identity => {
+          rotated.push(identity);
+        },
+      },
+    }, wire, {receiver: receiver as never});
+    await runner.openStream(null);
+    expect(requests.filter(req => req.method === 'events/subscribe')).toHaveLength(1);
+    expect(registration.bound).toEqual(['g1']);
+    expect(rotated).toHaveLength(1);
+    await vi.waitFor(() => expect(reported.some(msg => msg.type === 'grant.received')).toBe(true));
+    await runner.openStream('c1');
+    expect(requests.filter(req => req.method === 'events/subscribe')).toHaveLength(2);
+    await runner.close();
+    expect(registration.closed).toBe(1);
+  });
+
+  it('delivers intake events through the fold reports', async () => {
+    const grant = {id: 'g1', refreshBefore: new Date(Date.now() + 60_000).toISOString(), cursor: null, truncated: false};
+    const {wire} = fakeWire({subscribe: grant});
+    const {receiver, accepted} = fakeReceiver();
+    const {runner, reported} = setup({
+      mode: 'webhook',
+      cursor: null,
+      webhook: {
+        identity: {routeId: 'route-1', secret: 's3cret'} as never,
+      },
+    }, wire, {receiver: receiver as never});
+    const opened = runner.openStream(null);
+    await vi.waitFor(() => expect(reported.some(msg => msg.type === 'grant.received')).toBe(true));
+    await accepted[0]!(occurrence('e9', 'c9') as unknown as Record<string, unknown>);
+    await vi.waitFor(() => expect(reported.some(msg => msg.type === 'stream.event' && (msg as {event: {eventId: string}}).event.eventId === 'e9')).toBe(true));
+    await runner.close();
+    await opened;
+  });
+
+  it('rejects closed on terminal failure so adapters can fail the watch', async () => {
+    const {wire} = fakeWire({
+      poll: [{throw: new EventProtocolError({code: EventProtocolErrorCode.Forbidden, message: 'no'})}],
+    });
+    const {runner, reported} = setup({mode: 'poll', cursor: null}, wire);
+    await runner.fetchPage(null);
+    await vi.waitFor(() => expect(reported.some(msg => msg.type === 'failed' && (msg as {retryable: boolean}).retryable === false)).toBe(true));
+    await expect(runner.closed).rejects.toThrow();
+  });
+});

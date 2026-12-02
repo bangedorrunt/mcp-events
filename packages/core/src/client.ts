@@ -43,6 +43,7 @@ import {listenCatalog} from './catalog.js';
 import {normalizeRequestError} from './request-error.js';
 import {EventContract} from './validation.js';
 import {EventsWire} from './wire.js';
+import {TransportRunner, type RunnerReport, type RunnerSpec} from './fold/transport.js';
 
 export type WatchOptions = {
   name: string;
@@ -108,6 +109,7 @@ export class EventsClient {
   private readonly settings: z.output<typeof clientSchema>;
   private readonly lifetime = new AbortController();
   private readonly watches = new Map<string, Watch>();
+  private readonly catalogListeners = new Set<() => void>();
   private catalogEntries = new Map<string, CatalogEntry>();
   private refreshing: Promise<EventDescriptor[]> | undefined = undefined;
   private catalog?: Readonly<Pick<Watch, 'ready' | 'closed'>>;
@@ -151,6 +153,13 @@ export class EventsClient {
           // A notification must trigger a read that starts after that notification.
           await this.refreshing?.catch(() => {});
           await this.refresh();
+          for (const listener of [...this.catalogListeners]) {
+            try {
+              listener();
+            } catch {
+              /* Listener delivery must not break the catalog loop. */
+            }
+          }
         },
       });
       void this.catalog.closed.finally(() => { this.catalogRunning = false; }).catch(() => {});
@@ -215,6 +224,36 @@ export class EventsClient {
     try { contract.arguments(options.arguments); }
     catch (error) { throw new EventsClientError(ErrorCode.InvalidArguments, 'Subscription arguments do not match inputSchema', {cause: error}); }
     return contract;
+  }
+  /** Notify when the server catalog changes (the runner re-lists through the fold). */
+  onCatalogChanged(cb: () => void): () => void {
+    this.catalogListeners.add(cb);
+    return () => {
+      this.catalogListeners.delete(cb);
+    };
+  }
+  /**
+   * Build the per-watch transport runner. Adapters attach it to the
+   * interpreter, drive it through client-slot messages, and never touch
+   * the wire themselves.
+   */
+  createRunner(spec: RunnerSpec, report: RunnerReport): TransportRunner {
+    const options = {name: spec.name, arguments: spec.args, mode: spec.mode};
+    return new TransportRunner(spec, {
+      wire: this.wire,
+      receiver: this.settings.webhookReceiver,
+      refreshMs: this.settings.webhookRefreshMs,
+      unsubscribeTimeoutMs: this.settings.webhookUnsubscribeTimeoutMs,
+      refreshCatalog: async () => {
+        await this.refresh();
+        this.contract(options);
+      },
+      validateEvent: event => {
+        this.contract(options).event(event);
+      },
+      onListChanged: cb => this.onCatalogChanged(cb),
+      ...(this.settings.randomSource === undefined ? {} : {random: this.settings.randomSource}),
+    }, report);
   }
   watch(input: WatchOptions, accept: (observation: Observation) => Promise<void> | void, checkpoint?: (cursor: string | null) => Promise<void> | void, catchUp?: CatchUpOptions): Watch {
     this.assertOpen();

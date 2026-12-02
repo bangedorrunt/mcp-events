@@ -46,6 +46,7 @@ import {
   type ClientModel,
   type ClientMsg,
   type ObservationDescriptor,
+  type TransportEndpoint,
 } from './client-protocol.js';
 import type {PendingItemV1, WatchPhase, WatchStatus} from '../state/types.js';
 import type {StateStore} from '../state/store.js';
@@ -109,10 +110,10 @@ export type InterpreterOptions = {
 /** Hang abandonment: opTimeoutMs scaled by one rng draw in [0.5, 1]. */
 export const DEFAULT_OP_TIMEOUT_MS = 30_000;
 
-type Slot = {kind: 'delivery'} | {kind: 'notice'} | {kind: 'watch'; id: string} | {kind: 'client'};
+type Slot = {kind: 'delivery'} | {kind: 'notice'} | {kind: 'watch'; id: string} | {kind: 'client'; id: string};
 
 function slotKey(slot: Slot): string {
-  return slot.kind === 'watch' ? `watch:${slot.id}` : slot.kind;
+  return slot.kind === 'watch' || slot.kind === 'client' ? `${slot.kind}:${slot.id}` : slot.kind;
 }
 
 function describeItem(item: PendingItemV1): ItemDescriptor {
@@ -149,9 +150,11 @@ export class EventsInterpreter {
   private readonly deliveryFold: DeliveryFold;
   private delivery: DeliveryModel = initialDelivery();
   private notices: NoticeModel;
-  private client: ClientModel;
+  private readonly maxSeen: number | undefined;
   private readonly watches = new Map<string, WatchRuntimeState>();
   private readonly watchWaiters = new Map<string, Set<{resolve: (model: WatchRuntimeState | undefined) => void; timer: unknown}>>();
+  private readonly clients = new Map<string, ClientModel>();
+  private readonly transports = new Map<string, TransportEndpoint>();
   private readonly timerHandles = new Map<string, unknown>();
   private readonly opTimers = new Set<unknown>();
   private queue: Array<() => Promise<void>> = [];
@@ -174,7 +177,7 @@ export class EventsInterpreter {
       ...(options.claimCeilingMs === undefined ? {} : {claimCeilingMs: options.claimCeilingMs}),
     });
     this.notices = createNotices(options.noticeCapacity ?? NOTICE_DEFAULT_CAPACITY);
-    this.client = initialClient(options.maxSeen === undefined ? undefined : {maxSeen: options.maxSeen});
+    this.maxSeen = options.maxSeen;
   }
 
   get deliveryModel(): DeliveryModel {
@@ -185,8 +188,34 @@ export class EventsInterpreter {
     return this.notices;
   }
 
-  get clientModel(): ClientModel {
-    return this.client;
+  /** The client fold model for a watch; undefined until its first message. */
+  clientModel(id: string): ClientModel | undefined {
+    return this.clients.get(id);
+  }
+
+  /**
+   * Attach the transport runner for a watch. Its fetchPage/openStream/relist
+   * run before the HostArms transport callbacks for that watch's commands;
+   * detach (or close) falls back to the arms.
+   */
+  attachTransport(id: string, endpoint: TransportEndpoint): void {
+    this.transports.set(id, endpoint);
+  }
+
+  /** Detach the runner, drop the watch's client model and cancel its timers. */
+  detachTransport(id: string): void {
+    this.transports.delete(id);
+    this.clients.delete(id);
+    const prefix = `client:${id}:`;
+    for (const [key, handle] of this.timerHandles) {
+      if (!key.startsWith(prefix)) continue;
+      this.timerHandles.delete(key);
+      try {
+        this.timers.cancel(handle);
+      } catch (error) {
+        this.errors.push(error);
+      }
+    }
   }
 
   watchModel(id: string): WatchRuntimeState | undefined {
@@ -296,11 +325,12 @@ export class EventsInterpreter {
     });
   }
 
-  async dispatchClient(msg: ClientMsg): Promise<void> {
-    return this.dispatch({kind: 'client'}, () => {
-      const result = protocolFold(this.client, msg);
-      this.client = result.model;
-      return this.execute({kind: 'client'}, result.cmds);
+  async dispatchClient(id: string, msg: ClientMsg): Promise<void> {
+    return this.dispatch({kind: 'client', id}, () => {
+      const current = this.clients.get(id) ?? initialClient(this.maxSeen === undefined ? undefined : {maxSeen: this.maxSeen});
+      const result = protocolFold(current, msg);
+      this.clients.set(id, result.model);
+      return this.execute({kind: 'client', id}, result.cmds);
     });
   }
 
@@ -393,9 +423,11 @@ export class EventsInterpreter {
       return;
     }
     if (slot.kind === 'client') {
+      const id = slot.id;
       void this.dispatch(slot, async () => {
-        const result = protocolFold(this.client, {type: 'tick', nowMs: now});
-        this.client = result.model;
+        const current = this.clients.get(id) ?? initialClient(this.maxSeen === undefined ? undefined : {maxSeen: this.maxSeen});
+        const result = protocolFold(current, {type: 'tick', nowMs: now});
+        this.clients.set(id, result.model);
         await this.execute(slot, result.cmds);
       });
     }
@@ -633,11 +665,25 @@ export class EventsInterpreter {
           break;
         }
         case 'transport.fetchPage': {
-          await this.callHost(() => this.arms.transportFetchPage(cmd.cursor));
+          const runner = slot.kind === 'client' ? this.transports.get(slot.id) : undefined;
+          if (runner) await this.callHost(() => runner.fetchPage(cmd.cursor));
+          else await this.callHost(() => this.arms.transportFetchPage(cmd.cursor));
           break;
         }
         case 'transport.openStream': {
-          await this.callHost(() => this.arms.transportOpenStream(cmd.cursor));
+          const runner = slot.kind === 'client' ? this.transports.get(slot.id) : undefined;
+          if (runner) await this.callHost(() => runner.openStream(cmd.cursor));
+          else await this.callHost(() => this.arms.transportOpenStream(cmd.cursor));
+          break;
+        }
+        case 'transport.relist': {
+          const runner = slot.kind === 'client' ? this.transports.get(slot.id) : undefined;
+          if (runner) await this.callHost(() => runner.relist());
+          break;
+        }
+        case 'transport.stop': {
+          const runner = slot.kind === 'client' ? this.transports.get(slot.id) : undefined;
+          if (runner) await this.callHost(() => runner.stop(cmd.reason, cmd.replayComplete));
           break;
         }
         case 'deliver.observation': {
