@@ -1,7 +1,7 @@
 import {assertCoreFresh} from '../../../scripts/assert-core-fresh.mjs';
 assertCoreFresh();
 
-import {mkdir, readFile} from 'node:fs/promises';
+import {mkdir, readFile, rm} from 'node:fs/promises';
 import {build} from 'esbuild';
 
 const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
@@ -10,6 +10,8 @@ const entrypoints = [
   {in: 'src/index.ts', out: 'dist/index.js'},
   {in: 'src/tui.ts', out: 'dist/tui.js'},
   {in: 'src/rpc.ts', out: 'dist/rpc.js'},
+  // Testable built export (single bundle, single module state) for e2e.
+  {in: 'src/testing.ts', out: 'dist/testing.js'},
 ];
 
 const banner = {

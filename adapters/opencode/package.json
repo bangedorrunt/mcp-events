@@ -35,7 +35,8 @@
     "NOTICE"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json --emitDeclarationOnly && node scripts/build.mjs && node scripts/write-revision.mjs",
+    "clean": "node -e \"import('node:fs/promises').then(async m => { await m.rm('dist', {recursive: true, force: true}); })\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json --emitDeclarationOnly && node scripts/build.mjs && node scripts/write-revision.mjs",
     "check": "tsc --noEmit",
     "test": "vitest run",
     "prepack": "npm run build",
