@@ -1,0 +1,60 @@
+import {mkdtempSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {afterEach, describe, expect, it, vi} from 'vitest';
+import {SessionState} from '../src/core/session-state.js';
+
+const dirs: string[] = [];
+afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, {recursive: true, force: true}); });
+function tempDir() { const d = mkdtempSync(join(tmpdir(), 'claude-leases-')); dirs.push(d); return d; }
+
+const event = (id: string, cursor: string) => ({
+  server: 's',
+  watch: 'w',
+  observation: {type: 'event' as const, event: {eventId: id, name: 'test.event', timestamp: '2026-01-01T00:00:00.000Z', data: {}, cursor}},
+});
+
+describe('delivery leases', () => {
+  it('defers the claim ceiling to the core 10-minute default and renews the lease', async () => {
+    // Delivery waits on the host and can run past a minute; a 60s override
+    // would let a second bridge take the claim and deliver again.
+    const state = new SessionState(tempDir());
+    await state.initialize();
+    await state.accept(event('e1', 'c1'));
+    const store = (state as any).store;
+    const claim = vi.spyOn(store, 'claimPending');
+    const renew = vi.spyOn(store, 'renewClaim');
+
+    const first = await state.claimForDelivery('owner-a', 10);
+    expect(first.map(i => i.id)).toHaveLength(1);
+    expect(claim).toHaveBeenCalledWith({owner: 'owner-a', max: 10});
+    expect(claim.mock.calls[0]![0]).not.toHaveProperty('ceilingMs');
+
+    await state.renewDeliveryClaim('owner-a');
+    expect(renew).toHaveBeenCalledWith('owner-a');
+    // Still leased: a second deliverer must not take it.
+    expect(await state.claimForDelivery('owner-b', 10)).toEqual([]);
+    await state.acknowledgeDelivered(first.map(i => i.id));
+    expect(state.size).toBe(0);
+  });
+
+  it('same-owner re-claim appends instead of freeing the in-flight batch', async () => {
+    const state = new SessionState(); // memory path
+    await state.initialize();
+    await state.accept(event('e1', 'c1'));
+    await state.accept(event('e2', 'c2'));
+
+    const first = await state.claimForDelivery('owner-a', 1);
+    expect(first.map(i => i.id)).toHaveLength(1);
+    const second = await state.claimForDelivery('owner-a', 1);
+    expect(second.map(i => i.id)).toHaveLength(1);
+    expect(second[0]!.id).not.toBe(first[0]!.id); // must be e2, not e1 again.
+    expect(await state.claimForDelivery('owner-a', 1)).toEqual([]); // both leased.
+    expect(await state.claimForDelivery('owner-b', 10)).toEqual([]);
+
+    await state.acknowledgeDelivered(first.map(i => i.id));
+    expect(await state.claimForDelivery('owner-b', 10)).toEqual([]); // e2 still leased.
+    await state.acknowledgeDelivered(second.map(i => i.id));
+    expect(state.size).toBe(0);
+  });
+});

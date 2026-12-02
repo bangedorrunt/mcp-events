@@ -223,11 +223,20 @@ export class SessionState {
         items.push({id, watchKey: item.watch, observation: toStored(item) as any, enqueuedAt: new Date().toISOString()});
         if (items.length >= n) break;
       }
-      if (items.length) this.memLeases.set(owner, ids);
+      if (items.length) {
+        // Append like the core inflight list: re-claiming under the same owner
+        // must not free the earlier batch while it is still in flight.
+        const lease = this.memLeases.get(owner) ?? new Map<string, object>();
+        for (const [id, ref] of ids) lease.set(id, ref);
+        this.memLeases.set(owner, lease);
+      }
       return items;
     }
     try {
-      return await this.store.claimPending({owner, max: n, ...(watchKey === undefined ? {} : {watchKey}), ceilingMs: 60_000});
+      // No ceiling override: the core 10-minute default stands. Delivery waits
+      // on the host and can run past a minute; renewDeliveryClaim keeps the
+      // lease alive while the batch is outstanding.
+      return await this.store.claimPending({owner, max: n, ...(watchKey === undefined ? {} : {watchKey})});
     } catch (error) { this.handleWrite(error); return []; }
   }
 
