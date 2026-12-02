@@ -7,6 +7,7 @@ import type {
   ItemDescriptor,
   ItemId,
 } from '../../src/fold/delivery.js';
+import type {PendingItemV1} from '../../src/state/types.js';
 import {createDeliveryFold, initialDelivery} from '../../src/fold/delivery.js';
 
 const fold = createDeliveryFold({owner: 'test-owner'});
@@ -22,6 +23,13 @@ const item = (id: string, bytes = 10, kind: ItemDescriptor['kind'] = 'event', wa
   byteLength: bytes,
 });
 const c = (id: string): ClaimId => id as ClaimId;
+
+const prow = (id: string): PendingItemV1 => ({
+  id,
+  watchKey: 'w1',
+  observation: {type: 'event', event: {eventId: id, name: 'test', timestamp: '2026-01-01T00:00:00.000Z', data: {}}},
+  enqueuedAt: '2026-01-01T00:00:00.000Z',
+});
 
 const stored = (ids: string[], claim: string, kind: ItemDescriptor['kind'] = 'event'): DeliveryMsg => ({
   type: 'items.stored',
@@ -309,9 +317,9 @@ describe('delivery fold', () => {
     });
     // The store write fails: degrade, reseed from the salvaged queue,
     // notify, and schedule the store-retry timer.
-    const failed = ask({type: 'store.failed', error: 'disk full', readableQueue: [item('e9')]});
+    const failed = ask({type: 'store.failed', error: 'disk full', readableQueue: [prow('e9')]});
     expect(failed).toContainEqual({type: 'notify.text', text: expect.stringContaining('disk full')});
-    expect(failed).toContainEqual({type: 'store.reseed', items: [item('e9')]});
+    expect(failed).toContainEqual({type: 'store.reseed', items: [prow('e9')]});
     expect(failed).toContainEqual({type: 'timer.schedule', tag: 'store-retry', ms: expect.any(Number)});
     if (model.kind !== 'open') throw new Error('unreachable');
     expect(model.persistence).toEqual({
@@ -347,5 +355,20 @@ describe('delivery fold', () => {
     const demanded = ask({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
     expect(demanded).toEqual([{type: 'respond.empty', reason: 'empty'}]);
     expect(demanded.some(cmd => cmd.type === 'store.claim')).toBe(false);
+  });
+
+  it('probes a quiet degraded store on the retry tick instead of going dark', () => {
+    let model = initialDelivery();
+    const ask = (msg: DeliveryMsg): DeliveryCmd[] => {
+      const r = step(model, msg);
+      model = r.model;
+      return r.cmds;
+    };
+    // Degraded with no pending claim: the tick probes with a minimal claim
+    // so recovery is automatic instead of stalling on gated demands.
+    ask({type: 'store.failed', error: 'x', readableQueue: []});
+    const probed = ask({type: 'timer.elapsed', tag: 'store-retry'});
+    expect(probed).toContainEqual({type: 'store.claim', owner: 'test-owner', max: 1, ceilingMs: 60_000});
+    expect(probed.filter(cmd => cmd.type === 'timer.schedule')).toHaveLength(1);
   });
 });

@@ -28,6 +28,9 @@
  *   delivery scope, so scope determinism flows from stable claim ids.
  */
 
+import type {PendingItemV1} from '../state/types.js';
+
+/** Claim identity, scoped by the interpreter that mints it. */
 export type ClaimId = string & {readonly brand: unique symbol};
 export type ItemId = string & {readonly brand: unique symbol};
 
@@ -79,7 +82,7 @@ export type DeliveryMsg =
   | {type: 'batch.released'; batchId: string}
   | {type: 'claim.probeFailed'; claimId: ClaimId}
   | {type: 'claim.renewed'; claimId: ClaimId}
-  | {type: 'store.failed'; error: string; readableQueue: ItemDescriptor[]}
+  | {type: 'store.failed'; error: string; readableQueue: PendingItemV1[] }
   | {type: 'store.ready'}
   | {type: 'timer.elapsed'; tag: 'renew' | 'store-retry'}
   | {type: 'waiter.parked'} | {type: 'waiter.unparked'}
@@ -91,7 +94,7 @@ export type DeliveryCmd =
   | {type: 'store.release'; claimId: ClaimId}
   | {type: 'store.renew'; claimId: ClaimId}
   | {type: 'store.dropStatus'; claimId: ClaimId; itemIds: ItemId[]}
-  | {type: 'store.reseed'; items: ItemDescriptor[]}
+  | {type: 'store.reseed'; items: PendingItemV1[] }
   | {type: 'timer.schedule'; tag: 'renew' | 'store-retry'; ms: number}
   | {type: 'timer.cancel'; tag: 'renew' | 'store-retry'}
   | {type: 'notify.text'; text: string}
@@ -373,17 +376,17 @@ export function createDeliveryFold(options: {owner: string}): DeliveryFold {
       }
       case 'timer.elapsed': {
         if (msg.tag === 'store-retry') {
-          // Re-emit the pending claim, if any, and keep retrying until the
-          // interpreter reports store.ready. No pending claim means the
-          // reseed round trip is the interpreter's to finish: the timer
-          // lapses and store.ready is the only way back.
-          if (model.persistence.kind !== 'degraded' || model.pending === null) {
-            return {model, cmds: []};
-          }
+          if (model.persistence.kind !== 'degraded') return {model, cmds: []};
+          // Re-emit the pending claim so recovery is automatic. With no
+          // pending claim, probe with a fresh minimal claim instead of going
+          // quiet: a degraded store with nothing outstanding would otherwise
+          // never be re-probed, and gated demands would never re-arm it.
+          const probe = model.pending ?? {owner, max: 1, ceilingMs: DELIVERY_CLAIM_CEILING_MS};
+          const next: DeliveryModel = {...model, pending: probe};
           return {
-            model,
+            model: next,
             cmds: [
-              {type: 'store.claim', ...model.pending},
+              {type: 'store.claim', ...probe},
               {type: 'timer.schedule', tag: 'store-retry', ms: DELIVERY_STORE_RETRY_MS},
             ],
           };

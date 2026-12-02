@@ -1,0 +1,406 @@
+import {describe, expect, it, vi} from 'vitest';
+import {EventsClientError, EventsClientErrorCode} from '../../src/errors.js';
+import type {StateStore} from '../../src/state/store.js';
+import type {PendingItemV1} from '../../src/state/types.js';
+import {
+  EventsInterpreter,
+  type HostArms,
+  type TimerControl,
+} from '../../src/fold/interpreter.js';
+import type {BatchView} from '../../src/fold/delivery.js';
+import type {ClientModel} from '../../src/fold/client-protocol.js';
+
+const fenceError = (message = 'unknown claim'): EventsClientError =>
+  new EventsClientError(EventsClientErrorCode.InvalidOptions, message);
+const writeError = (message = 'write failed'): EventsClientError =>
+  new EventsClientError(EventsClientErrorCode.StateWriteFailed, message);
+
+type OpName = 'initialize' | 'claim' | 'ack' | 'renew' | 'release' | 'reseed';
+
+function pendingItem(id: string): PendingItemV1 {
+  return {
+    id,
+    watchKey: 'w1',
+    observation: {type: 'event', event: {eventId: id, name: 'test', timestamp: '2026-01-01T00:00:00.000Z', data: {}}},
+    enqueuedAt: '2026-01-01T00:00:00.000Z',
+  };
+}
+
+class ScriptStore {
+  calls: Array<{op: OpName; detail?: unknown}> = [];
+  pending: PendingItemV1[] = [];
+  inflight: Array<{id: string; owner: string; itemIds: string[]}> = [];
+  behavior: Partial<Record<OpName, 'ok' | 'throw' | 'hang'>> = {};
+  throwError: Partial<Record<OpName, unknown>> = {};
+  private hung: Array<() => void> = [];
+  private claimSeq = 0;
+
+  private gate(op: OpName): Promise<'go'> {
+    const mode = this.behavior[op] ?? 'ok';
+    if (mode === 'hang') {
+      return new Promise<'go'>(resolve => {
+        this.hung.push(() => resolve('go'));
+      });
+    }
+    if (mode === 'throw') throw this.throwError[op] ?? new Error(`no scripted error for ${op}`);
+    return Promise.resolve('go');
+  }
+
+  releaseHung(): void {
+    const waiting = this.hung.splice(0);
+    for (const resolve of waiting) resolve();
+  }
+
+  asStore(): StateStore {
+    return this as unknown as StateStore;
+  }
+
+  async initialize(): Promise<void> {
+    this.calls.push({op: 'initialize'});
+    await this.gate('initialize');
+  }
+
+  readPending(): {items: PendingItemV1[]; inflight: Array<{id: string; owner: string; itemIds: string[]}>} {
+    return {items: [...this.pending], inflight: [...this.inflight]};
+  }
+
+  async claimPending(options: {owner: string; max: number}): Promise<PendingItemV1[]> {
+    this.calls.push({op: 'claim', detail: {owner: options.owner, max: options.max}});
+    await this.gate('claim');
+    const claimedIds = new Set(this.inflight.flatMap(c => c.itemIds));
+    const items = this.pending.filter(item => !claimedIds.has(item.id)).slice(0, Math.max(0, options.max));
+    if (items.length === 0) return [];
+    const id = `claim-${++this.claimSeq}`;
+    this.inflight.push({id, owner: options.owner, itemIds: items.map(item => item.id)});
+    return items;
+  }
+
+  async acknowledgeClaim(claimId: string, options?: {itemIds?: readonly string[]}): Promise<void> {
+    const ids = [...(options?.itemIds ?? [])];
+    this.calls.push({op: 'ack', detail: {claimId, itemIds: ids}});
+    await this.gate('ack');
+    this.pending = this.pending.filter(item => !ids.includes(item.id));
+    for (const claim of this.inflight) claim.itemIds = claim.itemIds.filter(id => !ids.includes(id));
+  }
+
+  async renewClaim(_owner: string, claimId: string): Promise<void> {
+    this.calls.push({op: 'renew', detail: {claimId}});
+    await this.gate('renew');
+  }
+
+  async releaseClaim(claimId: string): Promise<boolean> {
+    this.calls.push({op: 'release', detail: {claimId}});
+    await this.gate('release');
+    const before = this.inflight.length;
+    this.inflight = this.inflight.filter(claim => claim.id !== claimId);
+    return this.inflight.length < before;
+  }
+
+  async replacePendingItems(items: PendingItemV1[]): Promise<void> {
+    this.calls.push({op: 'reseed', detail: {count: items.length}});
+    await this.gate('reseed');
+    this.pending = [...items];
+  }
+}
+
+function fakeTimers(): {
+  control: TimerControl;
+  pending: Map<number, {tag: string; ms: number; fire: () => void}>;
+  fireTag(tag: string): number;
+  fireAll(): void;
+} {
+  let nextId = 1;
+  const pending = new Map<number, {tag: string; ms: number; fire: () => void}>();
+  return {
+    control: {
+      schedule: (tag: string, ms: number, fire: () => void) => {
+        const id = nextId++;
+        pending.set(id, {tag, ms, fire});
+        return id;
+      },
+      cancel: (handle: unknown) => {
+        pending.delete(handle as number);
+      },
+    },
+    pending,
+    fireTag(tag: string): number {
+      const due = [...pending.entries()].filter(([, timer]) => timer.tag === tag);
+      for (const [id, timer] of due) {
+        pending.delete(id);
+        timer.fire();
+      }
+      return due.length;
+    },
+    fireAll(): void {
+      const all = [...pending.values()];
+      pending.clear();
+      for (const timer of all) timer.fire();
+    },
+  };
+}
+
+type ArmCalls = {
+  notifyText: string[];
+  notifyStatus: ClientModel['status'][];
+  respondBatch: BatchView[];
+  respondEmpty: string[];
+  persistPhase: Array<{watchId: string; phase: string; status: string}>;
+  clientStart: string[];
+  clientStop: string[];
+  transportFetchPage: Array<string | null>;
+  transportOpenStream: Array<string | null>;
+  deliverObservation: unknown[];
+  checkpointWrite: Array<string | null>;
+};
+
+function recordingArms(): {arms: HostArms; calls: ArmCalls} {
+  const calls: ArmCalls = {
+    notifyText: [],
+    notifyStatus: [],
+    respondBatch: [],
+    respondEmpty: [],
+    persistPhase: [],
+    clientStart: [],
+    clientStop: [],
+    transportFetchPage: [],
+    transportOpenStream: [],
+    deliverObservation: [],
+    checkpointWrite: [],
+  };
+  const arms: HostArms = {
+    notifyText: async text => {
+      calls.notifyText.push(text);
+    },
+    notifyStatus: async status => {
+      calls.notifyStatus.push(status);
+    },
+    respondBatch: async batch => {
+      calls.respondBatch.push(batch);
+    },
+    respondEmpty: async reason => {
+      calls.respondEmpty.push(reason);
+    },
+    persistPhase: async (watchId, phase, status) => {
+      calls.persistPhase.push({watchId, phase, status});
+    },
+    clientStart: async watchId => {
+      calls.clientStart.push(watchId);
+    },
+    clientStop: async watchId => {
+      calls.clientStop.push(watchId);
+    },
+    transportFetchPage: async cursor => {
+      calls.transportFetchPage.push(cursor);
+    },
+    transportOpenStream: async cursor => {
+      calls.transportOpenStream.push(cursor);
+    },
+    deliverObservation: async observation => {
+      calls.deliverObservation.push(observation);
+    },
+    checkpointWrite: async cursor => {
+      calls.checkpointWrite.push(cursor);
+    },
+  };
+  return {arms, calls};
+}
+
+function setup(options?: {store?: ScriptStore; opTimeoutMs?: number; maxSeen?: number}) {
+  const store = options?.store ?? new ScriptStore();
+  const timers = fakeTimers();
+  let now = 1000;
+  const {arms, calls} = recordingArms();
+  const interp = new EventsInterpreter({
+    store: store.asStore(),
+    arms,
+    owner: 'owner-1',
+    clock: () => now,
+    timers: timers.control,
+    rng: () => 1,
+    opTimeoutMs: options?.opTimeoutMs ?? 5000,
+    ...(options?.maxSeen === undefined ? {} : {maxSeen: options.maxSeen}),
+  });
+  return {
+    store,
+    timers,
+    arms,
+    calls,
+    interp,
+    setNow: (value: number) => {
+      now = value;
+    },
+  };
+}
+
+const ops = (store: ScriptStore, op: OpName): number => store.calls.filter(call => call.op === op).length;
+
+describe('store interpreter', () => {
+  it('runs the demand round trip: claim, serve, ack, quiet', async () => {
+    const {store, timers, calls, interp} = setup();
+    store.pending = [pendingItem('e1'), pendingItem('e2')];
+    await interp.start();
+    await interp.dispatchDelivery({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    // First drain claims; the items arrive and wait for the next demand.
+    expect(ops(store, 'claim')).toBe(1);
+    expect(calls.respondBatch).toHaveLength(0);
+    expect(calls.respondEmpty).toEqual(['empty']);
+    await interp.dispatchDelivery({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    expect(calls.respondBatch).toHaveLength(1);
+    const batch = calls.respondBatch[0]!;
+    expect(batch.itemIds).toEqual(['e1', 'e2']);
+    expect(ops(store, 'renew')).toBe(1);
+    await interp.dispatchDelivery({type: 'batch.acked', batchId: batch.batchId});
+    expect(ops(store, 'ack')).toBe(1);
+    expect(store.pending).toEqual([]);
+    expect(interp.errors).toEqual([]);
+    expect(timers.pending.size).toBe(0);
+    interp.close();
+    expect(timers.pending.size).toBe(0);
+  });
+
+  it('degrades on write failure, retries the pending claim, recovers on success', async () => {
+    const {store, timers, calls, interp} = setup();
+    store.behavior.claim = 'throw';
+    store.throwError.claim = writeError('disk full');
+    await interp.start();
+    await interp.dispatchDelivery({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    expect(ops(store, 'claim')).toBe(1);
+    expect(interp.deliveryModel.kind).toBe('open');
+    if (interp.deliveryModel.kind !== 'open') throw new Error('unreachable');
+    expect(interp.deliveryModel.persistence.kind).toBe('degraded');
+    expect(calls.notifyText).toHaveLength(1);
+    expect(ops(store, 'reseed')).toBe(1);
+    const retryTimers = [...timers.pending.values()].filter(timer => timer.tag === 'store-retry');
+    expect(retryTimers).toHaveLength(1);
+    // Recovery: the store works again; the retry re-emits the pending claim.
+    store.behavior.claim = 'ok';
+    store.pending = [pendingItem('e9')];
+    timers.fireTag('store-retry');
+    await vi.waitFor(() => expect(ops(store, 'claim')).toBe(2));
+    // The successful claim proves writability: durable again, timer cancelled.
+    await vi.waitFor(() => {
+      if (interp.deliveryModel.kind !== 'open') throw new Error('unreachable');
+      expect(interp.deliveryModel.persistence).toEqual({kind: 'durable'});
+    });
+    expect(interp.errors).toEqual([]);
+    interp.close();
+    expect(timers.pending.size).toBe(0);
+  });
+
+  it('abandons a hanging op on timeout and ignores its late settlement', async () => {
+    const {store, timers, calls, interp} = setup({opTimeoutMs: 1000});
+    store.behavior.claim = 'hang';
+    await interp.start();
+    const drained = interp.dispatchDelivery({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    await vi.waitFor(() => expect(ops(store, 'claim')).toBe(1));
+    expect(calls.respondBatch).toHaveLength(0);
+    expect([...timers.pending.values()].some(timer => timer.tag === 'op:claim')).toBe(true);
+    // Hang timeout fires: translated as a store failure, host answered.
+    store.pending = [pendingItem('e1')];
+    timers.fireTag('op:claim');
+    await drained;
+    expect(calls.respondEmpty).toEqual(['empty']);
+    if (interp.deliveryModel.kind !== 'open') throw new Error('unreachable');
+    expect(interp.deliveryModel.persistence.kind).toBe('degraded');
+    // The hung claim finally resolves: ignored, no duplicate round trip.
+    const claimsBefore = ops(store, 'claim');
+    store.releaseHung();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ops(store, 'claim')).toBe(claimsBefore);
+    expect(interp.deliveryModel.kind).toBe('open');
+    if (interp.deliveryModel.kind !== 'open') throw new Error('unreachable');
+    expect(interp.deliveryModel.held).toEqual([]);
+    interp.close();
+    expect(timers.pending.size).toBe(0);
+  });
+
+  it('never renews: probe failures drop everything, nothing is acked', async () => {
+    const {store, timers, calls, interp} = setup();
+    store.behavior.renew = 'throw';
+    store.throwError.renew = fenceError('claim gone');
+    store.pending = [pendingItem('e1')];
+    await interp.start();
+    await interp.dispatchDelivery({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    await interp.dispatchDelivery({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    expect(ops(store, 'renew')).toBe(1);
+    // The batch was dropped when its probe failed; the host never got it.
+    expect(calls.respondBatch).toHaveLength(0);
+    expect(ops(store, 'ack')).toBe(0);
+    // A later drain finds nothing claimable: the dead claim still holds the items.
+    await interp.dispatchDelivery({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    expect(ops(store, 'claim')).toBe(2);
+    expect(calls.respondEmpty).toEqual(['empty', 'empty']);
+    expect(interp.errors).toEqual([]);
+    interp.close();
+    expect(timers.pending.size).toBe(0);
+  });
+
+  it('survives a failure storm without unhandled rejections and recovers after', async () => {
+    const {store, timers, calls, interp} = setup();
+    const storm = writeError('everything is on fire');
+    store.behavior.claim = 'throw';
+    store.throwError.claim = storm;
+    store.behavior.renew = 'throw';
+    store.throwError.renew = storm;
+    store.behavior.ack = 'throw';
+    store.throwError.ack = storm;
+    store.behavior.reseed = 'throw';
+    store.throwError.reseed = storm;
+    await interp.start();
+    await interp.dispatchDelivery({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    expect(ops(store, 'claim')).toBe(1);
+    expect(ops(store, 'reseed')).toBe(1);
+    if (interp.deliveryModel.kind !== 'open') throw new Error('unreachable');
+    expect(interp.deliveryModel.persistence.kind).toBe('degraded');
+    // The retry tick re-emits the pending claim into the storm.
+    const armed = (): boolean => [...timers.pending.values()].some(timer => timer.tag === 'store-retry');
+    timers.fireTag('store-retry');
+    await vi.waitFor(() => expect(ops(store, 'claim')).toBe(2));
+    await vi.waitFor(() => expect(armed()).toBe(true));
+    // The storm passes: the next retry succeeds and the loop recovers.
+    store.behavior.claim = 'ok';
+    store.behavior.renew = 'ok';
+    store.behavior.ack = 'ok';
+    store.behavior.reseed = 'ok';
+    store.pending = [pendingItem('e7')];
+    timers.fireTag('store-retry');
+    await vi.waitFor(() => expect(ops(store, 'claim')).toBe(3));
+    await vi.waitFor(() => {
+      if (interp.deliveryModel.kind !== 'open') throw new Error('unreachable');
+      expect(interp.deliveryModel.persistence).toEqual({kind: 'durable'});
+    });
+    // Reseed failures were recorded, never thrown: no unhandled rejections.
+    expect(interp.errors.length).toBeGreaterThan(0);
+    expect(calls.respondEmpty.length).toBeGreaterThanOrEqual(1);
+    interp.close();
+    expect(timers.pending.size).toBe(0);
+  });
+
+  it('fails construction cleanly when initialize throws', async () => {
+    const {store, timers, interp} = setup();
+    store.behavior.initialize = 'throw';
+    store.throwError.initialize = new Error('no store');
+    await expect(interp.start()).rejects.toThrow('no store');
+    expect(timers.pending.size).toBe(0);
+    expect(ops(store, 'claim')).toBe(0);
+    interp.close();
+    await interp.dispatchDelivery({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    expect(ops(store, 'claim')).toBe(0);
+  });
+
+  it('routes watch and client messages to their folds and arms', async () => {
+    const {calls, interp} = setup();
+    await interp.start();
+    await interp.dispatchWatch('w1', {type: 'start.requested', nowMs: 100});
+    await interp.dispatchWatch('w1', {type: 'client.connected', nowMs: 200});
+    expect(calls.clientStart).toEqual(['w1']);
+    expect(calls.persistPhase).toContainEqual({watchId: 'w1', phase: 'active', status: 'active'});
+    await interp.dispatchClient({type: 'poll.page-requested', nowMs: 300});
+    expect(calls.transportFetchPage).toEqual([null]);
+    await interp.dispatchNotice({type: 'notice.queued', text: 'hello'});
+    await interp.dispatchNotice({type: 'notices.taken'});
+    expect(calls.notifyText).toEqual(['hello']);
+    expect(interp.errors).toEqual([]);
+    interp.close();
+  });
+});

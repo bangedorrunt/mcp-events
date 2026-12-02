@@ -1,0 +1,581 @@
+/**
+ * The store interpreter (Phase B step 5 shape, built now so the folds are
+ * provable end to end; wired to hosts in a later step — no callers yet).
+ *
+ * Owns one StateStore handle, the injected clock, and the timers. It
+ * executes store/timer arms and feeds outcomes back into the folds as
+ * messages; everything else is a HostArm callback, so core never imports
+ * a transport. The interpreter decides nothing:
+ * - every command executes literally, in order;
+ * - outcomes translate to fold messages by fixed rules (a failed claim
+ *   renew is a dead claim; a failed write is a store failure);
+ * - a store arm that throws or hangs never retries on its own — the fold
+ *   re-orders work through its own messages and timers.
+ *
+ * No second store beside the model: StateStore files are the system of
+ * truth; fold models are ephemeral mirrors. The interpreter never invents
+ * persistence — reseed payloads come from the fold, which got them from
+ * a store.failed readable queue.
+ */
+
+import {EventsClientError, EventsClientErrorCode} from '../errors.js';
+import {
+  createDeliveryFold,
+  initialDelivery,
+  type BatchView,
+  type ClaimId,
+  type DeliveryCmd,
+  type DeliveryFold,
+  type DeliveryModel,
+  type DeliveryMsg,
+  type ItemDescriptor,
+  type ItemId,
+} from './delivery.js';
+import {createNotices, NOTICE_DEFAULT_CAPACITY, noticeFold, type NoticeCmd, type NoticeModel, type NoticeMsg} from './notice.js';
+import {
+  initialWatch,
+  watchLifecycleFold,
+  type WatchLifecycleCmd,
+  type WatchLifecycleMsg,
+  type WatchRuntimeState,
+} from './watch-lifecycle.js';
+import {
+  initialClient,
+  protocolFold,
+  type ClientCmd,
+  type ClientModel,
+  type ClientMsg,
+  type ObservationDescriptor,
+} from './client-protocol.js';
+import type {PendingItemV1, WatchPhase, WatchStatus} from '../state/types.js';
+import type {StateStore} from '../state/store.js';
+
+export type Clock = () => number;
+export const systemClock: Clock = () => Date.now();
+
+export interface TimerControl {
+  schedule(tag: string, ms: number, fire: () => void): unknown;
+  cancel(handle: unknown): void;
+}
+
+export function systemTimers(): TimerControl {
+  return {
+    schedule(_tag: string, ms: number, fire: () => void): unknown {
+      const handle = setTimeout(fire, Math.max(0, ms));
+      if (typeof (handle as {unref?: unknown}).unref === 'function') {
+        (handle as unknown as {unref(): void}).unref();
+      }
+      return handle;
+    },
+    cancel(handle: unknown): void {
+      clearTimeout(handle as Parameters<typeof clearTimeout>[0]);
+    },
+  };
+}
+
+/** Host-side effects. Every arm runs only what a fold returned. */
+export interface HostArms {
+  notifyText(text: string): void | Promise<void>;
+  notifyStatus(status: ClientModel['status']): void | Promise<void>;
+  respondBatch(batch: BatchView): void | Promise<void>;
+  respondEmpty(reason: string): void | Promise<void>;
+  persistPhase(watchId: string, phase: WatchPhase, status: WatchStatus): void | Promise<void>;
+  clientStart(watchId: string): void | Promise<void>;
+  clientStop(watchId: string): void | Promise<void>;
+  transportFetchPage(cursor: string | null): void | Promise<void>;
+  transportOpenStream(cursor: string | null): void | Promise<void>;
+  deliverObservation(observation: ObservationDescriptor): void | Promise<void>;
+  checkpointWrite(cursor: string | null): void | Promise<void>;
+}
+
+export type InterpreterOptions = {
+  /** Uninitialized store handle; start() initializes it. */
+  store: StateStore;
+  arms: HostArms;
+  /** Owner stamped on store.claim orders. */
+  owner: string;
+  clock?: Clock;
+  timers?: TimerControl;
+  /** Jitter source for hang timeouts only; folds stay deterministic. */
+  rng?: () => number;
+  /** Abandon a store op after this long and translate the hang. */
+  opTimeoutMs?: number;
+  maxSeen?: number;
+  noticeCapacity?: number;
+};
+
+/** Hang abandonment: opTimeoutMs scaled by one rng draw in [0.5, 1]. */
+export const DEFAULT_OP_TIMEOUT_MS = 30_000;
+
+type Slot = {kind: 'delivery'} | {kind: 'notice'} | {kind: 'watch'; id: string} | {kind: 'client'};
+
+function slotKey(slot: Slot): string {
+  return slot.kind === 'watch' ? `watch:${slot.id}` : slot.kind;
+}
+
+function describeItem(item: PendingItemV1): ItemDescriptor {
+  return {
+    id: item.id as ItemId,
+    watch: item.watchKey,
+    kind: item.observation.type,
+    byteLength: Buffer.byteLength(JSON.stringify(item.observation), 'utf8'),
+  };
+}
+
+function isFenceError(error: unknown): boolean {
+  return error instanceof EventsClientError && error.code === EventsClientErrorCode.InvalidOptions;
+}
+
+export class EventsInterpreter {
+  private readonly store: StateStore;
+  private readonly arms: HostArms;
+  private readonly owner: string;
+  private readonly clock: Clock;
+  private readonly timers: TimerControl;
+  private readonly rng: () => number;
+  private readonly opTimeoutMs: number;
+  private readonly deliveryFold: DeliveryFold;
+  private delivery: DeliveryModel = initialDelivery();
+  private notices: NoticeModel;
+  private client: ClientModel;
+  private readonly watches = new Map<string, WatchRuntimeState>();
+  private readonly timerHandles = new Map<string, unknown>();
+  private readonly opTimers = new Set<unknown>();
+  private queue: Array<() => Promise<void>> = [];
+  private pumping = false;
+  private started = false;
+  private closed = false;
+  /** Unexpected failures (host-arm throws, bugs). Tests assert this stays empty on happy paths. */
+  readonly errors: unknown[] = [];
+
+  constructor(options: InterpreterOptions) {
+    this.store = options.store;
+    this.arms = options.arms;
+    this.owner = options.owner;
+    this.clock = options.clock ?? systemClock;
+    this.timers = options.timers ?? systemTimers();
+    this.rng = options.rng ?? Math.random;
+    this.opTimeoutMs = options.opTimeoutMs ?? DEFAULT_OP_TIMEOUT_MS;
+    this.deliveryFold = createDeliveryFold({owner: options.owner});
+    this.notices = createNotices(options.noticeCapacity ?? NOTICE_DEFAULT_CAPACITY);
+    this.client = initialClient(options.maxSeen === undefined ? undefined : {maxSeen: options.maxSeen});
+  }
+
+  get deliveryModel(): DeliveryModel {
+    return this.delivery;
+  }
+
+  get noticeModel(): NoticeModel {
+    return this.notices;
+  }
+
+  get clientModel(): ClientModel {
+    return this.client;
+  }
+
+  watchModel(id: string): WatchRuntimeState | undefined {
+    return this.watches.get(id);
+  }
+
+  /** Initialize the store. Rejects on construction failure with nothing armed. */
+  async start(): Promise<void> {
+    if (this.started) return;
+    await this.store.initialize();
+    this.started = true;
+  }
+
+  /** Shut down: cancel every timer, drop queued work, ignore late settlements. */
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const handle of this.timerHandles.values()) {
+      try {
+        this.timers.cancel(handle);
+      } catch (error) {
+        this.errors.push(error);
+      }
+    }
+    this.timerHandles.clear();
+    for (const handle of this.opTimers) {
+      try {
+        this.timers.cancel(handle);
+      } catch (error) {
+        this.errors.push(error);
+      }
+    }
+    this.opTimers.clear();
+    this.queue = [];
+  }
+
+  async dispatchDelivery(msg: DeliveryMsg): Promise<void> {
+    return this.dispatch({kind: 'delivery'}, () => {
+      const result = this.deliveryFold(this.delivery, msg);
+      this.delivery = result.model;
+      return this.execute({kind: 'delivery'}, result.cmds);
+    });
+  }
+
+  async dispatchNotice(msg: NoticeMsg): Promise<void> {
+    return this.dispatch({kind: 'notice'}, () => {
+      const result = noticeFold(this.notices, msg);
+      this.notices = result.model;
+      return this.execute({kind: 'notice'}, result.cmds);
+    });
+  }
+
+  async dispatchWatch(id: string, msg: WatchLifecycleMsg): Promise<void> {
+    return this.dispatch({kind: 'watch', id}, () => {
+      const current = this.watches.get(id) ?? initialWatch();
+      const result = watchLifecycleFold(current, msg);
+      this.watches.set(id, result.model);
+      return this.execute({kind: 'watch', id}, result.cmds);
+    });
+  }
+
+  async dispatchClient(msg: ClientMsg): Promise<void> {
+    return this.dispatch({kind: 'client'}, () => {
+      const result = protocolFold(this.client, msg);
+      this.client = result.model;
+      return this.execute({kind: 'client'}, result.cmds);
+    });
+  }
+
+  private dispatch(_slot: Slot, work: () => Promise<void>): Promise<void> {
+    if (this.closed) return Promise.resolve();
+    if (this.pumping) {
+      this.queue.push(work);
+      return Promise.resolve();
+    }
+    this.queue.push(work);
+    return this.drain();
+  }
+
+  private async drain(): Promise<void> {
+    if (this.pumping) return;
+    this.pumping = true;
+    try {
+      while (this.queue.length > 0 && !this.closed) {
+        const work = this.queue.shift()!;
+        try {
+          await work();
+        } catch (error) {
+          this.errors.push(error);
+        }
+      }
+    } finally {
+      this.pumping = false;
+    }
+  }
+
+  private armTimer(slot: Slot, tag: string, ms: number, fire: () => void): void {
+    const key = `${slotKey(slot)}:${tag}`;
+    const prev = this.timerHandles.get(key);
+    if (prev !== undefined) {
+      try {
+        this.timers.cancel(prev);
+      } catch (error) {
+        this.errors.push(error);
+      }
+    }
+    if (this.closed) return;
+    this.timerHandles.set(key, this.timers.schedule(tag, Math.max(0, ms), fire));
+  }
+
+  private disarmTimer(slot: Slot, tag: string): void {
+    const key = `${slotKey(slot)}:${tag}`;
+    const handle = this.timerHandles.get(key);
+    if (handle === undefined) return;
+    this.timerHandles.delete(key);
+    try {
+      this.timers.cancel(handle);
+    } catch (error) {
+      this.errors.push(error);
+    }
+  }
+
+  private fireTimer(slot: Slot, tag: string): void {
+    if (this.closed) return;
+    this.timerHandles.delete(`${slotKey(slot)}:${tag}`);
+    const now = this.clock();
+    if (slot.kind === 'delivery') {
+      if (tag === 'renew' || tag === 'store-retry') {
+        void this.dispatch(slot, async () => {
+          const result = this.deliveryFold(this.delivery, {type: 'timer.elapsed', tag});
+          this.delivery = result.model;
+          await this.execute(slot, result.cmds);
+        });
+      }
+      return;
+    }
+    if (slot.kind === 'watch') {
+      const id = slot.id;
+      if (tag === 'retry') {
+        void this.dispatch(slot, async () => {
+          const current = this.watches.get(id) ?? initialWatch();
+          const result = watchLifecycleFold(current, {type: 'retry.elapsed', nowMs: now});
+          this.watches.set(id, result.model);
+          await this.execute(slot, result.cmds);
+        });
+      } else if (tag === 'expiry') {
+        void this.dispatch(slot, async () => {
+          const current = this.watches.get(id) ?? initialWatch();
+          const result = watchLifecycleFold(current, {type: 'expiry.fired', nowMs: now});
+          this.watches.set(id, result.model);
+          await this.execute(slot, result.cmds);
+        });
+      }
+      return;
+    }
+    if (slot.kind === 'client') {
+      void this.dispatch(slot, async () => {
+        const result = protocolFold(this.client, {type: 'tick', nowMs: now});
+        this.client = result.model;
+        await this.execute(slot, result.cmds);
+      });
+    }
+  }
+
+  private async callHost(work: () => void | Promise<void>): Promise<void> {
+    try {
+      await work();
+    } catch (error) {
+      this.errors.push(error);
+    }
+  }
+
+  private async runOp<T>(what: string, op: () => Promise<T>): Promise<{ok: true; value: T} | {ok: false; error: unknown}> {
+    const timeoutMs = Math.max(0, this.opTimeoutMs * (0.5 + 0.5 * this.rng()));
+    return new Promise(resolve => {
+      let done = false;
+      const handle = this.timers.schedule(`op:${what}`, timeoutMs, () => {
+        if (done) return;
+        done = true;
+        this.opTimers.delete(handle);
+        resolve({ok: false as const, error: new Error(`store op timed out: ${what}`)});
+      });
+      this.opTimers.add(handle);
+      const settle = (outcome: {ok: true; value: T} | {ok: false; error: unknown}): void => {
+        if (done) return;
+        done = true;
+        this.opTimers.delete(handle);
+        try {
+          this.timers.cancel(handle);
+        } catch {}
+        resolve(outcome);
+      };
+      op().then(
+        value => settle({ok: true as const, value}),
+        error => settle({ok: false as const, error}),
+      );
+    });
+  }
+
+  /**
+   * Evidence-based recovery: a store arm that succeeds while the fold is
+   * degraded proves writability again, so report ready. The fold clears
+   * the retry timer; the pending claim (if any) resolves through its own
+   * items.stored round trip.
+   */
+  private async maybeRecover(): Promise<void> {
+    if (this.delivery.kind !== 'open' || this.delivery.persistence.kind !== 'degraded') return;
+    await this.dispatch({kind: 'delivery'}, async () => {
+      const result = this.deliveryFold(this.delivery, {type: 'store.ready'});
+      this.delivery = result.model;
+      await this.execute({kind: 'delivery'}, result.cmds);
+    });
+  }
+
+  private async readReadableQueue(): Promise<PendingItemV1[]> {
+    try {
+      return this.store.readPending().items ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  private claimIdFor(owner: string, items: PendingItemV1[]): string | undefined {
+    const ids = items.map(item => item.id);
+    return this.store
+      .readPending()
+      .inflight?.find(claim => claim.owner === owner && ids.every(id => claim.itemIds.includes(id)))?.id;
+  }
+
+  private async onStoreFailure(error: unknown): Promise<void> {
+    const readableQueue = await this.readReadableQueue();
+    await this.dispatch({kind: 'delivery'}, async () => {
+      const message = error instanceof Error ? error.message : String(error);
+      const result = this.deliveryFold(this.delivery, {
+        type: 'store.failed',
+        error: message,
+        readableQueue,
+      });
+      this.delivery = result.model;
+      await this.execute({kind: 'delivery'}, result.cmds);
+    });
+  }
+
+  private async onProbeFailure(claimId: ClaimId): Promise<void> {
+    await this.dispatch({kind: 'delivery'}, async () => {
+      const result = this.deliveryFold(this.delivery, {type: 'claim.probeFailed', claimId});
+      this.delivery = result.model;
+      await this.execute({kind: 'delivery'}, result.cmds);
+    });
+  }
+
+  private async execute(
+    slot: Slot,
+    cmds: ReadonlyArray<DeliveryCmd | NoticeCmd | WatchLifecycleCmd | ClientCmd>,
+  ): Promise<void> {
+    let skipRespondBatch = false;
+    for (const cmd of cmds) {
+      if (this.closed) return;
+      switch (cmd.type) {
+        case 'store.claim': {
+          const result = await this.runOp('claim', () =>
+            this.store.claimPending({owner: cmd.owner, max: cmd.max, ceilingMs: cmd.ceilingMs}),
+          );
+          if (!result.ok) {
+            skipRespondBatch = true;
+            await this.onStoreFailure(result.error);
+            break;
+          }
+          if (result.value.length === 0) break;
+          let claimId: string | undefined;
+          try {
+            claimId = this.claimIdFor(cmd.owner, result.value);
+          } catch (error) {
+            skipRespondBatch = true;
+            await this.onStoreFailure(error);
+            break;
+          }
+          if (claimId === undefined) {
+            skipRespondBatch = true;
+            await this.onStoreFailure(new Error('claim record missing after claimPending'));
+            break;
+          }
+          const items = result.value;
+          await this.dispatch({kind: 'delivery'}, async () => {
+            const next = this.deliveryFold(this.delivery, {
+              type: 'items.stored',
+              items: items.map(describeItem),
+              claimId: claimId as ClaimId,
+            });
+            this.delivery = next.model;
+            await this.execute({kind: 'delivery'}, next.cmds);
+          });
+          await this.maybeRecover();
+          break;
+        }
+        case 'store.ack':
+        case 'store.dropStatus': {
+          const result = await this.runOp(cmd.type, () =>
+            this.store.acknowledgeClaim(cmd.claimId as string, {itemIds: [...cmd.itemIds], owner: this.owner}),
+          );
+          if (!result.ok) {
+            skipRespondBatch = true;
+            if (isFenceError(result.error)) await this.onProbeFailure(cmd.claimId);
+            else await this.onStoreFailure(result.error);
+          } else {
+            await this.maybeRecover();
+          }
+          break;
+        }
+        case 'store.release': {
+          const result = await this.runOp('release', () => this.store.releaseClaim(cmd.claimId as string, this.owner));
+          if (!result.ok) this.errors.push(result.error);
+          break;
+        }
+        case 'store.renew': {
+          const result = await this.runOp('renew', () => this.store.renewClaim(this.owner, cmd.claimId as string));
+          if (!result.ok) {
+            skipRespondBatch = true;
+            if (isFenceError(result.error)) await this.onProbeFailure(cmd.claimId);
+            else await this.onStoreFailure(result.error);
+          } else {
+            await this.maybeRecover();
+            await this.dispatch({kind: 'delivery'}, async () => {
+              const next = this.deliveryFold(this.delivery, {type: 'claim.renewed', claimId: cmd.claimId});
+              this.delivery = next.model;
+              await this.execute({kind: 'delivery'}, next.cmds);
+            });
+          }
+          break;
+        }
+        case 'store.reseed': {
+          const result = await this.runOp('reseed', () => this.store.replacePendingItems([...cmd.items]));
+          if (!result.ok) {
+            skipRespondBatch = true;
+            // Best-effort like release: the fold is already degraded and the
+            // retry tick keeps probing, so record instead of re-feeding and
+            // spinning a failure loop inside one dispatch.
+            this.errors.push(result.error);
+          }
+          break;
+        }
+        case 'timer.schedule': {
+          this.armTimer(slot, cmd.tag, cmd.ms, () => this.fireTimer(slot, cmd.tag));
+          break;
+        }
+        case 'timer.cancel': {
+          this.disarmTimer(slot, cmd.tag);
+          break;
+        }
+        case 'notify.text': {
+          await this.callHost(() => this.arms.notifyText(cmd.text));
+          break;
+        }
+        case 'notify.emit': {
+          for (const text of cmd.texts) {
+            if (this.closed) return;
+            await this.callHost(() => this.arms.notifyText(text));
+          }
+          break;
+        }
+        case 'notify.status': {
+          await this.callHost(() => this.arms.notifyStatus(cmd.status));
+          break;
+        }
+        case 'respond.batch': {
+          if (skipRespondBatch) break;
+          await this.callHost(() => this.arms.respondBatch(cmd.batch));
+          break;
+        }
+        case 'respond.empty': {
+          await this.callHost(() => this.arms.respondEmpty(cmd.reason));
+          break;
+        }
+        case 'persist.phase': {
+          if (slot.kind !== 'watch') break;
+          await this.callHost(() => this.arms.persistPhase(slot.id, cmd.phase, cmd.status));
+          break;
+        }
+        case 'client.start': {
+          if (slot.kind !== 'watch') break;
+          await this.callHost(() => this.arms.clientStart(slot.id));
+          break;
+        }
+        case 'client.stop': {
+          if (slot.kind !== 'watch') break;
+          await this.callHost(() => this.arms.clientStop(slot.id));
+          break;
+        }
+        case 'transport.fetchPage': {
+          await this.callHost(() => this.arms.transportFetchPage(cmd.cursor));
+          break;
+        }
+        case 'transport.openStream': {
+          await this.callHost(() => this.arms.transportOpenStream(cmd.cursor));
+          break;
+        }
+        case 'deliver.observation': {
+          await this.callHost(() => this.arms.deliverObservation(cmd.observation));
+          break;
+        }
+        case 'checkpoint.write': {
+          await this.callHost(() => this.arms.checkpointWrite(cmd.cursor));
+          break;
+        }
+      }
+    }
+  }
+}
