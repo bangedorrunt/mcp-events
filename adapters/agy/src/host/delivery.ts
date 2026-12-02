@@ -378,7 +378,7 @@ export class Delivery {
       for (const {claimId} of batch.claims) {
         if (seen.has(claimId)) continue;
         seen.add(claimId);
-        void this.state.releaseClaim(claimId).catch(() => {});
+        void this.state.releaseClaim(claimId, this.owner).catch(() => {});
       }
       this.held.push(...zipClaimed(batch));
     };

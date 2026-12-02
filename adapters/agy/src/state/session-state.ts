@@ -357,10 +357,11 @@ export class SessionState {
     return this.mutate(store => store.renewClaim(owner, claimId).then(() => undefined));
   }
 
-  /** Drop one claim without dropping its items (e.g. failed host send). */
-  async releaseClaim(claimId: string): Promise<boolean> {
+  /** Drop one claim without dropping its items (e.g. failed host send). A
+   * foreign-owned claim is rejected instead of released. */
+  async releaseClaim(claimId: string, owner?: string): Promise<boolean> {
     await this.initialize();
-    return (await this.mutate(store => store.releaseClaim(claimId))) ?? false;
+    return (await this.mutate(store => store.releaseClaim(claimId, owner))) ?? false;
   }
 
   /** Ack exactly the items of one live, owned claim; throws when the claim is unknown, stale, foreign, or does not cover an item. */
