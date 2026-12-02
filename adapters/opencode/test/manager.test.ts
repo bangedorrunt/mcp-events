@@ -418,21 +418,26 @@ describe("WatchManager protocol integration", () => {
   it("stops cleanly while the initial watch is still starting", async () => {
     const { startEventsServer } = await import("./fixtures/events-server.mjs")
     const fixture = await startEventsServer()
-    const ready = Promise.withResolvers<void>()
-    const closed = Promise.withResolvers<void>()
-    const watch = {
-      ready: ready.promise,
-      closed: closed.promise,
-      cursor: null,
-      status: "starting",
-      replayComplete: false,
-      options: {},
-      stop: vi.fn(async () => {
-        ready.reject(new Error("stopped before ready"))
-        closed.resolve()
-      }),
-    }
-    const watchSpy = vi.spyOn(EventsClient.prototype, "watch").mockReturnValue(watch as never)
+    const opened = Promise.withResolvers<void>()
+    const closedRunners: Array<{close: () => Promise<void>}> = []
+    const runnerSpy = vi.spyOn(EventsClient.prototype, "createRunner").mockImplementation((_spec, dispatch) => {
+      opened.resolve()
+      const runner = {
+        status: "starting",
+        position: null,
+        closed: new Promise(() => {}),
+        start: async () => {
+          await dispatch({type: "stream.requested", nowMs: Date.now()})
+        },
+        openStream: async () => {},
+        fetchPage: async () => {},
+        relist: async () => {},
+        stop: async () => {},
+        close: vi.fn(async () => {}),
+      }
+      closedRunners.push(runner)
+      return runner as never
+    })
     const options = parseOptions({
       servers: { fixture: { transport: "http", url: fixture.url } },
       watches: [{ id: "watch-a", server: "fixture", name: "test.poll", arguments: {}, mode: "poll", sessionID: "ses_test" }],
@@ -440,12 +445,14 @@ describe("WatchManager protocol integration", () => {
     const manager = new WatchManager(options, "/project", { storage: storage(), session: session(vi.fn(async () => ({ id: "msg_test" }))) })
     try {
       const starting = manager.start()
-      await waitFor(() => watchSpy.mock.calls.length === 1)
+      await waitFor(() => runnerSpy.mock.calls.length === 1)
       await expect(manager.stop("watch-a")).resolves.toMatchObject({ status: "stopped" })
       await starting
+      expect(closedRunners).toHaveLength(1)
+      expect(closedRunners[0]!.close).toHaveBeenCalled()
       expect(manager.summary("watch-a")?.status).toBe("stopped")
     } finally {
-      watchSpy.mockRestore()
+      runnerSpy.mockRestore()
       await manager.close()
       await fixture.close()
     }

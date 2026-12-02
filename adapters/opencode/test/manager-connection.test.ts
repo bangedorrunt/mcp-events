@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import { parseOptions } from "../src/config.js"
-import { EventsClient, type Watch } from "@mcp-events/core"
+import { EventsClient } from "@mcp-events/core"
 import { WebhookReceiver } from "@mcp-events/core"
 import type { SessionGateway } from "../src/session.js"
 import type { MemoryStorage } from "../src/state.js"
@@ -39,15 +39,19 @@ describe("WatchManager connections", () => {
       return gate.then(() => originalStart.call(this))
     })
     const closed = Promise.withResolvers<void>()
-    vi.spyOn(EventsClient.prototype, "watch").mockReturnValue({
-      ready: Promise.resolve(),
-      closed: closed.promise,
-      cursor: null,
+    vi.spyOn(EventsClient.prototype, "createRunner").mockImplementation((_spec, report) => ({
       status: "active",
-      replayComplete: false,
-      options: {},
-      stop: async () => { closed.resolve() },
-    } as Watch)
+      position: null,
+      closed: closed.promise,
+      start: () => {
+        void report({type: "stream.active", next: null, truncated: false, nowMs: Date.now()})
+      },
+      openStream: async () => {},
+      fetchPage: async () => {},
+      relist: async () => {},
+      stop: async () => {},
+      close: async () => { closed.resolve() },
+    }) as never)
     const values = new Map<string, unknown>()
     const storage: MemoryStorage = {
       get: async (key) => values.get(key) as never,

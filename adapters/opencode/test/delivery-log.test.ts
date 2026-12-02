@@ -3,7 +3,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { parseOptions } from "../src/config.js"
-import { EventsClient, type Observation, type Watch } from "@mcp-events/core"
+import { EventsClient } from "@mcp-events/core"
+import type { ClientMsg } from "@mcp-events/core"
 import { recordDelivery, type DeliveryLogRow } from "../src/delivery-log.js"
 import { WatchManager } from "../src/manager.js"
 import type { SessionGateway } from "../src/session.js"
@@ -49,31 +50,22 @@ describe("delivery log", () => {
     process.env.MCP_EVENTS_DELIVERY_LOG = logPath
     const { startEventsServer } = await import("./fixtures/events-server.mjs")
     const fixture = await startEventsServer()
-    const closed = Promise.withResolvers<void>()
-    let deliver: ((observation: Observation) => Promise<void> | void) | undefined
-    let checkpoint: ((cursor: string | null) => Promise<void> | void) | undefined
-    let logAtCheckpoint: string | undefined
-    vi.spyOn(EventsClient.prototype, "watch").mockImplementation((_options, onObservation, onCheckpoint) => {
-      deliver = (observation) => onObservation(observation)
-      checkpoint = (cursor) => {
-        logAtCheckpoint = existsSync(logPath) ? readFileSync(logPath, "utf8") : undefined
-        return onCheckpoint?.(cursor)
-      }
+    let report!: (msg: ClientMsg) => void | Promise<void>
+    vi.spyOn(EventsClient.prototype, "createRunner").mockImplementation((_spec, dispatch) => {
+      report = dispatch
       return {
-        ready: Promise.resolve(),
-        closed: closed.promise,
-        cursor: null,
         status: "active",
-        replayComplete: false,
-        options: {},
-        stop: async () => { closed.resolve() },
-      } as Watch
-    })
-    const originalAccept = WatchStore.prototype.accept
-    vi.spyOn(WatchStore.prototype, "accept").mockImplementation(function (this: WatchStore, observation) {
-      const accepted = originalAccept.call(this, observation)
-      void accepted.then(() => queueMicrotask(() => checkpoint?.("cursor-1")))
-      return accepted
+        position: null,
+        closed: new Promise<void>(() => {}),
+        start: () => {
+          void dispatch({type: "stream.active", next: null, truncated: false, nowMs: Date.now()})
+        },
+        openStream: async () => {},
+        fetchPage: async () => {},
+        relist: async () => {},
+        stop: async () => {},
+        close: async () => {},
+      } as never
     })
     const values = new Map<string, StorageJsonValue>()
     const storage: MemoryStorage = {
@@ -94,22 +86,24 @@ describe("delivery log", () => {
     }), "/project", { storage, session })
     try {
       await manager.start()
-      expect(deliver).toBeTypeOf("function")
-      expect(checkpoint).toBeTypeOf("function")
-      const delivering = deliver!({
-        type: "event",
-        event: {
-          eventId: "evt-ordered",
-          name: "test.push",
-          timestamp: "2026-11-26T10:00:00Z",
-          data: { message: "PRIVATE BODY" },
-          cursor: "cursor-1",
-        },
+      expect(report).toBeTypeOf("function")
+      const entry = (manager as unknown as {watches: Map<string, {store: WatchStore}>}).watches.get("watch-a")!
+      const deliver = (manager as unknown as {deliverObservation: (entry: unknown, obs: unknown) => Promise<void>}).deliverObservation.bind(manager)
+      const checkpoint = (manager as unknown as {checkpointWrite: (entry: unknown, cursor: string | null) => Promise<void>}).checkpointWrite.bind(manager)
+      // The fold delivers before it checkpoints (proven in core); the adapter
+      // must persist the log row on deliver and hold the cursor while the
+      // batch is still pending (deferred, not skipped).
+      await deliver(entry as never, {
+        watch: "watch-a", kind: "event", eventId: "evt-ordered", cursor: "cursor-1",
+        name: "test.push", timestampMs: Date.parse("2026-11-26T10:00:00Z"), data: {message: "PRIVATE BODY"},
       })
-      await delivering
-      expect(logAtCheckpoint).toContain("evt-ordered")
-      expect(logAtCheckpoint).not.toContain("PRIVATE BODY")
-      expect(logAtCheckpoint).toContain("\"watch\":\"watch-a\"")
+      expect(readFileSync(logPath, "utf8")).toContain("evt-ordered")
+      expect(readFileSync(logPath, "utf8")).not.toContain("PRIVATE BODY")
+      const setCursor = vi.spyOn(entry.store, "setCursor")
+      await checkpoint(entry as never, "cursor-1")
+      expect(setCursor).not.toHaveBeenCalled()
+      expect(entry.store.cursor).toBe(null)
+      expect(JSON.parse(readFileSync(logPath, "utf8")).cursor).toBe("cursor-1")
     } finally {
       await manager.close()
       await fixture.close()

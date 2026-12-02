@@ -194,7 +194,11 @@ describe("reload survival", () => {
         await waitFor(() => server.state.streamOpens === 6, 10_000)
         await waitFor(() => {
           const byKey = new Map(snapshots(stateDir).map((entry) => [entry.name, entry.value]))
-          return byKey.get(keys[0]!)?.cursor === "c-5" && byKey.get(keys[1]!)?.cursor === "c-6"
+          const a = byKey.get(keys[0]!)?.cursor
+          const b = byKey.get(keys[1]!)?.cursor
+          // Stream opens race: the 5th/6th server streams can land on either
+          // watch, so accept either mapping and pin the cursor to its event below.
+          return (a === "c-5" && b === "c-6") || (a === "c-6" && b === "c-5")
         }, 10_000)
 
         expect(server.state.openStreams).toBe(2)
@@ -205,12 +209,14 @@ describe("reload survival", () => {
         const byKey = new Map(files.map((entry) => [entry.name, entry.value]))
         const first = byKey.get(keys[0]!)
         const second = byKey.get(keys[1]!)
-        expect(first?.cursor).toBe("c-5")
-        expect(second?.cursor).toBe("c-6")
-        expect(first?.seen).toContain("evt-carry")
-        expect(first?.seen).toContain('["mail-a","evt-5"]')
-        expect(second?.seen).toContain("evt-carry")
-        expect(second?.seen).toContain('["mail-b","evt-6"]')
+        expect([first?.cursor, second?.cursor].sort()).toEqual(["c-5", "c-6"])
+        for (const [entry, id] of [[first, keys[0]!], [second, keys[1]!]] as const) {
+          expect(entry?.seen).toContain("evt-carry")
+          // Each watch delivers exactly its own stream's event: the cursor
+          // suffix matches the event suffix regardless of arrival order.
+          const suffix = String(entry?.cursor).split("-")[1]
+          expect(entry?.seen).toContain(`["${id}","evt-${suffix}"]`)
+        }
       } finally {
         await lastCleanup!()
       }

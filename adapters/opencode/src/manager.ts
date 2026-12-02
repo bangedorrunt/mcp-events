@@ -8,10 +8,13 @@ import {
   EventsWire,
   canonical,
   createWebhookIdentity,
+  retryable,
   webhookIdentitySchema,
+  type ClientModel,
   type EventDescriptor,
   type Observation,
-  type Watch,
+  type ObservationDescriptor,
+  type TransportRunner,
   type WebhookIdentity,
   type WebhookReceiverPort,
 } from "@mcp-events/core"
@@ -55,7 +58,7 @@ export type WatchSummary = {
 
 type RuntimeWatch = {
   store: WatchStore
-  watch: Watch | undefined
+  runner: TransportRunner | undefined
   starting: Promise<void> | undefined
   accepting: boolean
   flushTimer: NodeJS.Timeout | undefined
@@ -95,6 +98,8 @@ export class WatchManager {
   readonly watches = new Map<string, RuntimeWatch>()
   readonly warnings: string[] = []
   private readonly connections = new Map<string, Connection>()
+  private readonly pendingRedelivery = new Map<string, Observation[]>()
+  private readonly flushingRedelivery = new Set<string>()
   private readonly secrets: SecretStore
   private readonly stateDir: string
   private coreStore: StateStore | undefined
@@ -217,7 +222,7 @@ export class WatchManager {
         }
         this.watches.set(ws.definition.id, {
           store: ws,
-          watch: undefined,
+          runner: undefined,
           starting: undefined,
           accepting: false,
           flushTimer: undefined,
@@ -262,7 +267,7 @@ export class WatchManager {
     }
     const entry: RuntimeWatch = {
       store,
-      watch: undefined,
+      runner: undefined,
       starting: undefined,
       accepting: false,
       flushTimer: undefined,
@@ -384,16 +389,20 @@ export class WatchManager {
     if (entry.starting) return entry.starting
     if (this.closed || entry.store.stopped || entry.runtimeStopped) return Promise.resolve()
     if (signal?.aborted) return Promise.reject(signal.reason)
-    if (entry.watch && entry.watch.status !== "stopped") return Promise.resolve()
+    if (entry.runner && entry.runner.status !== "stopped") return Promise.resolve()
     entry.accepting = true
     entry.starting = (async () => {
-      let acquired: Watch | undefined
+      const id = entry.store.definition.id
+      const prev = entry.runner
+      entry.runner = undefined
+      entry.store.detachTransport()
+      if (prev) await prev.close().catch(() => {})
       try {
         await withAbort(entry.store.setStatus("starting"), signal)
         const connection = await withAbort(this.connection(entry.store.definition.server), signal)
         await withAbort(connection.ready, signal)
         if (this.closed || !entry.accepting || entry.store.stopped) return
-        if (entry.watch) await withAbort(connection.client.refresh(), signal)
+        if (entry.runner) await withAbort(connection.client.refresh(), signal)
         const definition = entry.store.definition
         const descriptor = this.descriptor(connection.client, definition.name)
         const mode = definition.autoMode
@@ -405,47 +414,65 @@ export class WatchManager {
         if (mode === "webhook") await withAbort(this.ensureReceiver(), signal)
         const current = entry.store.definition
         const identity = current.mode === "webhook" ? await withAbort(this.webhookIdentity(entry), signal) : undefined
-        const watch = connection.client.watch({
-          name: current.name,
-          arguments: current.arguments,
-          mode: current.mode,
-          cursor: entry.store.cursor,
-          maxEvents: current.maxEvents,
-          ...(current.maxAgeMs === undefined ? {} : { maxAgeMs: current.maxAgeMs }),
-          ...(current.ttlMs === undefined ? {} : { ttlMs: current.ttlMs }),
-          ...(identity === undefined ? {} : { webhookIdentity: identity }),
-        }, (observation) => this.accept(entry, observation), (cursor) => {
-          // A cursor only becomes ours once its events are delivered. Until a
-          // root session exists the batch stays pending and the cursor waits.
-          if (entry.store.pendingCount > 0) {
-            entry.deferredCursor = cursor
-            return Promise.resolve()
-          }
-          return entry.store.setCursor(cursor)
+        entry.store.setClientArms({
+          onDeliver: observation => this.deliverObservation(entry, observation),
+          onCheckpoint: cursor => this.checkpointWrite(entry, cursor),
+          onNotifyStatus: status => this.notifyClientStatus(entry, status),
         })
-        acquired = watch
-        entry.watch = watch
-        if (this.closed || !entry.accepting || entry.store.stopped || signal?.aborted) {
-          await watch.stop()
-          if (signal?.aborted) throw signal.reason
+        const runner = connection.client.createRunner(
+          {
+            watchId: id,
+            mode: current.mode,
+            name: current.name,
+            args: current.arguments,
+            cursor: entry.store.cursor,
+            maxEvents: current.maxEvents,
+            ...(current.maxAgeMs === undefined ? {} : { maxAgeMs: current.maxAgeMs }),
+            ...(current.ttlMs === undefined ? {} : { ttlMs: current.ttlMs }),
+            ...(identity === undefined ? {} : { webhook: { identity } }),
+          },
+          msg => entry.store.dispatchClient(msg),
+        )
+        entry.runner = runner
+        await entry.store.attachTransport(runner)
+        await runner.start()
+        void runner.closed.then(
+          () => {},
+          error => {
+            if (this.closed || !entry.accepting || entry.store.stopped || entry.runner !== runner) return
+            entry.accepting = false
+            entry.diagnostic = failureDiagnostic(error instanceof Error ? error : new Error(String(error)))
+            entry.runner = undefined
+            entry.store.detachTransport()
+            void runner.close().catch(() => {})
+            void entry.store.setStatus("failed", entry.diagnostic).catch(() => undefined).finally(() => this.notify(entry))
+          },
+        )
+        const settled = await withAbort(entry.store.clientSettled(), signal).catch(() => undefined)
+        if (this.closed || !entry.accepting || entry.store.stopped || entry.runner !== runner) return
+        if (!settled || settled.status.state === "failed") {
+          const reason = settled?.status.state === "failed" ? settled.status.reason : "client did not become active"
+          entry.accepting = false
+          entry.diagnostic = reason
+          const closing = entry.runner
+          entry.runner = undefined
+          entry.store.detachTransport()
+          if (closing) await closing.close().catch(() => {})
+          await entry.store.setStatus("failed", reason).catch(() => {})
+          this.notify(entry)
           return
         }
-        void watch.closed.catch((error) => {
-          if (this.closed || !entry.accepting || entry.store.stopped || entry.watch !== watch) return
-          entry.accepting = false
-          entry.diagnostic = failureDiagnostic(error)
-          void entry.store.setStatus("failed", entry.diagnostic).catch(() => undefined).finally(() => this.notify(entry))
-        })
-        await withAbort(watch.ready, signal)
-        if (!this.closed && entry.accepting) {
-          entry.retryAttempt = 0
-          entry.diagnostic = undefined
-          await withAbort(entry.store.setStatus("active"), signal)
-          this.scheduleFlush(entry)
-          this.notify(entry)
-        }
+        entry.retryAttempt = 0
+        entry.diagnostic = undefined
+        await withAbort(entry.store.setStatus("active", undefined), signal)
+        this.scheduleFlush(entry)
+        this.notify(entry)
+        return
       } catch (error) {
-        if (acquired) await acquired.stop().catch(() => {})
+        const runner = entry.runner
+        entry.runner = undefined
+        entry.store.detachTransport()
+        if (runner) await runner.close().catch(() => {})
         if (signal?.aborted) throw error
         if (this.closed || entry.store.stopped || !entry.accepting) return
         entry.accepting = false
@@ -487,6 +514,121 @@ export class WatchManager {
     this.notify(entry)
   }
 
+  private async deliverObservation(entry: RuntimeWatch, obs: ObservationDescriptor): Promise<void> {
+    if (this.closed || !entry.accepting) return
+    if (obs.kind === "status") {
+      const detail = (obs.detail ?? {}) as {status?: string; error?: unknown; deliveryStatus?: unknown}
+      if (detail.status === "source-error" || detail.status === "webhook-delivery") {
+        await this.deliverWithRetry(entry, {type: "status", ...detail} as Observation)
+      }
+      return
+    }
+    if (obs.kind === "gap") {
+      await this.deliverWithRetry(entry, {type: "gap", cursor: obs.cursor ?? null})
+      return
+    }
+    await this.deliverWithRetry(entry, {
+      type: "event",
+      event: {
+        eventId: obs.eventId ?? "",
+        name: obs.name ?? entry.store.definition.name,
+        timestamp: obs.timestampMs !== undefined ? new Date(obs.timestampMs).toISOString() : new Date().toISOString(),
+        data: (obs.data ?? {}) as Record<string, unknown>,
+        cursor: obs.cursor ?? null,
+      },
+    })
+  }
+
+  private async deliverWithRetry(entry: RuntimeWatch, observation: Observation): Promise<void> {
+    const id = entry.store.definition.id
+    const pending = this.pendingRedelivery.get(id)
+    if (pending !== undefined && pending.length > 0) {
+      pending.push(observation)
+      await this.flushPending(entry)
+      return
+    }
+    try {
+      await this.accept(entry, observation)
+    } catch (error) {
+      if (retryable(error) && !this.closed && entry.accepting) {
+        const queue = this.pendingRedelivery.get(id) ?? []
+        queue.push(observation)
+        this.pendingRedelivery.set(id, queue)
+        await this.flushPending(entry)
+        return
+      }
+      throw error
+    }
+  }
+
+  private async flushPending(entry: RuntimeWatch): Promise<void> {
+    const id = entry.store.definition.id
+    if (this.flushingRedelivery.has(id)) return
+    this.flushingRedelivery.add(id)
+    try {
+      const pending = this.pendingRedelivery.get(id)
+      if (!pending || pending.length === 0) return
+      while (pending.length > 0) {
+        if (this.closed || !entry.accepting) return
+        try {
+          await this.accept(entry, pending[0]!)
+          pending.shift()
+        } catch (error) {
+          if (retryable(error)) return
+          throw error
+        }
+      }
+    } finally {
+      this.flushingRedelivery.delete(id)
+    }
+  }
+
+  private async checkpointWrite(entry: RuntimeWatch, cursor: string | null): Promise<void> {
+    if (this.closed || !entry.accepting) return
+    await this.flushPending(entry)
+    if ((this.pendingRedelivery.get(entry.store.definition.id)?.length ?? 0) > 0) return
+    // A cursor only becomes ours once its events are delivered. Until a
+    // root session exists the batch stays pending and the cursor waits.
+    if (entry.store.pendingCount > 0) {
+      entry.deferredCursor = cursor
+      return
+    }
+    await entry.store.setCursor(cursor)
+  }
+
+  private async notifyClientStatus(entry: RuntimeWatch, status: ClientModel["status"]): Promise<void> {
+    if (status.state === "active") {
+      if (this.closed || !entry.accepting) return
+      entry.retryAttempt = 0
+      entry.diagnostic = undefined
+      try {
+        await entry.store.setStatus("active")
+      } catch (error) {
+        entry.accepting = false
+        entry.diagnostic = failureDiagnostic(error)
+        const runner = entry.runner
+        entry.runner = undefined
+        entry.store.detachTransport()
+        if (runner) await runner.close().catch(() => {})
+        await entry.store.setStatus("failed", entry.diagnostic).catch(() => {})
+        this.notify(entry)
+        return
+      }
+      this.scheduleFlush(entry)
+      this.notify(entry)
+    } else if (status.state === "retrying") {
+      if (this.closed || !entry.accepting) return
+      await entry.store.setStatus("retrying").catch(() => {})
+      this.notify(entry)
+    } else if (status.state === "failed") {
+      if (this.closed || !entry.accepting) return
+      entry.accepting = false
+      entry.diagnostic = status.reason
+      await entry.store.setStatus("failed", status.reason).catch(() => {})
+      this.notify(entry)
+    }
+  }
+
   private scheduleFlush(entry: RuntimeWatch, delay = this.options.batchMs) {
     if (this.closed || entry.flushing || entry.flushTimer) return
     entry.flushTimer = setTimeout(() => {
@@ -512,6 +654,7 @@ export class WatchManager {
         entry.retryAttempt = 0
         entry.diagnostic = undefined
         if (!entry.store.stopped && entry.accepting) await entry.store.setStatus("active")
+        await this.flushPending(entry)
       } catch (error) {
         retry = true
         entry.diagnostic = failureDiagnostic(error)
@@ -636,8 +779,15 @@ export class WatchManager {
       catch (error) { failure = error }
     }
     try {
-      await entry.watch?.stop()
+      const runner = entry.runner
+      entry.runner = undefined
+      entry.store.detachTransport()
+      this.pendingRedelivery.delete(entry.store.definition.id)
+      if (runner) await runner.close().catch(() => {})
       await entry.starting
+      const late = this.watches.get(entry.store.definition.id)?.runner
+      entry.runner = undefined
+      if (late) await late.close().catch(() => {})
       await entry.store.setStatus("stopped")
     } catch (error) {
       failure ??= error
@@ -649,7 +799,10 @@ export class WatchManager {
   }
 
   private async restartRunning(entry: RuntimeWatch, signal?: AbortSignal): Promise<void> {
-    await withAbort(entry.watch?.stop() ?? Promise.resolve(), signal)
+    const runner = entry.runner
+    entry.runner = undefined
+    entry.store.detachTransport()
+    await withAbort((async () => { if (runner) await runner.close().catch(() => {}) })(), signal)
     await withAbort(entry.starting ?? Promise.resolve(), signal)
     await this.startEntry(entry, signal)
   }
@@ -726,8 +879,14 @@ export class WatchManager {
         entry.flushController?.abort(new WatchRequestError("The MCP Events plugin is closed"))
         clearTimeout(entry.flushTimer)
         entry.flushTimer = undefined
+        this.pendingRedelivery.delete(entry.store.definition.id)
       }
-      await Promise.allSettled([...this.watches.values()].map((entry) => entry.watch?.stop()))
+      await Promise.allSettled([...this.watches.values()].map((entry) => {
+        const runner = entry.runner
+        entry.runner = undefined
+        entry.store.detachTransport()
+        return runner?.close().catch(() => {})
+      }))
       await this.closeConnections()
       await Promise.allSettled([...this.watches.values()].flatMap((entry) => [
         ...(entry.starting ? [entry.starting] : []),
@@ -735,7 +894,12 @@ export class WatchManager {
         entry.lifecycle,
       ]))
       await this.receiverPromise?.catch(() => {})
-      await Promise.allSettled([...this.watches.values()].map((entry) => entry.watch?.stop()))
+      await Promise.allSettled([...this.watches.values()].map((entry) => {
+        const runner = entry.runner
+        entry.runner = undefined
+        entry.store.detachTransport()
+        return runner?.close().catch(() => {})
+      }))
       await this.closeConnections()
     })()
     return this.closing

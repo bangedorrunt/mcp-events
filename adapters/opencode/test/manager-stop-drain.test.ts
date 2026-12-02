@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { parseOptions } from "../src/config.js"
-import { EventsClient, type Watch } from "@mcp-events/core"
-import type { Observation } from "@mcp-events/core"
+import { EventsClient } from "@mcp-events/core"
+import type { ClientMsg } from "@mcp-events/core"
 import type { SessionGateway } from "../src/session.js"
 import type { MemoryStorage, StorageJsonValue } from "../src/state.js"
 
@@ -28,30 +28,30 @@ describe("WatchManager stop drain", () => {
     const { startEventsServer } = await import("./fixtures/events-server.mjs")
     const fixture = await startEventsServer()
     const closed = Promise.withResolvers<void>()
-    let accept: ((observation: Observation) => Promise<void> | void) | undefined
-    vi.spyOn(EventsClient.prototype, "watch").mockImplementation((_options, onObservation) => {
-      accept = onObservation
+    let report!: (msg: ClientMsg) => void | Promise<void>
+    vi.spyOn(EventsClient.prototype, "createRunner").mockImplementation((_spec, dispatch) => {
+      report = dispatch
       return {
-        ready: Promise.resolve(),
-        closed: closed.promise,
-        cursor: null,
         status: "active",
-        replayComplete: false,
-        options: {},
-        stop: async () => {
-          await accept?.({
-            type: "event",
-            event: {
-              eventId: "evt-queued",
-              name: "test.push",
-              timestamp: "2026-11-26T10:00:00Z",
-              data: { message: "queued before stop" },
-              cursor: "c2",
-            },
+        position: null,
+        closed: closed.promise,
+        start: async () => {
+          await dispatch({type: "stream.active", next: null, truncated: false, nowMs: Date.now()})
+        },
+        openStream: async () => {},
+        fetchPage: async () => {},
+        relist: async () => {},
+        stop: async () => {},
+        close: async () => {
+          // A delivery racing stop still lands: the fold accepts it while
+          // teardown runs, and the pending batch drains afterwards.
+          await report({
+            type: "stream.event",
+            event: {eventId: "evt-queued", cursor: "c2", watch: "watch-a", kind: "event", name: "test.push", timestampMs: Date.parse("2026-11-26T10:00:00Z"), data: {message: "queued before stop"}},
           })
           closed.resolve()
         },
-      } as Watch
+      } as never
     })
     const synthetic = vi.fn(async () => ({ id: "msg_test" }))
     const session: SessionGateway = {

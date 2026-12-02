@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { parseOptions } from "../src/config.js"
 import { EventsClient } from "@mcp-events/core"
+import type { ClientMsg } from "@mcp-events/core"
 import { WatchManager } from "../src/manager.js"
 import type { SessionGateway } from "../src/session.js"
 import { WatchStore, type MemoryStorage, type StorageJsonValue } from "../src/state.js"
@@ -24,13 +25,37 @@ function session(synthetic: SessionGateway["synthetic"] = vi.fn(async () => ({ i
   }
 }
 
-function fakeWatch() {
+function mockRunner(status = "active") {
   const closed = Promise.withResolvers<void>()
   let stops = 0
+  let report!: (msg: ClientMsg) => void | Promise<void>
+  const create = vi.fn((_spec: unknown, dispatch: (msg: ClientMsg) => void | Promise<void>) => {
+    report = dispatch
+    return {
+      status,
+      position: null,
+      closed: closed.promise,
+      start: async () => {
+        await dispatch({type: "stream.active", next: null, truncated: false, nowMs: Date.now()})
+      },
+      openStream: async () => {},
+      fetchPage: async () => {},
+      relist: async () => {},
+      stop: async () => {},
+      close: async () => {
+        stops++
+        closed.resolve()
+      },
+    }
+  })
   return {
-    closed: closed.promise,
-    get stops() { return stops },
-    stop: vi.fn(async () => { stops++; closed.resolve() }),
+    create,
+    report: (msg: ClientMsg) => report(msg),
+    get stops() {
+      return stops
+    },
+    resolveClosed: () => closed.resolve(),
+    rejectClosed: (error: unknown) => closed.reject(error),
   }
 }
 
@@ -68,19 +93,16 @@ describe("WatchManager lifecycle", () => {
   it("stops a watch assigned after stop without waiting for ready", async () => {
     const { startEventsServer } = await import("./fixtures/events-server.mjs")
     const fixture = await startEventsServer()
-    const originalWatch = EventsClient.prototype.watch
     const originalUpdate = WatchStore.prototype.updateDefinition
     const entered = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
-    const ready = Promise.withResolvers<void>()
-    const watch = fakeWatch()
+    const runner = mockRunner("starting")
+    const originalCreateRunner = EventsClient.prototype.createRunner
+    EventsClient.prototype.createRunner = runner.create as never
     WatchStore.prototype.updateDefinition = async function (patch) {
       if (patch.autoMode === false) { entered.resolve(); await release.promise }
       return originalUpdate.call(this, patch)
     }
-    EventsClient.prototype.watch = vi.fn(() => ({
-      ready: ready.promise, closed: watch.closed, cursor: null, status: "starting", replayComplete: false, options: {}, stop: watch.stop,
-    })) as never
     const manager = new WatchManager(parseOptions({
       servers: { fixture: { transport: "http", url: fixture.url } },
       watches: [{ id: "watch-a", server: "fixture", name: "test.event", arguments: {} }],
@@ -91,12 +113,11 @@ describe("WatchManager lifecycle", () => {
       const stopping = manager.stop("watch-a")
       release.resolve()
       await expect(Promise.race([stopping.then(() => "stopped"), new Promise((resolve) => setTimeout(() => resolve("timeout"), 100))])).resolves.toBe("stopped")
-      expect(watch.stops).toBe(1)
+      expect(runner.stops).toBe(1)
       await starting
     } finally {
       release.resolve()
-      ready.resolve()
-      EventsClient.prototype.watch = originalWatch
+      EventsClient.prototype.createRunner = originalCreateRunner
       WatchStore.prototype.updateDefinition = originalUpdate
       await manager.close()
       await fixture.close()
@@ -106,11 +127,9 @@ describe("WatchManager lifecycle", () => {
   it("stops an acquired watch when active-status persistence fails", async () => {
     const { startEventsServer } = await import("./fixtures/events-server.mjs")
     const fixture = await startEventsServer()
-    const originalWatch = EventsClient.prototype.watch
-    const watch = fakeWatch()
-    EventsClient.prototype.watch = vi.fn(() => ({
-      ready: Promise.resolve(), closed: watch.closed, cursor: null, status: "active", replayComplete: false, options: {}, stop: watch.stop,
-    })) as never
+    const originalCreateRunner = EventsClient.prototype.createRunner
+    const runner = mockRunner("active")
+    EventsClient.prototype.createRunner = runner.create as never
     const state = storage()
     const originalSetStatus = WatchStore.prototype.setStatus
     WatchStore.prototype.setStatus = async function (status, lastError) {
@@ -123,11 +142,11 @@ describe("WatchManager lifecycle", () => {
     }), "/project", { storage: state, session: session() })
     try {
       await manager.start()
-      expect(manager.summary("watch-a")?.status).toBe("failed")
-      expect(watch.stops).toBe(1)
+      await waitFor(() => manager.summary("watch-a")?.status === "failed")
+      await waitFor(() => runner.stops === 1)
     } finally {
       WatchStore.prototype.setStatus = originalSetStatus
-      EventsClient.prototype.watch = originalWatch
+      EventsClient.prototype.createRunner = originalCreateRunner
       await manager.close()
       await fixture.close()
     }
@@ -136,11 +155,9 @@ describe("WatchManager lifecycle", () => {
   it("stops the transport even when stopped-state persistence fails", async () => {
     const { startEventsServer } = await import("./fixtures/events-server.mjs")
     const fixture = await startEventsServer()
-    const originalWatch = EventsClient.prototype.watch
-    const watch = fakeWatch()
-    EventsClient.prototype.watch = vi.fn(() => ({
-      ready: Promise.resolve(), closed: watch.closed, cursor: null, status: "active", replayComplete: false, options: {}, stop: watch.stop,
-    })) as never
+    const originalCreateRunner = EventsClient.prototype.createRunner
+    const runner = mockRunner("active")
+    EventsClient.prototype.createRunner = runner.create as never
     const state = storage()
     const originalSetStopped = WatchStore.prototype.setStopped
     WatchStore.prototype.setStopped = async function (stopped) {
@@ -154,10 +171,10 @@ describe("WatchManager lifecycle", () => {
     try {
       await manager.start()
       await expect(manager.stop("watch-a")).rejects.toThrow("stopped write failed")
-      expect(watch.stops).toBe(1)
+      expect(runner.stops).toBe(1)
     } finally {
       WatchStore.prototype.setStopped = originalSetStopped
-      EventsClient.prototype.watch = originalWatch
+      EventsClient.prototype.createRunner = originalCreateRunner
       await manager.close()
       await fixture.close()
     }
@@ -166,21 +183,19 @@ describe("WatchManager lifecycle", () => {
   it("isolates synchronous observer failures", async () => {
     const { startEventsServer } = await import("./fixtures/events-server.mjs")
     const fixture = await startEventsServer()
-    const originalWatch = EventsClient.prototype.watch
-    const watch = fakeWatch()
-    EventsClient.prototype.watch = vi.fn(() => ({
-      ready: Promise.resolve(), closed: watch.closed, cursor: null, status: "active", replayComplete: false, options: {}, stop: watch.stop,
-    })) as never
+    const originalCreateRunner = EventsClient.prototype.createRunner
+    const runner = mockRunner("active")
+    EventsClient.prototype.createRunner = runner.create as never
     const manager = new WatchManager(parseOptions({
       servers: { fixture: { transport: "http", url: fixture.url } },
       watches: [{ id: "watch-a", server: "fixture", name: "test.poll", mode: "poll" }],
     }), "/project", { storage: storage(), session: session() }, () => { throw new Error("observer defect") })
     try {
       await manager.start()
-      expect(manager.summary("watch-a")?.status).toBe("active")
-      expect(watch.stops).toBe(0)
+      await waitFor(() => manager.summary("watch-a")?.status === "active")
+      expect(runner.stops).toBe(0)
     } finally {
-      EventsClient.prototype.watch = originalWatch
+      EventsClient.prototype.createRunner = originalCreateRunner
       await manager.close()
       await fixture.close()
     }
@@ -189,13 +204,9 @@ describe("WatchManager lifecycle", () => {
   it("does not let a flush revive a stopped source", async () => {
     const { startEventsServer } = await import("./fixtures/events-server.mjs")
     const fixture = await startEventsServer()
-    const originalWatch = EventsClient.prototype.watch
-    const watch = fakeWatch()
-    let accept!: (observation: unknown) => Promise<void>
-    EventsClient.prototype.watch = vi.fn((_input, callback) => {
-      accept = callback as (observation: unknown) => Promise<void>
-      return { ready: Promise.resolve(), closed: watch.closed, cursor: null, status: "active", replayComplete: false, options: {}, stop: watch.stop }
-    }) as never
+    const originalCreateRunner = EventsClient.prototype.createRunner
+    const runner = mockRunner("active")
+    EventsClient.prototype.createRunner = runner.create as never
     const entered = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
     const manager = new WatchManager(parseOptions({
@@ -205,15 +216,15 @@ describe("WatchManager lifecycle", () => {
     }), "/project", { storage: storage(), session: session(vi.fn(async () => { entered.resolve(); await release.promise; return { id: "msg_test" } })) })
     try {
       await manager.start()
-      await accept({ type: "event", event: { eventId: "e", name: "test.poll", timestamp: "2026-11-26T10:00:00Z", cursor: "c2", data: { message: "x" } } })
+      await runner.report({type: "stream.event", event: {eventId: "e", cursor: "c2", watch: "watch-a", kind: "event", name: "test.poll", timestampMs: Date.parse("2026-11-26T10:00:00Z"), data: {message: "x"}}})
       await entered.promise
-      await accept({ type: "status", status: "stopped" })
+      await manager.stop("watch-a")
       release.resolve()
       await waitFor(() => manager.summary("watch-a")?.pending === 0)
       expect(manager.summary("watch-a")?.status).toBe("stopped")
     } finally {
       release.resolve()
-      EventsClient.prototype.watch = originalWatch
+      EventsClient.prototype.createRunner = originalCreateRunner
       await manager.close()
       await fixture.close()
     }

@@ -8,15 +8,25 @@ import {
   openStateStore,
   systemTimers,
   type BatchView,
+  type ClientModel,
+  type ClientMsg,
   type HostArms,
   type Observation,
+  type ObservationDescriptor,
   type StateStore,
   type PendingItemV1,
   type TimerControl,
+  type TransportEndpoint,
   type WatchPhase as FoldWatchPhase,
   type WatchStatus as FoldWatchStatus,
   type WatchRecordV1,
 } from "@mcp-events/core"
+
+export type ClientArms = {
+  onDeliver?: (observation: ObservationDescriptor) => void | Promise<void>
+  onCheckpoint?: (cursor: string | null) => void | Promise<void>
+  onNotifyStatus?: (status: ClientModel["status"]) => void | Promise<void>
+}
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 export type StorageJsonValue = null | boolean | number | string | readonly StorageJsonValue[] | { readonly [key: string]: StorageJsonValue }
@@ -265,6 +275,41 @@ export class WatchStore {
     await this.serialize(async () => { await this.store.setCursor(this.definitionValue.id, cursor) })
   }
 
+  /** Client-loop arms: the manager drives the watch through the fold and
+   * delivers fold-ordered observations here. Set before the runner starts. */
+  private clientArms: ClientArms = {}
+
+  setClientArms(arms: ClientArms): void {
+    this.clientArms = arms
+  }
+
+  /** The watch's fold interpreter (delivery slot doubles as the client slot
+   * owner: one interpreter per watch, watch id as the client slot id). */
+  async supervisor(): Promise<EventsInterpreter | null> {
+    return this.interpOrNull()
+  }
+
+  async dispatchClient(msg: ClientMsg): Promise<void> {
+    const interp = await this.interpOrNull()
+    if (!interp) return
+    await interp.dispatchClient(this.definitionValue.id, msg)
+  }
+
+  async clientSettled(): Promise<ClientModel | undefined> {
+    const interp = await this.interpOrNull()
+    if (!interp) return undefined
+    return interp.clientSettled(this.definitionValue.id)
+  }
+
+  async attachTransport(endpoint: TransportEndpoint): Promise<void> {
+    const interp = await this.interpOrNull()
+    if (interp) interp.attachTransport(this.definitionValue.id, endpoint)
+  }
+
+  detachTransport(): void {
+    this.interp?.detachTransport(this.definitionValue.id)
+  }
+
   /** Claim owner: per watch and per process, so a restarted bridge never
    * mistakes a dead process's claim for its own live one. */
   private owner(): string {
@@ -275,7 +320,9 @@ export class WatchStore {
     if (this.closedValue) return null
     const arms: HostArms = {
       notifyText: () => {},
-      notifyStatus: () => {},
+      notifyStatus: status => {
+        return this.clientArms.onNotifyStatus?.(status)
+      },
       respondBatch: view => {
         const pending = this.pendingRespond
         this.pendingRespond = null
@@ -291,8 +338,8 @@ export class WatchStore {
       clientStop: (_watchId: string) => {},
       transportFetchPage: (_cursor: string | null) => {},
       transportOpenStream: (_cursor: string | null) => {},
-      deliverObservation: _observation => {},
-      checkpointWrite: (_cursor: string | null) => {},
+      deliverObservation: observation => this.clientArms.onDeliver?.(observation),
+      checkpointWrite: cursor => this.clientArms.onCheckpoint?.(cursor),
     }
     if (!this.interp) {
       this.interp = new EventsInterpreter({
