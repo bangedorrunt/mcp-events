@@ -740,3 +740,33 @@ describe('releaseClaim owner fence', () => {
     expect(await store.releaseClaim(claimId)).toBe(false);
   });
 });
+
+describe('setCursor seq (core review C7)', () => {
+  const evt = (id: string) => ({type: 'event' as const, event: {eventId: id, name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}});
+  it('stays monotonic against externally advanced cursors, at set and at initialize', async () => {
+    // C7: a cursor advanced by another process (seq 10 on disk) must push
+    // nextSeq ahead, not leave items allocated behind it.
+    const dir = tempDir();
+    const store = openStateStore({seatDir: dir, adapter: 'pi'});
+    await store.initialize();
+    await store.setCursor('w1', 'c1');
+    const paths = statePaths(storeDirForSeat(dir));
+    const cursors = JSON.parse(readFileSync(paths.cursors, 'utf8'));
+    cursors.cursors.w1.seq = 10;
+    writeFileSync(paths.cursors, JSON.stringify(cursors) + '\n');
+    await store.setCursor('w1', 'c2');
+    expect(store.readCursors().cursors.w1.seq).toBeGreaterThan(10);
+    const r = await store.storeBeforeAck({watchKey: 'w1', seenEventId: 'e1', cursor: 'c3', observation: evt('e1')});
+    const item = store.readPending().items.find(i => i.id === r.itemId);
+    expect(item!.seq).toBeGreaterThan(10);
+    // Initialize also starts nextSeq past every cursor seq.
+    const cursors2 = JSON.parse(readFileSync(paths.cursors, 'utf8'));
+    cursors2.cursors.w1.seq = 50;
+    writeFileSync(paths.cursors, JSON.stringify(cursors2) + '\n');
+    const store2 = openStateStore({seatDir: dir, adapter: 'pi'});
+    await store2.initialize();
+    const r2 = await store2.storeBeforeAck({watchKey: 'w1', seenEventId: 'e2', cursor: 'c4', observation: evt('e2')});
+    const item2 = store2.readPending().items.find(i => i.id === r2.itemId);
+    expect(item2!.seq).toBeGreaterThan(50);
+  });
+});

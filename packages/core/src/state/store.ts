@@ -242,6 +242,17 @@ class StateStoreImpl implements StateStore {
     return max;
   }
 
+  /** One past the highest cursor seq: item seqs must stay ahead of every
+   * cursor, including advances written by another process. */
+  private cursorMaxSeq(cursors: CursorsFileV1): number {
+    let max = 0;
+    for (const c of Object.values(cursors.cursors)) {
+      const s = typeof c?.seq === 'number' ? c.seq : 0;
+      if (s + 1 > max) max = s + 1;
+    }
+    return max;
+  }
+
   private loadAll() {
     this.layout = readJsonFile(this.paths.layout, {parse: asLayout});
     this.loadMarker = readJsonFile(this.paths.loadMarker, {parse: asLoadMarker});
@@ -255,7 +266,7 @@ class StateStoreImpl implements StateStore {
     }});
     this.seen = createSeenSet(seenFile?.max ?? this.limits.maxSeenIds, seenFile?.ids ?? []);
     this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: 0};
-    this.nextSeq = this.computeNextSeq(this.pending);
+    this.nextSeq = Math.max(this.computeNextSeq(this.pending), this.cursorMaxSeq(this.cursors));
     this.webhooks = readJsonFile(this.paths.webhooks, {parse: asWebhooks});
   }
 
@@ -318,11 +329,16 @@ class StateStoreImpl implements StateStore {
     await this.withLock(() => {
       this.validateCheckpointsLocked();
       this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
-      const prev = this.cursors.cursors[watchKey]?.seq ?? 0;
-      const seq = this.nextSeq++;
-      this.cursors.cursors[watchKey] = {cursor, seq: Math.max(seq, prev + 1)};
-      // persist nextSeq in pending file so seq stays monotonic across restart
+      // Reload pending first: another process may have advanced nextSeq on
+      // disk, and the new seq must stay ahead of every allocated item seq and
+      // every cursor seq (including advances written by another process).
       this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
+      this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending), this.cursorMaxSeq(this.cursors));
+      const prev = this.cursors.cursors[watchKey]?.seq ?? 0;
+      const seq = Math.max(this.nextSeq, prev + 1);
+      this.nextSeq = seq + 1;
+      this.cursors.cursors[watchKey] = {cursor, seq};
+      // persist nextSeq in pending file so seq stays monotonic across restart
       this.pending.nextSeq = this.nextSeq;
       this.writeCursors();
       this.writePending();
