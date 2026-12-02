@@ -32,7 +32,7 @@ export type WatchLifecycleMsg =
   | {type: 'catchup.needed'; untilMs: number}
   | {type: 'catchup.done'; nowMs: number}
   | {type: 'client.failed'; reason: string; retryable: boolean; nowMs: number; jitter01: number}
-  | {type: 'expiry.armed'; atMs: number} | {type: 'expiry.fired'; nowMs: number}
+  | {type: 'expiry.armed'; atMs: number; nowMs: number} | {type: 'expiry.fired'; nowMs: number}
   | {type: 'stop.requested'}
   | {type: 'retry.elapsed'; nowMs: number}
   | {type: 'config.changed'};
@@ -147,7 +147,9 @@ export function watchLifecycleFold(
       if (model.state !== 'starting' && model.state !== 'running' && model.state !== 'catchingUp') {
         return {model, cmds: []};
       }
-      return {model, cmds: [{type: 'timer.schedule', tag: 'expiry', ms: msg.atMs}]};
+      // Relative delay like the retry timer; floored at zero so a past
+        // deadline fires promptly instead of scheduling the past.
+        return {model, cmds: [{type: 'timer.schedule', tag: 'expiry', ms: Math.max(0, msg.atMs - msg.nowMs)}]};
     }
     case 'expiry.fired': {
       if (model.state === 'idle' || model.state === 'stopped' || model.state === 'expired') {

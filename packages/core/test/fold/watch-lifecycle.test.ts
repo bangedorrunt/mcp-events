@@ -110,11 +110,14 @@ describe('watch lifecycle fold', () => {
     const armed = run([
       {type: 'start.requested', nowMs: 0},
       {type: 'client.connected', nowMs: 100},
-      {type: 'expiry.armed', atMs: 5000},
+      {type: 'expiry.armed', atMs: 5000, nowMs: 1000},
     ]);
-    // No nowMs on the message, so the deadline travels through unchanged.
-    expect(last(armed.cmds)).toContainEqual({type: 'timer.schedule', tag: 'expiry', ms: 5000});
+    // Relative delay like the retry timer: 5000 - 1000.
+    expect(last(armed.cmds)).toContainEqual({type: 'timer.schedule', tag: 'expiry', ms: 4000});
     expect(armed.model).toEqual({state: 'running', sinceMs: 100});
+    // A past deadline floors at zero instead of scheduling the past.
+    const past = run([{type: 'expiry.armed', atMs: 500, nowMs: 1000}], armed.model);
+    expect(last(past.cmds)).toContainEqual({type: 'timer.schedule', tag: 'expiry', ms: 0});
     const {model, cmds} = run([{type: 'expiry.fired', nowMs: 5000}], armed.model);
     expect(model).toEqual({state: 'expired', atMs: 5000});
     const flat = cmds.flat();
@@ -153,7 +156,7 @@ describe('watch lifecycle fold', () => {
       {type: 'catchup.needed', untilMs: 99},
       {type: 'client.failed', reason: 'r', retryable: true, nowMs: 30, jitter01: 0.25},
       {type: 'retry.elapsed', nowMs: 40},
-      {type: 'expiry.armed', atMs: 1000},
+      {type: 'expiry.armed', atMs: 1000, nowMs: 40},
       {type: 'stop.requested'},
     ];
     const replay = (): WatchLifecycleCmd[][] => {
