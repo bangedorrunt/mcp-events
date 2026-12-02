@@ -320,13 +320,11 @@ let child = runOnce();
     expect(Date.parse(marker.startedAt), 'stale marker').toBeGreaterThanOrEqual(t0 - 60_000);
   }, 240000);
 
-  // Poll mode: the kill-restart contract under test (no loss, window-only repeat,
-  // cursor forward, fresh v1 marker) is transport-independent - push delivery
-  // is covered live by the claude/agy e2e bridges plus the owner's in-process
-  // push tests. (Push stalls in a spawned child under vitest: subscribed and
-  // active with server-side SENDs confirmed, but nothing delivered; standalone
-  // identical flow works. Filed to SnowySparrow with repro.)
-  it('opencode manager (built dist): kill mid-stream, restart, no loss, window-only repeat, v1 marker fresh', async () => {
+  // Both transports live: poll is the proven path; push is the production
+  // transport and passes kill-restart here too (an earlier push-only stall
+  // under vitest went away with the core atomic-lock fix, so both stay).
+  for (const e2eMode of ['poll', 'push'] as const) {
+  it(`opencode manager (built dist): kill mid-stream, restart, no loss, window-only repeat, v1 marker fresh [${e2eMode}]`, async () => {
     expect(existsSync(join(opencodeDist, 'testing.js'))).toBe(true);
     const dir = tdir('mcp-events-e2e-opencode-');
     const projectDir = join(dir, 'project');
@@ -370,7 +368,7 @@ const manager = new WatchManager({servers: {example: {transport: 'http', url}}, 
 try { appendFileSync(deliveries + '.log', 'manager constructed\\n'); } catch {}
 await manager.start();
 try { appendFileSync(deliveries + '.log', 'manager started\\n'); } catch {}
-await manager.create({server: 'example', name: 'http.changed', arguments: {channel: 'alpha'}, mode: 'poll', sessionID: 'ses_1', sessionDelivery: 'queue', payload: 'full'});
+await manager.create({server: 'example', name: 'http.changed', arguments: {channel: 'alpha'}, mode: '${e2eMode}', sessionID: 'ses_1', sessionDelivery: 'queue', payload: 'full'});
 try { appendFileSync(deliveries + '.log', 'watch created\\n'); } catch {}
 setInterval(() => {}, 100000);
 `);
@@ -428,6 +426,7 @@ setInterval(() => {}, 100000);
     const marker = expectV1Marker(join(stateDir, 'load-marker.json'));
     expect(Date.parse(marker.startedAt), 'stale marker').toBeGreaterThanOrEqual(t0 - 60_000);
   }, 240000);
+  } // end for (e2eMode)
 
   // AmberGorge-owned: agy restore watches on restart (verified live).
   it('agy bridge (built dist): kill mid-stream, restart, watches restore and delivery resumes', async () => {
