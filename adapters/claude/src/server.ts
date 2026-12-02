@@ -1,7 +1,7 @@
 import {Server} from '@modelcontextprotocol/sdk/server/index.js';
 import {CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool, type ToolAnnotations} from '@modelcontextprotocol/sdk/types.js';
 import {z} from 'zod';
-import {isBatchId} from './delivery-core.js';
+import {isBatchId} from './delivery.js';
 import {failureDiagnostic} from '@mcp-events/core';
 import type {Outcome, WatchManager} from './manager.js';
 
@@ -39,7 +39,7 @@ const watchFields = {
 
 const batchId = z.string().transform((value, ctx) => {
   if (isBatchId(value)) return value;
-  ctx.addIssue({code: 'custom', message: 'batch_id must be a UUID.'});
+  ctx.addIssue({code: 'custom', message: 'batch_id must be a delivery batch id.'});
   return z.NEVER;
 });
 
@@ -148,7 +148,6 @@ export function createTools(host: Host): readonly ToolSpec[] {
         const notices = await delivery.takeNotices();
         const offered = delivery.offeredCount;
         const onTheirWay = offered ? `${offered} earlier event(s) are already on their way as a prompt from the mcp-events plugin.` : undefined;
-        if (drained.kind === 'full') return text({events: [], note: 'The inbox is too full to take events from behind the batch on its way. Try again after that batch arrives.', notices});
         if (drained.kind === 'empty') return text({events: [], ...(onTheirWay ? {note: onTheirWay} : {}), notices});
         const waiting = delivery.pending - offered;
         const lines = [drained.batch.text, onTheirWay, waiting > 0 ? `${waiting} more observation(s) pending; call read_events again.` : undefined];

@@ -13,8 +13,8 @@ import {resolveSessionStateDir} from './state-dir.js';
 import {canonical, eventTime} from './canonical.js';
 import {recordDelivery} from './delivery-log.js';
 import type {z} from 'zod';
-import {INBOX_LIMITS, type BatchId} from './delivery-core.js';
-import {Delivery, type Clock, type DeliveryRoute, type TraceObservation} from './delivery.js';
+import {INBOX_LIMITS} from './delivery.js';
+import {Delivery, type Clock, type DeliveryRoute} from './delivery.js';
 import {failureDiagnostic, webhookDiagnostic} from '@mcp-events/core';
 import {WebhookHub} from './webhook-hub.js';
 
@@ -39,8 +39,6 @@ export type WatchInput = {server: string; name: string; arguments: Record<string
 export type ManagerServices = {
   readonly clock: Clock;
   readonly newId: () => string;
-  readonly newBatchId: () => BatchId;
-  readonly trace?: (observation: TraceObservation) => void;
 };
 export type ManagerOptions = {
   configPath: string;
@@ -97,8 +95,8 @@ export class WatchManager {
       this.statePath = resolveSessionStateDir(this.config.stateDir, options.configPath, options.stateRoot);
     }
     this.state = new SessionState(this.statePath, {inbox: INBOX_LIMITS, onWarning: warning => this.delivery?.notice(`${warning.message} Event state: ${this.statePath}`)});
-    const {clock, newBatchId, trace} = options.services;
-    this.delivery = new Delivery({state: this.state, route: options.route, clock, newBatchId, limits: INBOX_LIMITS, ...(trace === undefined ? {} : {trace})});
+    const {clock} = options.services;
+    this.delivery = new Delivery({state: this.state, route: options.route, clock});
     this.receiver = this.webhookReceiver();
   }
 

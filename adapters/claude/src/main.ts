@@ -1,10 +1,8 @@
-import {appendFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {homedir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {StdioServerTransport} from '@modelcontextprotocol/sdk/server/stdio.js';
-import {isBatchId, type BatchId} from './delivery-core.js';
-import {systemClock, type DeliveryRoute, type TraceObservation} from './delivery.js';
+import {systemClock, type DeliveryRoute} from './delivery.js';
 import {failureDiagnostic} from '@mcp-events/core';
 import {WatchManager} from './manager.js';
 import {createServer} from './server.js';
@@ -14,20 +12,11 @@ const projectDir = env.CLAUDE_PROJECT_DIR ?? process.cwd();
 const configPath = resolve(env.MCP_EVENTS_CONFIG || join(projectDir, '.claude', 'mcp-events.json'));
 const stateRoot = resolve(env.MCP_EVENTS_STATE_DIR || (env.CLAUDE_PLUGIN_DATA ? join(env.CLAUDE_PLUGIN_DATA, 'state') : join(homedir(), '.claude', 'mcp-events')));
 const channel = env.MCP_EVENTS_DELIVERY === 'channel';
-const tracePath = env.MCP_EVENTS_TRACE;
 const log = (text: string) => process.stderr.write(`[mcp-events] ${text}\n`);
-
-function newBatchId(): BatchId {
-  const id = randomUUID();
-  if (!isBatchId(id)) throw new Error(`randomUUID returned ${id}, which is not a UUID`);
-  return id;
-}
 
 const services = {
   clock: systemClock,
   newId: randomUUID,
-  newBatchId,
-  ...(tracePath === undefined ? {} : {trace: (observation: TraceObservation) => { appendFileSync(tracePath, `${JSON.stringify(observation)}\n`); }}),
 };
 
 let manager: WatchManager | undefined;

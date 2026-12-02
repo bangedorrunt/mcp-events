@@ -5,7 +5,6 @@ import {EventsClient, SessionState, type Observation} from '../src/core/index.js
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import type {Clock} from '../src/delivery.js';
 import {WatchManager} from '../src/manager.js';
-import {batchIds} from './support.js';
 
 const savedEnv = process.env.MCP_EVENTS_DELIVERY_LOG;
 const timestamp = '2026-11-27T00:00:00.000Z';
@@ -25,7 +24,7 @@ async function start() {
   const clock: Clock = {now: () => 0, after: () => () => {}};
   manager = new WatchManager({
     configPath, stateRoot: join(dir, 'state'), route: {kind: 'lease'},
-    services: {clock, newId: () => 'watch-1', newBatchId: batchIds()},
+    services: {clock, newId: () => 'watch-1'},
   });
   const created = await manager.create({server: 'example', name: 'example.changed', arguments: {}, mode: 'push'});
   expect(created.ok).toBe(true);

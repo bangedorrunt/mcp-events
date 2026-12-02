@@ -1,9 +1,37 @@
-import type {InboxItem, SessionState} from './core/index.js';
 import {
-  batchPrefix, firstBatch, initialDelivery, step, type Batch, type BatchId, type DeliveryCommand, type DeliveryModel, type DeliveryMsg, type DeliveryReply, type Limits,
-} from './delivery-core.js';
+  EventsInterpreter,
+  type BatchView,
+  type HostArms,
+  type StateStore,
+  type TimerControl,
+  type WatchPhase,
+  type WatchStatus,
+} from '@mcp-events/core';
+import type {InboxItem, SessionState} from './core/index.js';
+import {renderBatch} from './render.js';
 
-export type {Batch, BatchId} from './delivery-core.js';
+export type BatchId = string;
+
+/** Fold batch ids look like `b:deadbeef`: deterministic in the owner and
+ *  the sorted item ids, stable across re-claims of the same items. */
+export function isBatchId(value: string): value is BatchId {
+  return /^b:[0-9a-f]{8}$/.test(value);
+}
+
+export type Batch = {
+  readonly batchId: BatchId;
+  readonly count: number;
+  readonly events: readonly InboxItem[];
+  readonly text: string;
+};
+
+export type Limits = {readonly maxItems: number; readonly maxBytes: number};
+
+/** Caps mirror the fold's offer budget: one batch holds at most this much. */
+export const INBOX_LIMITS: Limits = {maxItems: 1000, maxBytes: 4 * 1024 * 1024};
+export const MAX_BATCH_ITEMS = 100;
+const MAX_BATCH_BYTES = 256 * 1024;
+const MAX_NOTICES = 50;
 
 export type ChannelPush = (content: string, meta: Record<string, string>) => Promise<void>;
 export type DeliveryRoute = {readonly kind: 'lease'} | {readonly kind: 'channel'; readonly push: ChannelPush};
@@ -23,96 +51,187 @@ export const systemClock: Clock = {
   },
 };
 
-type TraceBatch = {readonly id: number; readonly items: readonly string[]};
-/** One line of a run trace for `everystate conform` against verification/delivery/Delivery.tla. */
-export type TraceObservation = {
-  readonly action?: string;
-  readonly state: {readonly inbox: readonly string[]; readonly offered: TraceBatch; readonly push: TraceBatch; readonly settledId: number};
-};
-
 export type DeliveryOptions = {
   readonly state: SessionState;
   readonly route: DeliveryRoute;
   readonly clock: Clock;
-  readonly newBatchId: () => BatchId;
-  readonly limits?: Limits | undefined;
-  readonly trace?: ((observation: TraceObservation) => void) | undefined;
-  readonly fold?: typeof step | undefined;
 };
 
-const SETTLE_MS = 200;
 const FLUSH_MS = 100;
+const SETTLE_MS = 200;
 const RETRY_MS = 1000;
 const RETRY_CEILING_MS = 30_000;
-const NO_BATCH: TraceBatch = {id: 0, items: []};
 
-const itemId = ({observation}: InboxItem) => observation.type === 'event' ? observation.event.eventId : observation.type;
+type InternalBatch = Batch & {
+  readonly coreIds: readonly string[];
+  readonly claims: readonly {claimId: string; itemIds: readonly string[]}[];
+};
 
-/** Runs the delivery fold against SessionState, the waiting consumer and the channel. */
+/**
+ * Conversation delivery over the core DeliveryFold + store interpreter — the
+ * only delivery path. The fold owns claiming, renewal, redelivery and drop
+ * decisions; this wrapper keeps the claude surface (lease offers, destructive
+ * read_events drains, channel push with backoff, notices) and wires the
+ * interpreter's HostArms to the session state.
+ */
 export class Delivery {
-  private model: DeliveryModel;
+  private interp: EventsInterpreter | null = null;
+  private interpStore: StateStore | null = null;
+  private pendingRespond: ((batch: BatchView | undefined) => void) | null = null;
   private readonly waiters = new Set<() => void>();
-  private readonly ordinals = new Map<BatchId, number>();
   private cancelFlush?: (() => void) | undefined;
-  private pushing?: Batch | undefined;
+  private pushing?: InternalBatch | undefined;
   private pushFailures = 0;
   private retryAt = 0;
-  private settledId = 0;
-  /** Outstanding delivery leases by batch: renewed while the host holds the batch. */
-  private outstanding = new Set<BatchId>();
   private closed = false;
+  private readonly notices: string[] = [];
+  private readonly owner = `claude:${process.pid}`;
+  private readonly timers: TimerControl;
 
   constructor(private readonly options: DeliveryOptions) {
-    this.model = initialDelivery(options.limits);
+    const clock = options.clock;
+    this.timers = {
+      schedule: (_tag, ms, fire) => clock.after(ms, fire),
+      cancel: cancel => { (cancel as () => void)(); },
+    };
   }
 
   get mode(): DeliveryMode { return this.options.route.kind; }
   get pending() { return this.options.state.size; }
-  get offeredCount() { return this.model.offered?.events.length ?? 0; }
-
-  private async apply(msg: DeliveryMsg, before?: {items: readonly InboxItem[]; base?: number}): Promise<DeliveryReply> {
-    const {model, commands, reply} = (this.options.fold ?? step)(this.model, msg);
-    this.model = model;
-    for (const command of commands) await this.run(command, before);
-    if (reply.kind === 'batch' && model.offered === reply.batch && !this.ordinals.has(reply.batch.batchId)) {
-      this.ordinals.set(reply.batch.batchId, this.ordinals.size + 1);
-    }
-    return reply;
+  get offeredCount() {
+    const model = this.interp?.deliveryModel;
+    if (!model || model.kind !== 'open' || model.offer.kind === 'none') return 0;
+    return model.offer.batch.itemIds.length;
   }
 
-  private async run(command: DeliveryCommand, before?: {items: readonly InboxItem[]; base?: number}) {
-    switch (command.kind) {
-      case 'acknowledge': {
-        // Exact ids: the dropped mem prefix resolved against the store, so a
-        // crash replays at most the in-flight batch, never from cursor 0.
-        const dropped = (before?.items ?? this.options.state.snapshot()).slice(0, command.count);
-        await this.options.state.acknowledgeDropped(dropped);
-        return;
+  private async interpOrNull(): Promise<EventsInterpreter | null> {
+    if (this.closed) return null;
+    try {
+      await this.options.state.initialize();
+    } catch {
+      return null;
+    }
+    const store = this.options.state.storeHandle;
+    // A store swap (degrade migrates to tmp) retires the old interpreter:
+    // its fold and claims belong to the abandoned handle.
+    if (!store || store !== this.interpStore) {
+      this.interp?.close();
+      this.interp = null;
+      this.interpStore = null;
+      if (!store) return null;
+    }
+    if (!this.interp) {
+      const arms: HostArms = {
+        notifyText: text => this.notice(text),
+        notifyStatus: () => {},
+        respondBatch: view => {
+          const pending = this.pendingRespond;
+          this.pendingRespond = null;
+          pending?.(view);
+        },
+        respondEmpty: () => {
+          const pending = this.pendingRespond;
+          this.pendingRespond = null;
+          pending?.(undefined);
+        },
+        persistPhase: (_watchId: string, _phase: WatchPhase, _status: WatchStatus) => {},
+        clientStart: (_watchId: string) => {},
+        clientStop: (_watchId: string) => {},
+        transportFetchPage: (_cursor: string | null) => {},
+        transportOpenStream: (_cursor: string | null) => {},
+        deliverObservation: _observation => {},
+        checkpointWrite: (_cursor: string | null) => {},
+      };
+      this.interp = new EventsInterpreter({
+        store,
+        arms,
+        owner: this.owner,
+        timers: this.timers,
+      });
+      this.interpStore = store;
+      try {
+        await this.interp.start();
+      } catch {
+        this.interp = null;
+        this.interpStore = null;
+        return null;
       }
-      case 'rewrite': {
-        const prior = before?.items ?? this.options.state.snapshot();
-        const base = before?.base ?? 0;
-        const taken = Math.max(0, prior.length - command.keep.length);
-        const dropped = prior.slice(base, base + taken);
-        await this.options.state.acknowledgeDropped(dropped);
-        await this.options.state.rewriteMemory(command.keep);
-        return;
+    }
+    return this.closed ? null : this.interp;
+  }
+
+  /** One fold round trip; exactly one respond per demand. */
+  private async roundTrip(kind: 'offer' | 'drain'): Promise<BatchView | undefined> {
+    const interp = await this.interpOrNull();
+    if (!interp) return undefined;
+    let settled: BatchView | undefined;
+    let responded = false;
+    this.pendingRespond = batch => {
+      settled = batch;
+      responded = true;
+    };
+    try {
+      if (kind === 'offer') await interp.dispatchDelivery({type: 'offer.requested'});
+      else await interp.dispatchDelivery({type: 'drain.requested', maxEvents: MAX_BATCH_ITEMS, maxBytes: MAX_BATCH_BYTES});
+    } finally {
+      this.pendingRespond = null;
+    }
+    if (responded) {
+      try {
+        this.options.state.syncMemFromStore();
+      } catch {
+        /* A broken store refuses reads; keep the mem mirror as is. */
       }
-      case 'wake':
-        this.wake();
-        return;
-      default: {
-        const unhandled: never = command;
-        return unhandled;
-      }
+      await this.syncDegraded(interp);
+    }
+    return responded ? settled : undefined;
+  }
+
+  /** Mirror a fold degradation into the session: the store really failed
+   *  (fenced probe failures never degrade), so degrade exactly as a failed
+   *  SessionState write would. Idempotent. */
+  private async syncDegraded(interp: EventsInterpreter): Promise<void> {
+    const model = interp.deliveryModel;
+    if (model.kind === 'open' && model.persistence.kind === 'degraded') {
+      await this.options.state.noteStoreUnavailable(model.persistence.warning.message);
     }
   }
 
-  private observe(action?: string) {
-    const trace = this.options.trace;
-    if (!trace) return;
-    const batch = (value: Batch | undefined): TraceBatch => value ? {id: this.ordinals.get(value.batchId) ?? 0, items: value.events.map(itemId)} : NO_BATCH;
-    trace({...(action ? {action} : {}), state: {inbox: this.options.state.snapshot().map(itemId), offered: batch(this.model.offered), push: batch(this.pushing), settledId: this.settledId}});
+  private materialize(view: BatchView): Batch | undefined {
+    const events = this.options.state.resolveInbox(view.itemIds.map(String));
+    if (events.length === 0) return undefined;
+    return {
+      batchId: view.batchId,
+      count: events.length,
+      events,
+      text: renderBatch(events, view.batchId),
+    };
+  }
+
+  private internalize(view: BatchView): InternalBatch | undefined {
+    const batch = this.materialize(view);
+    if (!batch) return undefined;
+    const ids = view.itemIds.map(String);
+    return {
+      ...batch,
+      coreIds: ids,
+      claims: view.claims.map(claim => ({claimId: claim.claimId as string, itemIds: claim.itemIds.map(String)})),
+    };
+  }
+
+  /** The manager stored an observation in the inbox. */
+  accepted() {
+    this.wake();
+  }
+
+  notice(text: string) {
+    this.notices.push(text);
+    if (this.notices.length > MAX_NOTICES) this.notices.splice(0, this.notices.length - MAX_NOTICES);
+    this.wake();
+  }
+
+  async takeNotices(): Promise<string[]> {
+    return this.notices.splice(0);
   }
 
   private wake() {
@@ -123,74 +242,29 @@ export class Delivery {
 
   private scheduleFlush(ms: number) {
     if (this.closed || this.cancelFlush) return;
-    const delay = Math.max(ms, this.retryAt - this.options.clock.now());
-    this.cancelFlush = this.options.clock.after(delay, () => {
+    const clock = this.options.clock;
+    const delay = Math.max(ms, this.retryAt - clock.now());
+    this.cancelFlush = clock.after(delay, () => {
       this.cancelFlush = undefined;
       void this.flushChannel();
     });
   }
 
-  /** The manager stored an observation in the inbox. */
-  accepted() {
-    this.observe('Accept');
-    this.wake();
+  /** Lease offer: re-serves the memoized batch until it is acked/released. */
+  private async offer(): Promise<InternalBatch | undefined> {
+    const view = await this.roundTrip('offer');
+    if (!view) return undefined;
+    return this.internalize(view);
   }
 
-  notice(text: string) {
-    void this.apply({kind: 'notice', text});
-  }
-
-  async takeNotices(): Promise<string[]> {
-    const reply = await this.apply({kind: 'take-notices'});
-    return reply.kind === 'notices' ? [...reply.notices] : [];
-  }
-
-  private async offer(action: string): Promise<Batch | undefined> {
-    if (this.model.offered) {
-      // Same batch still outstanding: no new lease, fold returns it.
-      const reply = await this.apply({kind: 'offer', batchId: this.options.newBatchId(), queued: this.options.state.snapshot()});
-      if (reply.kind !== 'batch') return undefined;
-      if (action === 'PushStart') this.pushing = reply.batch;
-      this.observe(action);
-      return reply.batch;
-    }
-    const batchId = this.options.newBatchId();
-    const before = this.options.state.snapshot();
-    // Lease the exact prefix this offer can drop or deliver (skipped status +
-    // this batch). New arrivals append after the lease. The batch is built
-    // from the claimed items (full mem fidelity via leaseInbox), never from
-    // an unleased re-read that another bridge may hold.
-    const {batch: previewBatch, skipped} = firstBatch(batchId, before);
-    const want = skipped + (previewBatch ? previewBatch.count : 0);
-    let queued = before;
-    if (want > 0) {
-      const claimed = await this.options.state.claimForDelivery(batchId, want);
-      if (claimed.length) queued = this.options.state.leaseInbox(claimed);
-      else queued = [];
-    }
-    const reply = await this.apply({kind: 'offer', batchId, queued}, {items: queued});
-    if (reply.kind !== 'batch') {
-      await this.options.state.releaseDelivered(batchId);
-      return undefined;
-    }
-    this.outstanding.add(batchId);
-    if (action === 'PushStart') this.pushing = reply.batch;
-    this.observe(action);
-    return reply.batch;
-  }
-
-  /** Waits up to waitMs for a batch or notices. A batch nobody acknowledged or released is offered again. */
+  /** Waits up to waitMs for a batch or notices. */
   async next(waitMs: number, signal?: AbortSignal): Promise<{batch: Batch | undefined; notices: string[]}> {
-    const {clock} = this.options;
+    const clock = this.options.clock;
+    if (this.mode !== 'lease') return {batch: undefined, notices: await this.takeNotices()};
     const deadline = clock.now() + Math.max(0, waitMs);
     while (!this.closed && !signal?.aborted) {
-      const batch = this.mode === 'lease' ? await this.offer('ModNext') : undefined;
-      // Long host waits must not lose the lease: renew the outstanding batch.
-      const offered = this.model.offered;
-      if (offered) {
-        try { await this.options.state.renewDeliveryClaim(offered.batchId); } catch { /* best-effort */ }
-      }
-      if (batch || this.model.notices.length) return {batch, notices: await this.takeNotices()};
+      const batch = await this.offer();
+      if (batch || this.notices.length) return {batch, notices: await this.takeNotices()};
       const remaining = deadline - clock.now();
       if (remaining <= 0) break;
       const woken = await new Promise<boolean>(resolve => {
@@ -201,78 +275,93 @@ export class Delivery {
         signal?.addEventListener('abort', stop, {once: true});
         this.waiters.add(wakeUp);
       });
-      if (woken && !this.closed && !signal?.aborted && !this.model.offered) await new Promise<void>(resolve => clock.after(SETTLE_MS, resolve));
+      if (woken && !this.closed && !signal?.aborted) {
+        const offered = this.interp?.deliveryModel;
+        if (!offered || offered.kind !== 'open' || offered.offer.kind === 'none') {
+          await new Promise<void>(resolve => { clock.after(SETTLE_MS, () => resolve()); });
+        }
+      }
     }
     return {batch: undefined, notices: await this.takeNotices()};
   }
 
-  private async settle(msg: DeliveryMsg & {kind: 'ack' | 'release'}, action?: string): Promise<boolean> {
-    const before = this.options.state.snapshot();
-    const settled = (await this.apply(msg, {items: before})).kind === 'settled';
-    if (settled) {
-      // ack ran through exact ids; release frees the lease for redelivery.
-      if (msg.kind === 'release') await this.options.state.releaseDelivered(msg.batchId);
-      this.outstanding.delete(msg.batchId);
+  async ack(batchId: string): Promise<boolean> {
+    const interp = await this.interpOrNull();
+    if (!interp) return false;
+    const model = interp.deliveryModel;
+    if (model.kind !== 'open') return false;
+    const offered = model.offer.kind !== 'none' && model.offer.batch.batchId === batchId;
+    const handed = model.handedOff.some(batch => batch.batchId === batchId);
+    if (!offered && !handed) return false;
+    await interp.dispatchDelivery({type: 'batch.acked', batchId});
+    await this.syncDegraded(interp);
+    try {
+      this.options.state.syncMemFromStore();
+    } catch {
+      /* A broken store refuses reads; keep the mem mirror as is. */
     }
-    this.settledId = this.ordinals.get(msg.batchId) ?? 0;
-    this.observe(action);
-    return settled;
+    return true;
   }
 
-  async ack(batchId: BatchId): Promise<boolean> {
-    return this.settle({kind: 'ack', batchId}, 'ModAck');
+  async release(batchId: string): Promise<boolean> {
+    const interp = await this.interpOrNull();
+    if (!interp) return false;
+    const model = interp.deliveryModel;
+    if (model.kind !== 'open') return false;
+    const offered = model.offer.kind !== 'none' && model.offer.batch.batchId === batchId;
+    const handed = model.handedOff.some(batch => batch.batchId === batchId);
+    if (!offered && !handed) return false;
+    await interp.dispatchDelivery({type: 'batch.released', batchId});
+    await this.syncDegraded(interp);
+    try {
+      this.options.state.syncMemFromStore();
+    } catch {
+      /* A broken store refuses reads; keep the mem mirror as is. */
+    }
+    return true;
   }
 
-  async release(batchId: BatchId): Promise<boolean> {
-    return this.settle({kind: 'release', batchId});
-  }
-
-  /** read_events: takes the oldest batch now, skipping a batch already offered to the session. */
-  async drain(): Promise<{kind: 'batch'; batch: Batch} | {kind: 'empty'} | {kind: 'full'}> {
-    const batchId = this.options.newBatchId();
-    const before = this.options.state.snapshot();
-    const base = this.model.offered?.count ?? 0;
-    // Lease this drain's prefix window; offered items stay on their lease.
-    // The batch is built from the claimed items so a concurrent lease cannot
-    // slip already-taken items into the offer.
-    const want = batchPrefix(before.slice(base)).length;
-    let queued = before;
-    if (want > 0) {
-      const claimed = await this.options.state.claimForDelivery(batchId, want);
-      const offered = this.model.offered?.events ?? [];
-      queued = [...offered, ...this.options.state.leaseInbox(claimed)];
+  /** read_events: takes the oldest batch now. Destructive: the host receives
+   *  the events in the tool result, so the batch is acked inline. */
+  async drain(): Promise<{kind: 'batch'; batch: Batch} | {kind: 'empty'}> {
+    const view = await this.roundTrip('drain');
+    if (!view) return {kind: 'empty'};
+    const batch = this.internalize(view);
+    if (!batch) return {kind: 'empty'};
+    const interp = await this.interpOrNull();
+    if (interp) {
+      await interp.dispatchDelivery({type: 'batch.acked', batchId: view.batchId});
+      await this.syncDegraded(interp);
+      try {
+        this.options.state.syncMemFromStore();
+      } catch {
+        /* A broken store refuses reads; keep the mem mirror as is. */
+      }
     }
-    const reply = await this.apply({kind: 'drain', batchId, queued}, {items: queued, base});
-    if (reply.kind === 'batch') {
-      this.observe('ReadEvents');
-      return reply;
-    }
-    await this.options.state.releaseDelivered(batchId);
-    return reply.kind === 'full' ? {kind: 'full'} : {kind: 'empty'};
+    return {kind: 'batch', batch};
   }
 
   private async flushChannel() {
     const route = this.options.route;
     if (route.kind !== 'channel' || this.pushing || this.closed) return;
-    const batch = await this.offer('PushStart');
+    const batch = await this.offer();
     if (!batch) return;
     const servers = [...new Set(batch.events.map(item => item.server))].join(',');
     const watches = [...new Set(batch.events.map(item => item.watch))].join(',');
+    this.pushing = batch;
     try {
-      // Renew before the push so a slow channel write keeps the lease.
-      try { await this.options.state.renewDeliveryClaim(batch.batchId); } catch { /* best-effort */ }
       await route.push(batch.text, {batch_id: batch.batchId, count: String(batch.events.length), servers, watches});
       this.pushing = undefined;
       this.pushFailures = 0;
       this.retryAt = 0;
-      await this.settle({kind: 'ack', batchId: batch.batchId}, 'PushOk');
+      await this.ack(batch.batchId);
     } catch {
       this.pushing = undefined;
       this.pushFailures++;
       this.retryAt = this.options.clock.now() + Math.min(RETRY_CEILING_MS, RETRY_MS * 2 ** Math.min(this.pushFailures - 1, 5));
       this.cancelFlush?.();
       this.cancelFlush = undefined;
-      await this.settle({kind: 'release', batchId: batch.batchId});
+      await this.release(batch.batchId);
       this.scheduleFlush(0);
     }
   }
@@ -281,6 +370,9 @@ export class Delivery {
     this.closed = true;
     this.cancelFlush?.();
     this.cancelFlush = undefined;
+    this.interp?.close();
+    this.interp = null;
+    this.interpStore = null;
     for (const wake of this.waiters) wake();
     this.waiters.clear();
   }

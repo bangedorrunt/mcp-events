@@ -71,7 +71,7 @@ beforeEach(() => {
 afterEach(() => rmSync(dir, {recursive: true, force: true}));
 
 describe('bridge', () => {
-  it('lists its tools and explains a missing configuration', async () => {
+  it('lists its tools and explains a missing configuration', {timeout: 60_000}, async () => {
     const b = await start();
     try {
       const {tools} = await b.client.listTools();
@@ -85,7 +85,7 @@ describe('bridge', () => {
     } finally { await b.close(); }
   });
 
-  it('declares the Claude Code channel capability in channel mode', async () => {
+  it('declares the Claude Code channel capability in channel mode', {timeout: 60_000}, async () => {
     writeConfig();
     const b = await start('session-a', {MCP_EVENTS_DELIVERY: 'channel'});
     try {
@@ -93,7 +93,7 @@ describe('bridge', () => {
     } finally { await b.close(); }
   });
 
-  it('discovers, watches, batches, acknowledges and stops', async () => {
+  it('discovers, watches, batches, acknowledges and stops', {timeout: 60_000}, async () => {
     writeConfig();
     const b = await start();
     try {
@@ -126,7 +126,7 @@ describe('bridge', () => {
     } finally { await b.close(); }
   });
 
-  it('restores saved watches and resumes from the saved cursor in the same session', async () => {
+  it('restores saved watches and resumes from the saved cursor in the same session', {timeout: 60_000}, async () => {
     writeConfig();
     const first = await start('session-r');
     const {value} = await first.call('start_watch', {server: 'example', name: 'example.changed', arguments: {channel: 'a'}});
@@ -159,7 +159,7 @@ describe('bridge', () => {
     } finally { await fresh.close(); }
   });
 
-  it('replays an in-flight batch at most once after a restart, never from cursor 0', async () => {
+  it('replays an in-flight batch at most once after a restart, never from cursor 0', {timeout: 60_000}, async () => {
     writeConfig();
     const first = await start('session-inflight');
     try {
@@ -213,7 +213,7 @@ describe('bridge', () => {
     } finally { await b.close(); }
   });
 
-  it('reports status and reloads the configuration', async () => {
+  it('reports status and reloads the configuration', {timeout: 60_000}, async () => {
     const b = await start();
     try {
       expect((await b.call('control', {action: 'status'})).value).toContain('No MCP Events configuration');

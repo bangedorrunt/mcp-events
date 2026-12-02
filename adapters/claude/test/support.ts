@@ -1,5 +1,4 @@
 import type {InboxItem} from '../src/core/index.js';
-import {isBatchId, type BatchId} from '../src/delivery-core.js';
 import type {Clock} from '../src/delivery.js';
 
 export const event = (n: number, data: Record<string, unknown> = {value: n}): InboxItem => ({
@@ -10,15 +9,6 @@ export const event = (n: number, data: Record<string, unknown> = {value: n}): In
 export const status: InboxItem = {server: 's', watch: 'w', observation: {type: 'status', status: 'retrying'}};
 
 export const ids = (items: readonly InboxItem[]) => items.map(({observation}) => observation.type === 'event' ? observation.event.eventId : observation.type);
-
-export function batchIds(): () => BatchId {
-  let counter = 0;
-  return () => {
-    const id = `00000000-0000-4000-8000-${String(++counter).padStart(12, '0')}`;
-    if (!isBatchId(id)) throw new Error(`${id} is not a UUID`);
-    return id;
-  };
-}
 
 export const settle = () => new Promise<void>(resolve => setImmediate(resolve));
 
