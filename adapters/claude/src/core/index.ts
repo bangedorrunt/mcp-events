@@ -40,6 +40,7 @@ export {
   deliveryMode,
   failureDiagnostic,
   webhookDiagnostic,
+  selectDeliveryMode,
   type WebhookIdentity,
 } from '@mcp-events/core';
 

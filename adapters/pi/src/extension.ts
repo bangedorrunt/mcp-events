@@ -13,7 +13,7 @@ import {writeLoadMarkerV1} from '@mcp-events/core';
 import {MESSAGE_TYPE, OBSERVATION_EVENT, STATUS_MESSAGE_TYPE} from './pi-contract.js';
 import {renderEventMessage} from './message-renderer.js';
 import {watchDefinition, type WatchDefinition} from './watch-definitions.js';
-import {type EventDescriptor, canonical, normalizeTimestampOffset} from '@mcp-events/core';
+import {canonical, normalizeTimestampOffset, selectDeliveryMode} from '@mcp-events/core';
 import {SessionState} from './session-state.js';
 import type {WebhookReceiver} from '@mcp-events/core';
 import {EventsWire} from '@mcp-events/core';
@@ -34,12 +34,6 @@ type ActiveSession = {
 };
 
 class WatchRequestError extends Error {}
-function preferredMode(event: EventDescriptor, webhook: boolean): WatchOptions['mode'] {
-  if (event.delivery.includes('push')) return 'push';
-  if (event.delivery.includes('poll')) return 'poll';
-  if (webhook && event.delivery.includes('webhook')) return 'webhook';
-  throw new WatchRequestError('This event requires a configured webhook receiver.');
-}
 function watchLifetime(entry: SessionWatch, state: SessionState) {
   if (!entry.definition) return 'project default; session changes override it';
   const lifetime = state.mode === 'persistent' ? 'saved session; restores on reload or resume' : 'memory only; ends on reload, session change, or exit';
@@ -378,7 +372,7 @@ export default function mcpEvents(pi: ExtensionAPI) {
         if (session.closed) throw new WatchRequestError('Pi session changed');
         const descriptor = connected.client.list().find(event => event.name === input.name);
         if (!descriptor) throw new WatchRequestError('Event is not in the server catalog. Discover events first.');
-        const mode = input.mode ?? preferredMode(descriptor, Boolean(config.webhook));
+        const mode = selectDeliveryMode(descriptor.delivery, {webhookConfigured: Boolean(config.webhook)}, input.mode);
         if (mode === 'webhook' && !config.webhook) throw new WatchRequestError('Webhook delivery requires a configured receiver.');
         const options = {...input, mode};
         const existing = duplicate(options);

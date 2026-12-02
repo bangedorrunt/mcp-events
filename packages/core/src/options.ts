@@ -29,4 +29,13 @@ export const clientSettingsSchema = z.object({
   maxPollBytes: z.number().int().positive().default(256 * 1024),
   maxResponseBytes: z.number().int().positive().default(1024 * 1024),
   maxTrackedEventIds: z.number().int().positive().default(4096),
+  // Bounded restart replay (SEP-3415 gives maxAgeMs for exactly this): a watch
+  // resumed with a saved cursor replays from the cursor but no older than now
+  // minus resumeMaxAgeMs, and the server flags skipped backlog as truncated
+  // (which the client reports as one gap observation). Without a bound, a seat
+  // offline for a day replays an unbounded backlog until a byte/item cap
+  // throws mid-replay. 24 h covers any routine interruption (restarts,
+  // overnight) while keeping resume a catch-up, not a dump; pass maxAgeMs on
+  // the watch for a wider or narrower window.
+  resumeMaxAgeMs: z.number().int().nonnegative().default(24 * 60 * 60_000),
 });

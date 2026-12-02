@@ -6,7 +6,7 @@ import {existsSync, readFileSync} from 'node:fs';
 import {dirname, join, resolve} from 'node:path';
 import {
   createTransport, EventsClient, EventsClientError, EventsClientErrorCode, EventsWire, SessionState,
-  WebhookReceiver, type EventDescriptor, type EventsConfig, type Observation, type Watch, type WatchOptions,
+  WebhookReceiver, selectDeliveryMode, type EventsConfig, type Observation, type Watch, type WatchOptions,
 } from './core/index.js';
 import {readLocalConfig} from './config.js';
 import {canonical, eventTime} from './canonical.js';
@@ -69,13 +69,6 @@ function definitionOf({replaces, configuredId, maxEvents, maxAgeMs, ttlMs, expir
     ...(maxEvents === undefined ? {} : {maxEvents}), ...(maxAgeMs === undefined ? {} : {maxAgeMs}), ...(ttlMs === undefined ? {} : {ttlMs}),
     ...(expiresAt === undefined ? {} : {expiresAt}), ...(warning === undefined ? {} : {warning}),
   };
-}
-
-function preferredMode(event: EventDescriptor, webhook: boolean): DeliveryKind | undefined {
-  if (event.delivery.includes('push')) return 'push';
-  if (event.delivery.includes('poll')) return 'poll';
-  if (webhook && event.delivery.includes('webhook')) return 'webhook';
-  return undefined;
 }
 
 /**
@@ -479,8 +472,12 @@ export class WatchManager {
     if (this.closed) return refused('The event session has closed.');
     const descriptor = connected.value.client.list().find(event => event.name === input.name);
     if (!descriptor) return refused('Event is not in the server catalog. Discover events first.');
-    const mode = input.mode ?? preferredMode(descriptor, Boolean(this.config.webhook));
-    if (!mode) return refused('This event requires a configured webhook receiver.');
+    let mode: DeliveryKind;
+    try {
+      mode = selectDeliveryMode(descriptor.delivery, {webhookConfigured: Boolean(this.config.webhook)}, input.mode);
+    } catch (error) {
+      return refused(error instanceof Error ? error.message : 'No delivery mode fits this client.');
+    }
     if (mode === 'webhook' && !this.config.webhook) return refused('Webhook delivery requires a configured receiver.');
     const options = {...input, mode};
     const existing = this.duplicate(options);

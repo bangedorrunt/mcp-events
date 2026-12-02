@@ -88,6 +88,7 @@ export type ClientOptions = {
   maxPollBytes?: number;
   maxResponseBytes?: number;
   maxTrackedEventIds?: number;
+  resumeMaxAgeMs?: number;
 };
 const clientSchema = clientSettingsSchema.extend({webhookReceiver: z.custom<WebhookReceiverPort>(value => typeof value === 'object' && value !== null && typeof (value as any).start === 'function' && typeof (value as any).register === 'function' && typeof (value as any).close === 'function').optional()});
 type CatalogEntry = EventContract | {descriptor: EventDescriptor; error: EventsClientError; excluded?: boolean};
@@ -218,7 +219,10 @@ export class EventsClient {
     this.assertOpen();
     const parsed = watchOptionsSchema.safeParse(input);
     if (!parsed.success) throw new EventsClientError(ErrorCode.InvalidOptions, 'Invalid event watch options', {cause: parsed.error});
-    const options = parsed.data;
+    // Bounded resume: a saved cursor replays at most resumeMaxAgeMs back unless
+    // the watch sets its own maxAgeMs. Fresh watches (no cursor) stay unbounded.
+    const maxAgeMs = parsed.data.maxAgeMs ?? (parsed.data.cursor == null ? undefined : this.settings.resumeMaxAgeMs);
+    const options = {...parsed.data, maxAgeMs};
     if (catchUp) {
       const bounded = z.strictObject({until: z.number().int().min(0).max(8.64e15), maxPages: z.number().int().positive().max(100).optional(), maxMs: z.number().int().positive().max(5000).optional()}).safeParse(catchUp);
       if (!bounded.success || options.cursor === undefined || options.cursor === null) throw new EventsClientError(ErrorCode.InvalidOptions, 'Catch-up requires a saved cursor and bounded replay options');

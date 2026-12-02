@@ -13,8 +13,8 @@ import {
   EventsClientErrorCode,
   EventsWire,
   readConfig,
+  selectDeliveryMode,
   type DeliveryMode,
-  type EventDescriptor,
   type EventsConfig,
   type Observation,
   type PayloadMode,
@@ -119,13 +119,6 @@ const sha256 = (value: string) => createHash('sha256').update(value).digest('hex
 
 function compactObject<T extends Record<string, unknown>>(value: T): T {
   return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined)) as T;
-}
-
-function preferredMode(event: EventDescriptor, hasWebhook: boolean): DeliveryMode {
-  if (event.delivery.includes('push')) return 'push';
-  if (event.delivery.includes('poll')) return 'poll';
-  if (hasWebhook && event.delivery.includes('webhook')) return 'webhook';
-  throw new WatchRequestError('This event requires a configured webhook receiver.');
 }
 
 function canonicalExistingPath(path: string): string {
@@ -771,7 +764,7 @@ export class ConversationWatchManager {
           return;
         }
         try {
-          resolvedMode = preferredMode(desc, Boolean(this.config.webhook));
+          resolvedMode = selectDeliveryMode(desc.delivery, {webhookConfigured: Boolean(this.config.webhook)});
         } catch (error) {
           entry.failure = 'could not start';
           entry.diagnostic = error instanceof Error ? error.message : failureDiagnostic(error);
@@ -957,7 +950,7 @@ export class ConversationWatchManager {
       const descriptor = connected.client.list().find(event => event.name === input.name);
       if (!descriptor) throw new WatchRequestError('Event is not in the server catalog. Discover events first.');
 
-      const mode = input.mode ?? preferredMode(descriptor, Boolean(this.config.webhook));
+      const mode = selectDeliveryMode(descriptor.delivery, {webhookConfigured: Boolean(this.config.webhook)}, input.mode);
       if (mode === 'webhook' && !this.config.webhook) {
         throw new WatchRequestError('Webhook delivery requires a configured receiver.');
       }
