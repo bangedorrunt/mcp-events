@@ -151,6 +151,63 @@ describe('BridgeManager & ConversationWatchManager', () => {
     }
   });
 
+  it('a burst over a tiny inbox loses no events (retryable backoff, not drop)', async () => {
+    const cfgPath = join(dir, 'mcp-events.json');
+    writeStdioConfig(cfgPath);
+    const bridge = new BridgeManager({
+      dataDir: join(dir, 'data-burst'),
+      envConfig: cfgPath,
+      homeDir: join(dir, 'home'),
+      inboxLimits: {maxItems: 2},
+    });
+    const fill = (id: string) => ({
+      server: 'example',
+      watch: 'w1',
+      observation: {
+        type: 'event' as const,
+        event: {
+          eventId: id,
+          name: 'example.changed',
+          timestamp: new Date().toISOString(),
+          data: {channel: 'a'},
+          cursor: id,
+        },
+      },
+    });
+    try {
+      await bridge.registerSession('conv-burst', {resetContinuations: true});
+      await bridge.start('conv-burst', {server: 'example', name: 'example.changed', arguments: {channel: 'a'}});
+      const mgr = await bridge.requireManager('conv-burst');
+      // Fill the queue without draining so the burst hits a full inbox.
+      await mgr.state.accept(fill('burst-1'));
+      await mgr.state.accept(fill('burst-2'));
+      expect(mgr.state.size).toBe(2);
+      emitStdio('a', 101);
+      emitStdio('a', 102);
+      emitStdio('a', 103);
+      // Let the client poll at least once while the queue is still full: every
+      // overflow accept must fail here. Pre-fix the events were dropped with a
+      // notice; post-fix they back off and redeliver once there is room.
+      await new Promise(r => setTimeout(r, 3000));
+      const seen = new Set<string>();
+      const deadline = Date.now() + 15000;
+      while (seen.size < 5 && Date.now() < deadline) {
+        const batch = await mgr.delivery.drain(100);
+        if (batch) {
+          for (const item of batch.events) {
+            if (item.observation.type === 'event') seen.add(item.observation.event.eventId);
+          }
+          await mgr.delivery.ack(batch.batchId);
+        } else {
+          await new Promise(r => setTimeout(r, 50));
+        }
+      }
+      expect([...seen].sort()).toEqual(['burst-1', 'burst-2', 'evt-1', 'evt-2', 'evt-3']);
+    } finally {
+      await bridge.close();
+    }
+  });
+
   it('ignores seats with malformed store files instead of crashing adoption', async () => {
     const NUL = String.fromCharCode(0);
     const cfgPath = join(dir, 'mcp-events.json');

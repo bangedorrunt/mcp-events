@@ -9,11 +9,13 @@ import {z} from 'zod';
 import {
   createReceiver,
   createTransport,
+  ConsumerError,
   EventsClient,
   EventsClientError,
   EventsClientErrorCode,
   EventsWire,
   readConfig,
+  retryable,
   selectDeliveryMode,
   statePaths,
   storeDirForSeat,
@@ -53,6 +55,8 @@ export type ConversationManagerOptions = {
   protectedStateBases?: ReadonlySet<string>;
   log?: (text: string) => void;
   onChange?: () => void;
+  /** Inbox bounds override (tests use a tiny queue to force burst overflow). */
+  inboxLimits?: {maxItems?: number; maxBytes?: number};
 };
 
 export type StatusSnapshot = {
@@ -224,7 +228,7 @@ export class ConversationWatchManager {
     }
       this.adoptPriorSeat(directory, this.stateDir, options.protectedStateBases ?? new Set<string>());
     this.state = new SessionState(this.stateDir, {
-      inbox: INBOX_LIMITS,
+      inbox: {...INBOX_LIMITS, ...options.inboxLimits},
       onWarning: warning => {
         this.delivery?.notice(`${warning.message} Event state: ${this.stateDir}`);
         this.options.onChange?.();
@@ -770,6 +774,11 @@ export class ConversationWatchManager {
           if (observation.type === 'event') entry.sourceDiagnostic = undefined;
           this.delivery.schedule();
         } catch (error) {
+          // A retryable store refusal (full inbox) must not drop the event:
+          // rethrow so the client backs off and the observation redelivers.
+          if (retryable(error)) {
+            throw new ConsumerError('MCP Events inbox is full; backing off delivery', {retryable: true, cause: error});
+          }
           this.report(`MCP Events could not save an event for watch "${configured.id}". ${failureDiagnostic(error)}`);
         }
       })();
@@ -1275,6 +1284,8 @@ export type BridgeManagerOptions = {
   homeDir?: string;
   relayDeferCooldownMs?: number;
   log?: (text: string) => void;
+  /** Inbox bounds override, threaded to each conversation (tests only). */
+  inboxLimits?: {maxItems?: number; maxBytes?: number};
 };
 
 type ConversationRecord = {
@@ -1383,6 +1394,7 @@ export class BridgeManager {
         protectedStateBases,
         log: this.options.log,
         onChange: () => this.notifyChange(),
+        inboxLimits: this.options.inboxLimits,
       });
     } catch (error) {
       record.failure = `MCP Events could not start. ${failureDiagnostic(error)} Config: ${resolved.path}`;
