@@ -2,6 +2,7 @@ import {existsSync, readdirSync, readFileSync, statSync} from 'node:fs';
 import {join} from 'node:path';
 import type { AdapterId, CursorsFileV1, MigrationFileV1, PendingFileV1, PendingItemV1, SeenFileV1, WatchRecordV1, WatchesFileV1, WebhooksFileV1 } from '../state/types.js';
 import {readJsonFile, statePaths, writeJsonFileAtomic, ensureStateDir} from '../state/fs.js';
+import {scopedEventPendingId, scopedGapPendingId} from '../state/store.js';
 import {acquireStateLock} from '../state/lock.js';
 import {createSeenSet} from '../state/seen.js';
 import type { LegacyReader, LegacyStateSnapshot, MigrationResult } from './types.js';
@@ -92,12 +93,15 @@ function normalizePending(raw: unknown): PendingFileV1 | undefined {
     if (!o) continue;
     const obs = asObj(o.observation);
     if (!obs) continue;
+    // Pending ids are re-scoped by watchKey on migration: legacy bare ids
+    // cannot disambiguate two watches holding the same event id.
+    const watchKey = asString(o.watch) ?? asString(o.watchKey) ?? 'unknown';
     if (obs.type === 'event') {
       const ev = asObj(obs.event);
       if (!ev || typeof ev.eventId !== 'string') continue;
       items.push({
-        id: asString(o.id) ?? `event:${ev.eventId}`,
-        watchKey: asString(o.watch) ?? asString(o.watchKey) ?? 'unknown',
+        id: scopedEventPendingId(watchKey, ev.eventId),
+        watchKey,
         observation: {type: 'event', event: {
           eventId: ev.eventId,
           name: asString(ev.name) ?? 'unknown',
@@ -110,8 +114,8 @@ function normalizePending(raw: unknown): PendingFileV1 | undefined {
     } else if (obs.type === 'gap') {
       const cursor = obs.cursor === null || typeof obs.cursor === 'string' ? obs.cursor : null;
       items.push({
-        id: asString(o.id) ?? `gap:${cursor ?? 'none'}`,
-        watchKey: asString(o.watch) ?? asString(o.watchKey) ?? 'unknown',
+        id: scopedGapPendingId(watchKey, cursor),
+        watchKey,
         observation: {type: 'gap', cursor},
         enqueuedAt: asString(o.enqueuedAt) ?? new Date(0).toISOString(),
       });
@@ -265,7 +269,8 @@ function scoreAgySet(stateDir: string, baseName: string): AgySet | null {
         if (!o || !obs) continue;
         if (obs.type === 'event') {
           const ev = asObj(obs.event); if (!ev || typeof ev.eventId !== 'string') continue;
-          items.push({id: `event:${ev.eventId}`, watchKey: asString(o.watch) ?? 'unknown', observation: {type:'event', event:{eventId:ev.eventId, name: asString(ev.name)??'unknown', timestamp: asString(ev.timestamp)??new Date(0).toISOString(), data:(asObj(ev.data)??{}) as any, ...(ev.cursor===null||typeof ev.cursor==='string'?{cursor:ev.cursor}:{})}}, enqueuedAt: new Date(0).toISOString()});
+          const wk = asString(o.watch) ?? 'unknown';
+          items.push({id: scopedEventPendingId(wk, ev.eventId), watchKey: wk, observation: {type:'event', event:{eventId:ev.eventId, name: asString(ev.name)??'unknown', timestamp: asString(ev.timestamp)??new Date(0).toISOString(), data:(asObj(ev.data)??{}) as any, ...(ev.cursor===null||typeof ev.cursor==='string'?{cursor:ev.cursor}:{})}}, enqueuedAt: new Date(0).toISOString()});
         }
       }
       if (items.length) { pending = {v:1, items}; files.push(inboxName); }
@@ -360,10 +365,10 @@ export function readOpencodeLegacy(stateDir: string): LegacyStateSnapshot | unde
         if (!o || !obs) continue;
         if (obs.type === 'event') {
           const ev = asObj(obs.event); if (!ev || typeof ev.eventId !== 'string') continue;
-          items.push({id: asString(o.id) ?? `event:${ev.eventId}`, watchKey, observation:{type:'event', event:{eventId:ev.eventId, name: asString(ev.name)??'unknown', timestamp: asString(ev.timestamp)??new Date(0).toISOString(), data:(asObj(ev.data)??{}) as any, ...(ev.cursor===null||typeof ev.cursor==='string'?{cursor:ev.cursor}:{})}}, enqueuedAt: new Date(0).toISOString()});
+          items.push({id: scopedEventPendingId(watchKey, ev.eventId), watchKey, observation:{type:'event', event:{eventId:ev.eventId, name: asString(ev.name)??'unknown', timestamp: asString(ev.timestamp)??new Date(0).toISOString(), data:(asObj(ev.data)??{}) as any, ...(ev.cursor===null||typeof ev.cursor==='string'?{cursor:ev.cursor}:{})}}, enqueuedAt: new Date(0).toISOString()});
         } else if (obs.type === 'gap') {
           const cursor = obs.cursor === null || typeof obs.cursor === 'string' ? obs.cursor : null;
-          items.push({id: asString(o.id) ?? `gap:${cursor ?? 'none'}`, watchKey, observation:{type:'gap', cursor}, enqueuedAt: new Date(0).toISOString()});
+          items.push({id: scopedGapPendingId(watchKey, cursor), watchKey, observation:{type:'gap', cursor}, enqueuedAt: new Date(0).toISOString()});
         }
       }
     }

@@ -37,8 +37,8 @@ export interface StateStore {
   getCursor(watchKey: string): string | null;
   setCursor(watchKey: string, cursor: string | null): Promise<void>;
   retainCursors(watchKeys: Iterable<string>): Promise<void>;
-  hasDelivered(eventId: string): boolean;
-  markDelivered(eventId: string): Promise<void>;
+  hasDelivered(eventId: string, watchKey?: string): boolean;
+  markDelivered(eventId: string, watchKey?: string): Promise<void>;
   storeBeforeAck(input: StoreBeforeAckInput): Promise<StoreBeforeAckResult>;
   claimPending(options: {owner: string; max: number; ceilingMs?: number; watchKey?: string}): Promise<PendingItemV1[]>;
   renewClaim(owner: string): Promise<void>;
@@ -50,6 +50,38 @@ export interface StateStore {
 }
 
 function nowIso(now: () => Date) { return now().toISOString(); }
+
+/**
+ * Dedupe key scoping an event id to one subscription (SEP-3415: dedupe is
+ * per-subscription, so two watches/servers reusing "1", "2" must each deliver).
+ * JSON-pair form is unambiguous for arbitrary watch/event strings and never
+ * collides with a bare legacy event id in practice.
+ */
+export function scopedEventSeenKey(watchKey: string, eventId: string): string {
+  return JSON.stringify([watchKey, eventId]);
+}
+
+/** Pending item id for an event observation, unique per (watch, event). */
+export function scopedEventPendingId(watchKey: string, eventId: string): string {
+  return `event:${scopedEventSeenKey(watchKey, eventId)}`;
+}
+
+/** Pending item id for a gap observation, unique per (watch, cursor). */
+export function scopedGapPendingId(watchKey: string, cursor: string | null): string {
+  return `gap:${JSON.stringify([watchKey, cursor])}`;
+}
+
+/** True when a seen id (bare legacy or scoped) was recorded for eventId on any watch. */
+function seenMatchesEventId(id: string, eventId: string): boolean {
+  if (id === eventId) return true;
+  if (id.length > eventId.length + 4 && id.startsWith('["')) {
+    try {
+      const pair: unknown = JSON.parse(id);
+      return Array.isArray(pair) && pair.length === 2 && pair[1] === eventId;
+    } catch { return false; }
+  }
+  return false;
+}
 
 function asLayout(raw: unknown): LayoutV1 {
   const o = raw as any;
@@ -265,11 +297,20 @@ class StateStoreImpl implements StateStore {
     });
   }
 
-  hasDelivered(eventId: string): boolean { return this.seen.has(eventId); }
-  async markDelivered(eventId: string): Promise<void> {
+  hasDelivered(eventId: string, watchKey?: string): boolean {
+    if (watchKey !== undefined) {
+      // Scoped check, with legacy fallback: a bare id recorded before the
+      // cutover suppresses the replay for any watch until it ages out.
+      return this.seen.has(scopedEventSeenKey(watchKey, eventId)) || this.seen.has(eventId);
+    }
+    if (this.seen.has(eventId)) return true;
+    return this.seen.ids().some(id => seenMatchesEventId(id, eventId));
+  }
+  async markDelivered(eventId: string, watchKey?: string): Promise<void> {
     await this.withLock(() => {
       this.reloadCheckpointsLocked();
-      this.seen.mark(eventId);
+      // Unscoped marks stay bare (legacy form): conservative, suppresses all watches.
+      this.seen.mark(watchKey === undefined ? eventId : scopedEventSeenKey(watchKey, eventId));
       this.writeSeen();
     });
   }
@@ -310,13 +351,13 @@ class StateStoreImpl implements StateStore {
       this.reloadCheckpointsLocked();
       this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
       this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
-      if (input.seenEventId && this.seen.has(input.seenEventId)) {
+      if (input.seenEventId && this.hasDelivered(input.seenEventId, input.watchKey)) {
         return {accepted: false, duplicate: true};
       }
       const itemId = input.observation.type === 'event'
-        ? `event:${input.observation.event.eventId}`
+        ? scopedEventPendingId(input.watchKey, input.observation.event.eventId)
         : input.observation.type === 'gap'
-          ? `gap:${input.observation.cursor ?? 'none'}`
+          ? scopedGapPendingId(input.watchKey, input.observation.cursor)
           : `obs:${randomUUID()}`;
       if (this.pending.items.some(i => i.id === itemId)) {
         return {accepted: false, duplicate: true, itemId};
@@ -332,8 +373,9 @@ class StateStoreImpl implements StateStore {
       const nextItems = [...this.pending.items, item];
       if (nextItems.length > this.limits.maxPendingItems) throw new Error(`LimitExceeded: maxPendingItems ${this.limits.maxPendingItems}`);
       if (pendingSizeBytes(nextItems) > this.limits.maxPendingBytes) throw new Error(`LimitExceeded: maxPendingBytes ${this.limits.maxPendingBytes}`);
-      // Store-before-ack: persist seen+pending before cursor advance/ack
-      if (input.seenEventId) this.seen.mark(input.seenEventId);
+      // Store-before-ack: persist seen+pending before cursor advance/ack.
+      // Seen is scoped per subscription; legacy bare ids are never written here.
+      if (input.seenEventId) this.seen.mark(scopedEventSeenKey(input.watchKey, input.seenEventId));
       this.pending = {v: 1, items: nextItems, nextSeq: this.nextSeq, ...(this.pending.inflight ? {inflight: this.pending.inflight} : {})};
       this.writePending();
       this.writeSeen();

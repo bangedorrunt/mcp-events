@@ -59,11 +59,11 @@ export function defineConformance(shim: ConformanceShim) {
           observation: event('e1', 'c1'),
           cursor: 'c1',
         });
-        expect(r).toEqual({accepted: true, duplicate: false, itemId: 'event:e1'});
+        expect(r).toEqual({accepted: true, duplicate: false, itemId: 'event:["w1","e1"]'});
 
         const paths = statePaths(dir);
-        expect(JSON.parse(readFileSync(paths.seen, 'utf8')).ids).toContain('e1');
-        expect(JSON.parse(readFileSync(paths.pending, 'utf8')).items.map((i: any) => i.id)).toEqual(['event:e1']);
+        expect(JSON.parse(readFileSync(paths.seen, 'utf8')).ids).toContain('["w1","e1"]');
+        expect(JSON.parse(readFileSync(paths.pending, 'utf8')).items.map((i: any) => i.id)).toEqual(['event:["w1","e1"]']);
         const cur = JSON.parse(readFileSync(paths.cursors, 'utf8')).cursors[watchKey];
         expect(cur === 'c1' || cur?.cursor === 'c1').toBe(true);
       });
@@ -75,7 +75,7 @@ export function defineConformance(shim: ConformanceShim) {
         const store = openStateStore({stateDir: dir, adapter: shim.adapter});
         await store.initialize();
         await store.storeBeforeAck({watchKey, seenEventId: 'e1', observation: event('e1', 'c1'), cursor: 'c1'});
-        await store.acknowledgePending(['event:e1']);
+        await store.acknowledgePending(['event:["w1","e1"]']);
 
         const restarted = openStateStore({stateDir: dir, adapter: shim.adapter});
         await restarted.initialize();
@@ -94,14 +94,14 @@ export function defineConformance(shim: ConformanceShim) {
 
         const restarted = openStateStore({stateDir: dir, adapter: shim.adapter});
         await restarted.initialize();
-        const pending = restarted.readPending().items.filter(i => i.id === 'event:e1');
+        const pending = restarted.readPending().items.filter(i => i.id === 'event:["w1","e1"]');
         expect(pending).toHaveLength(1);
-        await restarted.acknowledgePending(['event:e1']);
-        expect(restarted.readPending().items.filter(i => i.id === 'event:e1')).toHaveLength(0);
+        await restarted.acknowledgePending(['event:["w1","e1"]']);
+        expect(restarted.readPending().items.filter(i => i.id === 'event:["w1","e1"]')).toHaveLength(0);
 
         const dup = await restarted.storeBeforeAck({watchKey, seenEventId: 'e1', observation: event('e1', 'c1'), cursor: 'c1'});
         expect(dup.duplicate).toBe(true);
-        expect(restarted.readPending().items.filter(i => i.id === 'event:e1')).toHaveLength(0);
+        expect(restarted.readPending().items.filter(i => i.id === 'event:["w1","e1"]')).toHaveLength(0);
       });
     });
 
@@ -117,9 +117,9 @@ export function defineConformance(shim: ConformanceShim) {
         await restarted.initialize();
         expect(restarted.hasDelivered('e1')).toBe(true);
         expect(restarted.getCursor(watchKey)).toBe('c1');
-        expect(restarted.readPending().items.map(i => i.id)).toEqual(['event:e1']);
+        expect(restarted.readPending().items.map(i => i.id)).toEqual(['event:["w1","e1"]']);
 
-        await restarted.acknowledgePending(['event:e1']);
+        await restarted.acknowledgePending(['event:["w1","e1"]']);
         expect(restarted.readPending().items).toEqual([]);
       });
     });

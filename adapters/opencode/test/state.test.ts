@@ -72,10 +72,10 @@ describe("WatchStore (core-backed)", () => {
       const first = await store.beginBatch()
       await store.accept(event("evt-2"))
       expect((await store.beginBatch())?.id).toBe(first?.id)
-      expect(first?.items.map((item) => item.id)).toEqual(["event:evt-1"])
+      expect(first?.items.map((item) => item.id)).toEqual(['event:["watch-a","evt-1"]'])
       await store.acknowledgeBatch(first!.id)
       const second = await store.beginBatch()
-      expect(second?.items.map((item) => item.id)).toEqual(["event:evt-2"])
+      expect(second?.items.map((item) => item.id)).toEqual(['event:["watch-a","evt-2"]'])
       expect(second?.id).not.toBe(first?.id)
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })

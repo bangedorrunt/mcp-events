@@ -117,13 +117,14 @@ describe('StateStore', () => {
       observation: {type: 'event', event: {eventId: 'e1', name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}},
       cursor: 'c1',
     });
-    expect(r1).toEqual({accepted: true, duplicate: false, itemId: 'event:e1'});
+    expect(r1).toEqual({accepted: true, duplicate: false, itemId: 'event:["w1","e1"]'});
     // persisted on disk
     const paths = statePaths(dir);
     const seen = JSON.parse(readFileSync(paths.seen, 'utf8'));
-    expect(seen.ids).toContain('e1');
+    expect(seen.ids).toContain('["w1","e1"]');
+    expect(seen.ids).not.toContain('e1');
     const pending = JSON.parse(readFileSync(paths.pending, 'utf8'));
-    expect(pending.items[0].id).toBe('event:e1');
+    expect(pending.items[0].id).toBe('event:["w1","e1"]');
     const cursors = JSON.parse(readFileSync(paths.cursors, 'utf8'));
     expect(cursors.cursors.w1.cursor).toBe('c1');
     expect(typeof cursors.cursors.w1.seq).toBe('number');
@@ -151,7 +152,7 @@ describe('StateStore', () => {
     await store2.initialize();
     expect(store2.hasDelivered('e1')).toBe(true);
     expect(store2.getCursor('w1')).toBe('c1');
-    expect(store2.readPending().items.map(i => i.id)).toEqual(['event:e1']);
+    expect(store2.readPending().items.map(i => i.id)).toEqual(['event:["w1","e1"]']);
     // replay same event => duplicate
     const r = await store2.storeBeforeAck({
       watchKey: 'w1', seenEventId: 'e1', cursor: 'c1',
@@ -183,7 +184,7 @@ describe('StateStore', () => {
     const final = openStateStore({stateDir: dir, adapter: 'agy'});
     await final.initialize();
     expect(final.hasDelivered('e1')).toBe(true);
-    expect(final.readPending().items.filter(i => i.id === 'event:e1')).toHaveLength(1);
+    expect(final.readPending().items.filter(i => i.id === 'event:["w1","e1"]')).toHaveLength(1);
   });
 
   it('crash between seen and cursor writes: restart+ack gives cursor == item.cursor', async () => {
@@ -194,7 +195,7 @@ describe('StateStore', () => {
     const paths = statePaths(dir);
     writeFileSync(paths.seen, JSON.stringify({v:1,max:8192,ids:['e1']})+'\n');
     writeFileSync(paths.pending, JSON.stringify({v:1,nextSeq:1,items:[{
-      id:'event:e1', watchKey:'w1',
+      id:'event:["w1","e1"]', watchKey:'w1',
       observation:{type:'event',event:{eventId:'e1',name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}},
       enqueuedAt:'2026-01-01T00:00:00Z', seq:0, cursor:'c1'
     }]})+'\n');
@@ -202,7 +203,7 @@ describe('StateStore', () => {
     const restarted = openStateStore({stateDir: dir, adapter: 'pi'});
     await restarted.initialize();
     expect(restarted.getCursor('w1')).toBe('c1');
-    await restarted.acknowledgePending(['event:e1']);
+    await restarted.acknowledgePending(['event:["w1","e1"]']);
     expect(restarted.getCursor('w1')).toBe('c1');
   });
 
@@ -220,9 +221,9 @@ describe('StateStore', () => {
     });
     expect(store.getCursor('w1')).toBe('c2');
     // ack older first (out of order) - should not move cursor back
-    await store.acknowledgePending(['event:e1']);
+    await store.acknowledgePending(['event:["w1","e1"]']);
     expect(store.getCursor('w1')).toBe('c2');
-    await store.acknowledgePending(['event:e2']);
+    await store.acknowledgePending(['event:["w1","e2"]']);
     expect(store.getCursor('w1')).toBe('c2');
   });
 
@@ -234,20 +235,20 @@ describe('StateStore', () => {
     // crash window: seen+pending persisted, cursor writes lagged (cursors still at seq0/c1)
     writeFileSync(paths.seen, JSON.stringify({v:1,max:8192,ids:['e1','e2','e3']})+'\n');
     writeFileSync(paths.pending, JSON.stringify({v:1,nextSeq:3,items:[
-      {id:'event:e1',watchKey:'w1',seq:0,cursor:'c1',observation:{type:'event',event:{eventId:'e1',name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}},enqueuedAt:'2026-01-01T00:00:00Z'},
-      {id:'event:e2',watchKey:'w1',seq:1,cursor:'c2',observation:{type:'event',event:{eventId:'e2',name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}},enqueuedAt:'2026-01-01T00:00:00Z'},
-      {id:'event:e3',watchKey:'w1',seq:2,cursor:'c3',observation:{type:'event',event:{eventId:'e3',name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}},enqueuedAt:'2026-01-01T00:00:00Z'},
+      {id:'event:["w1","e1"]',watchKey:'w1',seq:0,cursor:'c1',observation:{type:'event',event:{eventId:'e1',name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}},enqueuedAt:'2026-01-01T00:00:00Z'},
+      {id:'event:["w1","e2"]',watchKey:'w1',seq:1,cursor:'c2',observation:{type:'event',event:{eventId:'e2',name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}},enqueuedAt:'2026-01-01T00:00:00Z'},
+      {id:'event:["w1","e3"]',watchKey:'w1',seq:2,cursor:'c3',observation:{type:'event',event:{eventId:'e3',name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}},enqueuedAt:'2026-01-01T00:00:00Z'},
     ]})+'\n');
     writeFileSync(paths.cursors, JSON.stringify({v:1,cursors:{w1:{cursor:'c1',seq:0}}})+'\n');
     const restarted = openStateStore({stateDir: dir, adapter: 'pi'});
     await restarted.initialize();
     expect(restarted.getCursor('w1')).toBe('c3');
     // ack out of order: middle, last, first
-    await restarted.acknowledgePending(['event:e2']);
+    await restarted.acknowledgePending(['event:["w1","e2"]']);
     expect(restarted.getCursor('w1')).toBe('c3');
-    await restarted.acknowledgePending(['event:e3']);
+    await restarted.acknowledgePending(['event:["w1","e3"]']);
     expect(restarted.getCursor('w1')).toBe('c3');
-    await restarted.acknowledgePending(['event:e1']);
+    await restarted.acknowledgePending(['event:["w1","e1"]']);
     expect(restarted.getCursor('w1')).toBe('c3');
   });
 
@@ -307,12 +308,12 @@ describe('StateStore', () => {
     const paths = statePaths(dir);
     // simulate dead owner claim
     const pending = JSON.parse(readFileSync(paths.pending, 'utf8'));
-    pending.inflight = {id:'claim-dead', owner:'dead', pid:99999999, itemIds:['event:e1'], claimedAt:new Date(Date.now()-60_000).toISOString()};
+    pending.inflight = {id:'claim-dead', owner:'dead', pid:99999999, itemIds:['event:["w1","e1"]'], claimedAt:new Date(Date.now()-60_000).toISOString()};
     writeFileSync(paths.pending, JSON.stringify(pending)+'\n');
     const restarted = openStateStore({stateDir: dir, adapter: 'pi'});
     await restarted.initialize();
     const claimed = await restarted.claimPending({owner:'live', max:10, ceilingMs:30_000});
-    expect(claimed.map(i => i.id)).toEqual(['event:e1']);
+    expect(claimed.map(i => i.id)).toEqual(['event:["w1","e1"]']);
   });
 
   it('three claimers in turn: no item returned twice while owner lives', async () => {
@@ -339,7 +340,7 @@ describe('StateStore', () => {
     await store.initialize();
     await store.storeBeforeAck({watchKey:'w1',seenEventId:'e1',cursor:'c1',observation:{type:'event',event:{eventId:'e1',name:'n',timestamp:'2026-01-01T00:00:00Z',data:{}}}});
     const claimed = await store.claimPending({owner:'A', max:1, ceilingMs:10*60_000});
-    expect(claimed.map(i=>i.id)).toEqual(['event:e1']);
+    expect(claimed.map(i=>i.id)).toEqual(['event:["w1","e1"]']);
     // age it past ceiling but pid still alive
     const paths = statePaths(dir);
     const pending = JSON.parse(readFileSync(paths.pending, 'utf8'));
@@ -404,7 +405,7 @@ describe('corrupt checkpoints fail loudly and stay byte-identical', () => {
           }),
           () => store.claimPending({owner: 'A', max: 1}),
           () => store.renewClaim('A'),
-          () => store.acknowledgePending(['event:e1']),
+          () => store.acknowledgePending(['event:["w1","e1"]']),
           () => store.reloadCheckpoints(),
           () => store.retainCursors(['w1']),
           () => store.flushCheckpoints(),
@@ -416,4 +417,68 @@ describe('corrupt checkpoints fail loudly and stay byte-identical', () => {
       });
     }
   }
+});
+
+describe('per-subscription eventId dedupe (bd-k6cfk item 1)', () => {
+  const evt = (eventId: string) => ({type: 'event' as const, event: {eventId, name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}});
+
+  it('two watches with the same eventId both deliver', async () => {
+    const dir = tempDir();
+    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    await store.initialize();
+    const mk = (watchKey: string) => store.storeBeforeAck({watchKey, seenEventId: 'e1', cursor: 'c1', observation: evt('e1')});
+    const r1 = await mk('w1');
+    const r2 = await mk('w2');
+    expect(r1).toEqual({accepted: true, duplicate: false, itemId: 'event:["w1","e1"]'});
+    expect(r2).toEqual({accepted: true, duplicate: false, itemId: 'event:["w2","e1"]'});
+    expect(store.readPending().items).toHaveLength(2);
+  });
+
+  it('two servers reusing event numbers both deliver', async () => {
+    const dir = tempDir();
+    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    await store.initialize();
+    for (const n of ['1', '2']) {
+      for (const w of ['srv-a', 'srv-b']) {
+        const r = await store.storeBeforeAck({watchKey: w, seenEventId: n, cursor: `c-${w}-${n}`, observation: evt(n)});
+        expect(r.accepted).toBe(true);
+      }
+    }
+    expect(store.readPending().items).toHaveLength(4);
+    expect(store.getCursor('srv-a')).toBe('c-srv-a-2');
+    expect(store.getCursor('srv-b')).toBe('c-srv-b-2');
+  });
+
+  it('same watch replaying the same eventId is still deduped', async () => {
+    const dir = tempDir();
+    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    await store.initialize();
+    const first = await store.storeBeforeAck({watchKey: 'w1', seenEventId: 'e1', cursor: 'c1', observation: evt('e1')});
+    expect(first.accepted).toBe(true);
+    const replay = await store.storeBeforeAck({watchKey: 'w1', seenEventId: 'e1', cursor: 'c1', observation: evt('e1')});
+    expect(replay).toEqual({accepted: false, duplicate: true});
+    expect(store.readPending().items).toHaveLength(1);
+    expect(store.hasDelivered('e1', 'w1')).toBe(true);
+    expect(store.hasDelivered('e1', 'w-other')).toBe(false);
+  });
+
+  it('legacy bare seen id still suppresses a replay after upgrade, and scoped marks stay scoped', async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, 'seen.json'), JSON.stringify({v: 1, max: 8192, ids: ['e-old']}) + '\n');
+    const store = openStateStore({stateDir: dir, adapter: 'pi'});
+    await store.initialize();
+    expect(store.hasDelivered('e-old')).toBe(true);
+    expect(store.hasDelivered('e-old', 'w1')).toBe(true);
+    const r = await store.storeBeforeAck({watchKey: 'w1', seenEventId: 'e-old', cursor: 'c9', observation: evt('e-old')});
+    expect(r).toEqual({accepted: false, duplicate: true});
+    expect(store.readPending().items).toHaveLength(0);
+    // Write only scoped keys from now on: bare queries still match, other watches do not.
+    await store.markDelivered('e-new', 'w1');
+    expect(store.hasDelivered('e-new', 'w1')).toBe(true);
+    expect(store.hasDelivered('e-new', 'w9')).toBe(false);
+    expect(store.hasDelivered('e-new')).toBe(true);
+    const raw = JSON.parse(readFileSync(statePaths(dir).seen, 'utf8'));
+    expect(raw.ids).toContain('["w1","e-new"]');
+    expect(raw.ids).not.toContain('e-new');
+  });
 });

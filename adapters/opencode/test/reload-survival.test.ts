@@ -198,9 +198,9 @@ describe("reload survival", () => {
         expect(first.cursor).toBe("c-5")
         expect(second.cursor).toBe("c-6")
         expect(first.seen).toContain("evt-carry")
-        expect(first.seen).toContain("evt-5")
+        expect(first.seen).toContain('["mail-a","evt-5"]')
         expect(second.seen).toContain("evt-carry")
-        expect(second.seen).toContain("evt-6")
+        expect(second.seen).toContain('["mail-b","evt-6"]')
       } finally {
         await lastCleanup!()
       }

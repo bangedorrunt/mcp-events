@@ -21,7 +21,7 @@ describe('legacy migration readers', () => {
     expect(snap?.seen?.ids).toEqual(['e1','e2']);
     expect(snap?.cursors?.cursors.wk1?.cursor).toBe('c100');
     expect(snap?.watches?.watches[0].id).toBe('w1');
-    expect(snap?.pending?.items[0].id).toBe('event:e3');
+    expect(snap?.pending?.items[0].id).toBe('event:["w1","e3"]');
   });
 
   it('reads claude legacy without deliveredIds as seenIncomplete', () => {
@@ -58,7 +58,7 @@ describe('legacy migration readers', () => {
     expect(snap?.seenIncomplete).toBe(false);
     expect(snap?.cursors?.cursors['abc123']?.cursor).toBe('c9');
     expect(snap?.seen?.ids).toEqual(['e1']);
-    expect(snap?.pending?.items[0].id).toBe('event:e1');
+    expect(snap?.pending?.items[0].id).toBe('event:["abc123","e1"]');
     expect(snap?.watches?.watches[0].id).toBe('ow1');
   });
 });
@@ -99,7 +99,7 @@ describe('migrateLegacyState', () => {
     await store.initialize();
     expect(store.hasDelivered('e-op-1')).toBe(true);
     expect(store.getCursor('abc123')).toBe('cur-9');
-    expect(store.readPending().items[0]?.id).toBe('event:e-op-1');
+    expect(store.readPending().items[0]?.id).toBe('event:["abc123","e-op-1"]');
   });
 
   it('migrates agy legacy fixtures (cursors+watches+webhooks)', async () => {
@@ -241,7 +241,7 @@ describe('agy lone legacy inbox', () => {
     const store = openStateStore({stateDir: dir, adapter: 'agy'});
     await store.initialize();
     const ids = store.readPending().items.map(i => i.id).sort();
-    expect(ids).toEqual(['event:e-lone-1', 'event:e-lone-2']);
+    expect(ids).toEqual(['event:["w1","e-lone-1"]', 'event:["w1","e-lone-2"]']);
     // No cursor to rewind: fresh store has no cursor for the watch.
     expect(store.getCursor('w1')).toBe(null);
   });

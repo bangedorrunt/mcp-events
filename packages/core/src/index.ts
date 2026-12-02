@@ -36,7 +36,7 @@ export { acquireStateLock, withStateLock } from "./state/lock.js";
 export type { SeenSet } from "./state/seen.js";
 export { createSeenSet, parseSeenFile } from "./state/seen.js";
 export type { OpenStateStoreOptions, StateStore } from "./state/store.js";
-export { openStateStore } from "./state/store.js";
+export { openStateStore, scopedEventSeenKey, scopedEventPendingId, scopedGapPendingId } from "./state/store.js";
 export type { LegacyReader, LegacyStateSnapshot, MigrationResult } from "./compat/types.js";
 export type { MigrateOptions } from "./compat/migrate.js";
 export {
@@ -50,6 +50,7 @@ export {
 
 // Non-state core (ported from pi-mcp-events fork, stronger pieces from agy/opencode where noted)
 export { EventsClient, type ClientOptions, type CatchUpOptions, type WatchOptions, type Watch, type WatchStatus as ClientWatchStatus, type Observation } from "./client.js";
+export { selectDeliveryMode, type ModeCapabilities } from "./mode.js";
 export { EventsClientError, EventsClientErrorCode, limitExceeded } from "./errors.js";
 export { createHttpTransport, EventsWire, nameHeader } from "./wire.js";
 export {
