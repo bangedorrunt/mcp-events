@@ -73,6 +73,23 @@ it('waits for an idle conversation and an accepted batch before acknowledging it
   h.append(second); await vi.advanceTimersByTimeAsync(100); expect(h.state.size).toBe(0);
 });
 
+it('releases the store batch when the send fails and redelivers it fresh', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'pi-release-')); cleanup.push(() => rmSync(directory, {recursive: true, force: true}));
+  const state = new SessionState(join(directory, 'state'));
+  const h = await setup(state);
+  await h.state.accept(item('one'));
+  h.sendMessage.mockImplementationOnce(() => { throw new Error('unavailable'); });
+  h.delivery.schedule(); await vi.advanceTimersByTimeAsync(100);
+  // The failed send released its claim instead of holding it: the items stay
+  // queued and the next flush re-claims them fresh.
+  expect(h.state.size).toBe(1);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(h.sendMessage).toHaveBeenCalledTimes(2);
+  const message = h.sendMessage.mock.calls[1]![0];
+  h.append(message); await vi.advanceTimersByTimeAsync(100);
+  expect(h.state.size).toBe(0);
+});
+
 it('retains a failed batch, retries delivery, and cancels pending work on close', async () => {
   const h = await setup(); await h.state.accept(item('one'));
   h.sendMessage.mockImplementationOnce(() => {throw new Error('temporarily unavailable');});

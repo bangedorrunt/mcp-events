@@ -143,6 +143,36 @@ export class SessionState {
   get size() { return this.memPending.length; }
   snapshot(): readonly InboxItem[] { return this.memPending.map(i => ({server: i.server, watch: i.watch, observation: i.observation})); }
 
+  /**
+   * @internal The core store handle, for the Phase B delivery interpreter
+   * (which owns store I/O). Undefined in memory/degraded mode, where the
+   * wrapper delivers straight from the mem mirror instead.
+   */
+  get storeHandle(): StateStore | undefined {
+    return this.store;
+  }
+
+  /**
+   * @internal Resolve pending store ids to inbox observations for delivery
+   * rendering. Missing ids are skipped so a render never fails delivery.
+   */
+  resolveInbox(ids: readonly string[]): InboxItem[] {
+    if (!this.store) return [];
+    let pending: PendingItemV1[];
+    try {
+      pending = this.store.readPending().items;
+    } catch {
+      return [];
+    }
+    const byId = new Map(pending.map(item => [item.id, item] as const));
+    const out: InboxItem[] = [];
+    for (const id of ids) {
+      const found = byId.get(id);
+      if (found) out.push(toInboxItem(found));
+    }
+    return out;
+  }
+
   async accept(item: InboxItem): Promise<void> {
     await this.initialize();
     const obs: any = item.observation;
@@ -416,7 +446,10 @@ export class SessionState {
     return id;
   }
 
-  private syncMemFromStore(): void {
+  /** Re-mirror mem state from the store after the interpreter mutates it
+   *  (ack/drop), so size/snapshot stay exact. Public for the delivery
+   *  wrapper; the only other writer is accept, which appends directly. */
+  syncMemFromStore(): void {
     if (!this.store) return;
     this.memPending = this.store.readPending().items.map(toInboxItem);
     const cursors = this.store.readCursors();
@@ -463,6 +496,14 @@ export class SessionState {
   private handleWrite(error: unknown) {
     if (!(error instanceof EventsClientError) || error.code !== ErrorCode.StateWriteFailed) throw error;
     this.degrade(error, 'write');
+  }
+
+  /** Delivery-fold report that the store is unavailable: degrade to memory,
+   *  preserving the in-memory delivery promise. Idempotent: later calls are
+   *  no-ops once degraded, exactly like repeated failed writes. */
+  noteStoreUnavailable(message: string): void {
+    if (this.persistence === 'degraded') return;
+    this.degrade(new EventsClientError(ErrorCode.StateWriteFailed, message), 'write');
   }
 
   private degrade(error: EventsClientError, operation: PersistenceWarning['operation']) {
