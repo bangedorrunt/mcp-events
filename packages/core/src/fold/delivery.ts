@@ -45,6 +45,15 @@ export type BatchView = {
   claims: ReadonlyArray<{claimId: ClaimId; itemIds: ReadonlyArray<ItemId>}>;
 };
 
+/** Persistence is a fold decision, not interpreter policy: `store.failed`
+ * moves `durable` → `degraded` and the interpreter executes (fresh seat
+ * store, reseed, retry) but never decides — no swaps, no silent retries
+ * on its own. Success reports `store.ready` and the fold returns to
+ * `durable`. */
+export type Persistence =
+  | {kind: 'durable'}
+  | {kind: 'degraded'; warning: {code: string; operation: string; message: string}};
+
 /** One record whose parts are each exact: at most one offered batch (the
  * relay protocol offers one at a time), any number handed off, both parts
  * coexisting as they do today. No boolean soup, no impossible states. */
@@ -55,6 +64,10 @@ export type DeliveryModel =
       parkedWaiters: number;
       offer: {kind: 'none'} | {kind: 'offered'; batch: BatchView};
       handedOff: BatchView[];
+      persistence: Persistence;
+      /** Most recent unanswered store.claim; re-emitted on the store-retry
+       * tick while degraded. Cleared by any items.stored. */
+      pending: {owner: string; max: number; ceilingMs: number} | null;
     }
   | {kind: 'closed'};
 
@@ -66,7 +79,9 @@ export type DeliveryMsg =
   | {type: 'batch.released'; batchId: string}
   | {type: 'claim.probeFailed'; claimId: ClaimId}
   | {type: 'claim.renewed'; claimId: ClaimId}
-  | {type: 'timer.elapsed'; tag: 'renew'}
+  | {type: 'store.failed'; error: string; readableQueue: ItemDescriptor[]}
+  | {type: 'store.ready'}
+  | {type: 'timer.elapsed'; tag: 'renew' | 'store-retry'}
   | {type: 'waiter.parked'} | {type: 'waiter.unparked'}
   | {type: 'closed'};
 
@@ -76,14 +91,15 @@ export type DeliveryCmd =
   | {type: 'store.release'; claimId: ClaimId}
   | {type: 'store.renew'; claimId: ClaimId}
   | {type: 'store.dropStatus'; claimId: ClaimId; itemIds: ItemId[]}
-  | {type: 'timer.schedule'; tag: 'renew'; ms: number}
-  | {type: 'timer.cancel'; tag: 'renew'}
+  | {type: 'store.reseed'; items: ItemDescriptor[]}
+  | {type: 'timer.schedule'; tag: 'renew' | 'store-retry'; ms: number}
+  | {type: 'timer.cancel'; tag: 'renew' | 'store-retry'}
   | {type: 'notify.text'; text: string}
   | {type: 'respond.batch'; batch: BatchView}
   | {type: 'respond.empty'; reason: string};
 
 export function initialDelivery(): DeliveryModel {
-  return {kind: 'open', held: [], parkedWaiters: 0, offer: {kind: 'none'}, handedOff: []};
+  return {kind: 'open', held: [], parkedWaiters: 0, offer: {kind: 'none'}, handedOff: [], persistence: {kind: 'durable'}, pending: null};
 }
 
 /** Serve cap for offer.requested (mirrors agy MAX_BATCH_ITEMS). */
@@ -93,6 +109,9 @@ export const OFFER_MAX_BYTES = 256 * 1024;
 /** Renewal cadence hint: min(60s ceiling / 3, 30s cap). The interpreter owns
  * the live policy (min(ceiling/3, 30s)); this is the standard-case value. */
 export const DELIVERY_RENEW_MS = 20_000;
+/** Store-retry cadence while degraded: re-emit the pending claim until the
+ * interpreter reports store.ready. */
+export const DELIVERY_STORE_RETRY_MS = 5_000;
 /** Claim ceiling requested on demand claims (mirrors the agy default). */
 export const DELIVERY_CLAIM_CEILING_MS = 60_000;
 
@@ -193,7 +212,9 @@ export function createDeliveryFold(options: {owner: string}): DeliveryFold {
 
     switch (msg.type) {
       case 'closed': {
-        const cmds: DeliveryCmd[] = wasOutstanding ? [{type: 'timer.cancel', tag: 'renew'}] : [];
+        const cmds: DeliveryCmd[] = [];
+        if (wasOutstanding) cmds.push({type: 'timer.cancel', tag: 'renew'});
+        if (model.persistence.kind === 'degraded') cmds.push({type: 'timer.cancel', tag: 'store-retry'});
         const closed: DeliveryModel = {kind: 'closed'};
         return {model: closed, cmds};
       }
@@ -201,7 +222,7 @@ export function createDeliveryFold(options: {owner: string}): DeliveryFold {
         const statusIds = msg.items.filter(item => item.kind === 'status').map(item => item.id);
         const rest = msg.items.filter(item => item.kind !== 'status');
         const held = [...model.held, ...rest.map(item => ({item, claimId: msg.claimId}))];
-        const next: DeliveryModel = {...model, held};
+        const next: DeliveryModel = {...model, held, pending: null};
         const cmds: DeliveryCmd[] = [];
         if (statusIds.length > 0) cmds.push({type: 'store.dropStatus', claimId: msg.claimId, itemIds: statusIds});
         return {model: next, cmds: [...cmds, ...renewalFlip(wasOutstanding, outstanding(next))]};
@@ -220,14 +241,19 @@ export function createDeliveryFold(options: {owner: string}): DeliveryFold {
         const {taken, leftovers} = serve(model, maxEvents, maxBytes);
         if (taken.length === 0) {
           const next: DeliveryModel = {...model, held: leftovers};
-          const claim: DeliveryCmd = {
-            type: 'store.claim',
-            owner,
-            max: Math.max(0, Math.floor(maxEvents)),
-            ceilingMs: DELIVERY_CLAIM_CEILING_MS,
-          };
-          const cmds: DeliveryCmd[] = [claim, {type: 'respond.empty', reason: 'empty'}];
-          return {model: next, cmds: [...cmds, ...renewalFlip(wasOutstanding, outstanding(next))]};
+          // A degraded store takes no new claims; the host re-demands after
+          // recovery. The pending claim (if any) is retried by the
+          // store-retry tick, not by piling on here.
+          if (next.persistence.kind === 'degraded') {
+            return {model: next, cmds: [{type: 'respond.empty', reason: 'empty'}]};
+          }
+          const pending = {owner, max: Math.max(0, Math.floor(maxEvents)), ceilingMs: DELIVERY_CLAIM_CEILING_MS};
+          const withPending: DeliveryModel = {...next, pending};
+          const cmds: DeliveryCmd[] = [
+            {type: 'store.claim', ...pending},
+            {type: 'respond.empty', reason: 'empty'},
+          ];
+          return {model: withPending, cmds: [...cmds, ...renewalFlip(wasOutstanding, outstanding(withPending))]};
         }
         const batch = batchOf(taken);
         const renewals = distinctClaims(taken).map(
@@ -317,10 +343,51 @@ export function createDeliveryFold(options: {owner: string}): DeliveryFold {
         return {model: next, cmds: [...cmds, ...renewalFlip(wasOutstanding, outstanding(next))]};
       }
       case 'claim.renewed': {
-        // Liveness confirmation; nothing is tracked pending, so no-op.
+        // Liveness confirmation; nothing is tracked pending a renew, so no-op.
         return {model, cmds: []};
       }
+      case 'store.failed': {
+        // Degrade is a fold decision: stop trusting the store for new
+        // claims, order a reseed from the salvaged queue, notify loudly,
+        // and arm the retry tick. Held/offered/handedOff memory is left
+        // alone — the next serve or renewal probes fenced, and dead claims
+        // converge out through claim.probeFailed.
+        const next: DeliveryModel = {
+          ...model,
+          persistence: {
+            kind: 'degraded',
+            warning: {code: 'PERSISTENCE_UNAVAILABLE', operation: 'write', message: msg.error},
+          },
+        };
+        const cmds: DeliveryCmd[] = [
+          {type: 'notify.text', text: `event store unavailable, delivery degraded: ${msg.error}`},
+          {type: 'store.reseed', items: [...msg.readableQueue]},
+          {type: 'timer.schedule', tag: 'store-retry', ms: DELIVERY_STORE_RETRY_MS},
+        ];
+        return {model: next, cmds};
+      }
+      case 'store.ready': {
+        if (model.persistence.kind === 'durable') return {model, cmds: []};
+        const next: DeliveryModel = {...model, persistence: {kind: 'durable'}};
+        return {model: next, cmds: [{type: 'timer.cancel', tag: 'store-retry'}]};
+      }
       case 'timer.elapsed': {
+        if (msg.tag === 'store-retry') {
+          // Re-emit the pending claim, if any, and keep retrying until the
+          // interpreter reports store.ready. No pending claim means the
+          // reseed round trip is the interpreter's to finish: the timer
+          // lapses and store.ready is the only way back.
+          if (model.persistence.kind !== 'degraded' || model.pending === null) {
+            return {model, cmds: []};
+          }
+          return {
+            model,
+            cmds: [
+              {type: 'store.claim', ...model.pending},
+              {type: 'timer.schedule', tag: 'store-retry', ms: DELIVERY_STORE_RETRY_MS},
+            ],
+          };
+        }
         // Renew every still-tracked claim (offered + handed off). Held-only
         // claims are probed on serve instead, mirroring the adapters.
         const live = new Set<string>();

@@ -294,4 +294,58 @@ describe('delivery fold', () => {
     expect(second).toEqual(first);
     expect(b).toEqual(a);
   });
+
+  it('degrades on store.failed, retries the pending claim, recovers on store.ready', () => {
+    let model = initialDelivery();
+    const ask = (msg: DeliveryMsg): DeliveryCmd[] => {
+      const r = step(model, msg);
+      model = r.model;
+      return r.cmds;
+    };
+    // A demand claim goes out and stays pending until items.stored.
+    const demanded = ask({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    expect(demanded).toContainEqual({
+      type: 'store.claim', owner: 'test-owner', max: 10, ceilingMs: 60_000,
+    });
+    // The store write fails: degrade, reseed from the salvaged queue,
+    // notify, and schedule the store-retry timer.
+    const failed = ask({type: 'store.failed', error: 'disk full', readableQueue: [item('e9')]});
+    expect(failed).toContainEqual({type: 'notify.text', text: expect.stringContaining('disk full')});
+    expect(failed).toContainEqual({type: 'store.reseed', items: [item('e9')]});
+    expect(failed).toContainEqual({type: 'timer.schedule', tag: 'store-retry', ms: expect.any(Number)});
+    if (model.kind !== 'open') throw new Error('unreachable');
+    expect(model.persistence).toEqual({
+      kind: 'degraded',
+      warning: {code: 'PERSISTENCE_UNAVAILABLE', operation: 'write', message: 'disk full'},
+    });
+    // The retry tick re-emits the pending claim and re-arms the timer.
+    const retried = ask({type: 'timer.elapsed', tag: 'store-retry'});
+    expect(retried).toContainEqual({
+      type: 'store.claim', owner: 'test-owner', max: 10, ceilingMs: 60_000,
+    });
+    expect(retried.filter(cmd => cmd.type === 'timer.schedule')).toHaveLength(1);
+    // Recovery returns to durable; the pending claim still awaits items.
+    const ready = ask({type: 'store.ready'});
+    if (model.kind !== 'open') throw new Error('unreachable');
+    expect(model.persistence).toEqual({kind: 'durable'});
+    expect(ready).toContainEqual({type: 'timer.cancel', tag: 'store-retry'});
+    const stored = ask({type: 'items.stored', items: [item('e1')], claimId: c('c1')});
+    // Held items arm the renewal window again.
+    expect(stored).toEqual([{type: 'timer.schedule', tag: 'renew', ms: 20_000}]);
+    // A stale retry tick after recovery is a silent no-op.
+    expect(ask({type: 'timer.elapsed', tag: 'store-retry'})).toEqual([]);
+  });
+
+  it('does not pile new claims onto a degraded store', () => {
+    let model = initialDelivery();
+    const ask = (msg: DeliveryMsg): DeliveryCmd[] => {
+      const r = step(model, msg);
+      model = r.model;
+      return r.cmds;
+    };
+    ask({type: 'store.failed', error: 'x', readableQueue: []});
+    const demanded = ask({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    expect(demanded).toEqual([{type: 'respond.empty', reason: 'empty'}]);
+    expect(demanded.some(cmd => cmd.type === 'store.claim')).toBe(false);
+  });
 });
