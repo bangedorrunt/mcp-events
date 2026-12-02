@@ -231,7 +231,10 @@ export class WatchStore {
       const res = await this.store.storeBeforeAck({
         watchKey: this.definitionValue.id,
         observation: observation as any,
-        ...(observation.type === "event" ? { seenEventId: observation.event.eventId, ...(observation.event.cursor !== undefined ? { cursor: observation.event.cursor } : {}) } : {}),
+        // No cursor here: cursor ownership stays with the checkpoint path,
+        // which the manager defers while a batch is pending. Advancing the
+        // received watermark on store would mark events delivered early.
+        ...(observation.type === "event" ? { seenEventId: observation.event.eventId } : {}),
       })
       if (observation.type === "gap") this.lastGapCursor = observation.cursor
       void res; void id
