@@ -349,6 +349,30 @@ describe("WatchManager protocol integration", () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
+  it("surfaces corrupt checkpoint files instead of starting fresh", async () => {
+    const fs = await import("node:fs")
+    for (const file of ["cursors.json", "seen.json", "pending.json"] as const) {
+      const dir = fs.mkdtempSync(join(tmpdir(), "oc-mcp-corrupt-"))
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(join(dir, "layout.json"), JSON.stringify({ v: 1, adapter: "opencode", stateDir: dir, createdAt: new Date().toISOString() }) + "\n")
+      fs.writeFileSync(join(dir, file), "{ corrupt\n")
+      const before = fs.readFileSync(join(dir, file))
+      const options = parseOptions({
+        servers: { fixture: { transport: "http", url: "http://127.0.0.1:1/mcp" } },
+        watches: [{ id: "watch-a", server: "fixture", name: "test.event", arguments: {}, mode: "poll" }],
+        stateDir: dir,
+      })
+      const synthetic = vi.fn(async () => ({ id: "msg_test" }))
+      const manager = new WatchManager(options, "/project", { storage: storage(), session: session(synthetic) })
+      await expect(manager.start()).rejects.toThrow(/InvalidState/)
+      expect(synthetic).not.toHaveBeenCalled()
+      expect(manager.list()).toEqual([])
+      expect(fs.readFileSync(join(dir, file)).equals(before)).toBe(true)
+      await manager.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it.each(["poll", "push"] as const)("delivers one %s event and resumes without a duplicate after reload", async (mode) => {
     const { startEventsServer } = await import("./fixtures/events-server.mjs")
     const fixture = await startEventsServer()

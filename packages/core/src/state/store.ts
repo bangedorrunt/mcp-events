@@ -117,6 +117,15 @@ function asLoadMarker(raw: unknown): LoadMarkerV1 {
   return o as LoadMarkerV1;
 }
 
+function asSeenFile(limits: StateLimits) {
+  return (r: unknown): SeenFileV1 => {
+    const o = r as any;
+    if (!o || o.v !== 1 || !Array.isArray(o.ids)) throw new Error('InvalidState: seen.json');
+    const max = typeof o.max === 'number' ? o.max : limits.maxSeenIds;
+    return {v: 1, max, ids: o.ids.filter((x: any) => typeof x === 'string')} as SeenFileV1;
+  };
+}
+
 function pendingSizeBytes(items: PendingItemV1[]): number {
   return Buffer.byteLength(JSON.stringify(items), 'utf8');
 }
@@ -234,6 +243,7 @@ class StateStoreImpl implements StateStore {
   getCursor(watchKey: string): string | null { return this.cursors.cursors[watchKey]?.cursor ?? null; }
   async setCursor(watchKey: string, cursor: string | null): Promise<void> {
     await this.withLock(() => {
+      this.validateCheckpointsLocked();
       this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
       const prev = this.cursors.cursors[watchKey]?.seq ?? 0;
       const seq = this.nextSeq++;
@@ -248,6 +258,7 @@ class StateStoreImpl implements StateStore {
   async retainCursors(watchKeys: Iterable<string>): Promise<void> {
     const keep = new Set(watchKeys);
     await this.withLock(() => {
+      this.validateCheckpointsLocked();
       this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
       for (const k of Object.keys(this.cursors.cursors)) if (!keep.has(k)) delete this.cursors.cursors[k];
       this.writeCursors();
@@ -263,13 +274,15 @@ class StateStoreImpl implements StateStore {
     });
   }
 
+  private validateCheckpointsLocked() {
+    // Fail loudly on any unreadable checkpoint file before mutating anything.
+    readJsonFile(this.paths.seen, {parse: asSeenFile(this.limits)});
+    readJsonFile(this.paths.cursors, {parse: asCursors});
+    readJsonFile(this.paths.pending, {parse: asPending});
+  }
+
   private reloadCheckpointsLocked() {
-    const seenFile = readJsonFile(this.paths.seen, {parse: (r) => {
-      const o = r as any;
-      if (!o || o.v !== 1 || !Array.isArray(o.ids)) throw new Error('InvalidState: seen.json');
-      const max = typeof o.max === 'number' ? o.max : this.limits.maxSeenIds;
-      return {v: 1, max, ids: o.ids.filter((x: any) => typeof x === 'string')} as SeenFileV1;
-    }});
+    const seenFile = readJsonFile(this.paths.seen, {parse: asSeenFile(this.limits)});
     this.seen = createSeenSet(seenFile?.max ?? this.limits.maxSeenIds, seenFile?.ids ?? []);
     this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
     this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: 0};
@@ -349,6 +362,7 @@ class StateStoreImpl implements StateStore {
   async claimPending(options: {owner: string; max: number; ceilingMs?: number; watchKey?: string}): Promise<PendingItemV1[]> {
     const ceilingMs = options.ceilingMs ?? 10 * 60_000;
     return this.withLock(() => {
+      this.validateCheckpointsLocked();
       this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
       this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
       const live = this.liveInflight(this.pending.inflight, ceilingMs);
@@ -376,6 +390,7 @@ class StateStoreImpl implements StateStore {
 
   async renewClaim(owner: string): Promise<void> {
     await this.withLock(() => {
+      this.validateCheckpointsLocked();
       this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
       const inflight = this.pending.inflight ?? [];
       let changed = false;
@@ -394,6 +409,7 @@ class StateStoreImpl implements StateStore {
   async acknowledgePending(itemIds: readonly string[]): Promise<void> {
     const drop = new Set(itemIds);
     await this.withLock(() => {
+      this.validateCheckpointsLocked();
       this.pending = readJsonFile(this.paths.pending, {parse: asPending}) ?? {v: 1, items: [], nextSeq: this.nextSeq};
       this.cursors = readJsonFile(this.paths.cursors, {parse: asCursors}) ?? {v: 1, cursors: {}};
       this.nextSeq = Math.max(this.nextSeq, this.computeNextSeq(this.pending));
@@ -424,7 +440,13 @@ class StateStoreImpl implements StateStore {
 
   async reloadCheckpoints(): Promise<void> { await this.withLock(() => { this.reloadCheckpointsLocked(); }); }
   async lockCheckpoints(): Promise<() => void> { const h = await acquireStateLock(this.paths.lock, this.lockOpts); return () => h.release(); }
-  async flushCheckpoints(): Promise<void> { await this.withLock(() => { this.writeSeen(); this.writeCursors(); }); }
+  async flushCheckpoints(): Promise<void> {
+    await this.withLock(() => {
+      this.validateCheckpointsLocked();
+      this.writeSeen();
+      this.writeCursors();
+    });
+  }
   async close(): Promise<void> { await Promise.resolve(); }
 }
 

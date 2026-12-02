@@ -340,3 +340,66 @@ describe('StateStore', () => {
     expect(other).toEqual([]);
   });
 });
+
+describe('corrupt checkpoints fail loudly and stay byte-identical', () => {
+  const targets = [
+    {file: 'cursors.json' as const, wrongV: {v: 2, cursors: {}}},
+    {file: 'seen.json' as const, wrongV: {v: 2, max: 8192, ids: []}},
+    {file: 'pending.json' as const, wrongV: {v: 2, items: []}},
+  ];
+  const bodies = (wrongV: unknown) => [
+    {kind: 'non-JSON', body: '{ corrupt!!!'},
+    {kind: 'wrong v', body: JSON.stringify(wrongV)},
+  ];
+
+  for (const t of targets) {
+    for (const b of bodies(t.wrongV)) {
+      it(`initialize rejects on ${b.kind} ${t.file} and leaves it byte-identical`, async () => {
+        const dir = tempDir();
+        const store = openStateStore({stateDir: dir, adapter: 'pi'});
+        await store.initialize();
+        const p = join(dir, t.file);
+        writeFileSync(p, b.body);
+        const before = readFileSync(p);
+        const fresh = openStateStore({stateDir: dir, adapter: 'pi'});
+        await expect(fresh.initialize()).rejects.toThrow(/InvalidState/);
+        expect(readFileSync(p).equals(before)).toBe(true);
+      });
+    }
+  }
+
+  for (const t of targets) {
+    for (const b of bodies(t.wrongV)) {
+      it(`every write rejects on ${b.kind} ${t.file} and leaves it byte-identical`, async () => {
+        const dir = tempDir();
+        const store = openStateStore({stateDir: dir, adapter: 'pi'});
+        await store.initialize();
+        await store.storeBeforeAck({
+          watchKey: 'w1', seenEventId: 'e1', cursor: 'c1',
+          observation: {type: 'event', event: {eventId: 'e1', name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}},
+        });
+        const p = join(dir, t.file);
+        writeFileSync(p, b.body);
+        const before = readFileSync(p);
+        const writes: Array<() => Promise<unknown>> = [
+          () => store.setCursor('w1', 'c9'),
+          () => store.markDelivered('e9'),
+          () => store.storeBeforeAck({
+            watchKey: 'w1', seenEventId: 'e9', cursor: 'c9',
+            observation: {type: 'event', event: {eventId: 'e9', name: 'n', timestamp: '2026-01-01T00:00:00Z', data: {}}},
+          }),
+          () => store.claimPending({owner: 'A', max: 1}),
+          () => store.renewClaim('A'),
+          () => store.acknowledgePending(['event:e1']),
+          () => store.reloadCheckpoints(),
+          () => store.retainCursors(['w1']),
+          () => store.flushCheckpoints(),
+        ];
+        for (const w of writes) {
+          await expect(w()).rejects.toThrow(/InvalidState/);
+          expect(readFileSync(p).equals(before)).toBe(true);
+        }
+      });
+    }
+  }
+});
