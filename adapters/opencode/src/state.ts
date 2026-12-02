@@ -112,8 +112,7 @@ export function __resetWatchStoreRegistry(): void { testStores.clear() }
 
 export class WatchStore {
   private definitionValue: ResolvedWatchDefinition
-  private statusValue: WatchStatus
-  private stoppedValue: boolean
+  private runState: 'starting' | 'active' | 'retrying' | 'failed' | 'stopped-user' | 'stopped-transport'
   private lastErrorValue: string | undefined
   private tail: Promise<void> = Promise.resolve()
   private lastGapCursor: string | null | undefined = undefined
@@ -127,8 +126,7 @@ export class WatchStore {
   ) {
     const parsed = fromWatchRecord(record)
     this.definitionValue = parsed.definition
-    this.statusValue = parsed.status
-    this.stoppedValue = parsed.stopped
+    this.runState = parsed.stopped ? 'stopped-user' : parsed.status === 'stopped' ? 'stopped-transport' : parsed.status
     this.lastErrorValue = parsed.lastError
   }
 
@@ -199,8 +197,12 @@ export class WatchStore {
   get definition(): ResolvedWatchDefinition { return this.definitionValue }
   get cursor(): string | null { return this.store.getCursor(this.definitionValue.id) }
   get sessionID(): string | undefined { return this.definitionValue.sessionID }
-  get stopped(): boolean { return this.stoppedValue }
-  get status(): WatchStatus { return this.statusValue }
+  /** User-stopped watches stay stopped until an explicit restart. A transport
+   * stop (status stopped without a user stop) is a different state. */
+  get stopped(): boolean { return this.runState === 'stopped-user' }
+  get status(): WatchStatus {
+    return this.runState === 'stopped-user' || this.runState === 'stopped-transport' ? 'stopped' : this.runState
+  }
   get lastError(): string | undefined { return this.lastErrorValue }
   get pendingCount(): number { return this.store.readPending().items.filter(i => i.watchKey === this.definitionValue.id).length }
   snapshot(): readonly PendingObservation[] {
@@ -213,8 +215,12 @@ export class WatchStore {
     return run
   }
 
+  private userStopped(): boolean {
+    return this.runState === 'stopped-user'
+  }
+
   private async persistRecord(): Promise<void> {
-    await this.store.saveWatch(toWatchRecord(this.definitionValue, this.statusValue, this.stoppedValue, this.projectDir, this.lastErrorValue))
+    await this.store.saveWatch(toWatchRecord(this.definitionValue, this.status, this.userStopped(), this.projectDir, this.lastErrorValue))
   }
 
   async accept(observation: Observation): Promise<void> {
@@ -236,27 +242,33 @@ export class WatchStore {
     await this.serialize(async () => { await this.store.setCursor(this.definitionValue.id, cursor) })
   }
 
+  /** Claim owner: per watch and per process, so a restarted bridge never
+   * mistakes a dead process's claim for its own live one. */
+  private owner(): string {
+    return `opencode:${process.pid}:${this.definitionValue.id}`
+  }
+
   async beginBatch(): Promise<BatchLease | undefined> {
     return this.serialize(async () => {
       const inflight = (this.store.readPending().inflight ?? []) as any[]
-      const mine = inflight.find(c => c.owner === `opencode:${this.definitionValue.id}`)
+      const mine = inflight.find(c => c.owner === this.owner())
       if (mine) {
         const byId = new Map(this.store.readPending().items.filter(i => i.watchKey === this.definitionValue.id).map(i => [i.id, i]))
         const items = mine.itemIds.map((id: string) => byId.get(id)).filter(Boolean).map((i: any) => ({ id: i.id, observation: i.observation }))
         return { id: mine.id, items, definition: this.definitionValue, cursor: this.store.getCursor(this.definitionValue.id), ...(mine.sessionID ? { sessionID: mine.sessionID } : {}) }
       }
-      const items = await this.store.claimPending({ owner: `opencode:${this.definitionValue.id}`, max: 100, watchKey: this.definitionValue.id })
+      const items = await this.store.claimPending({ owner: this.owner(), max: 100, watchKey: this.definitionValue.id })
       if (items.length === 0) return undefined
-      const claim = (this.store.readPending().inflight ?? []).find((c: any) => c.owner === `opencode:${this.definitionValue.id}`)
+      const claim = (this.store.readPending().inflight ?? []).find((c: any) => c.owner === this.owner())
       return { id: claim?.id ?? `claim-${randomUUID()}`, items: items.map(i => ({ id: i.id, observation: i.observation as any })), definition: this.definitionValue, cursor: this.store.getCursor(this.definitionValue.id), ...(claim?.sessionID ? { sessionID: claim.sessionID } : {}) }
     })
   }
 
   async acknowledgeBatch(id: string): Promise<void> {
     await this.serialize(async () => {
-      const claim = (this.store.readPending().inflight ?? []).find((c: any) => c.id === id && c.owner === `opencode:${this.definitionValue.id}`)
-      if (!claim) throw new StateError("In-flight batch acknowledgement does not match")
-      await this.store.acknowledgePending(claim.itemIds)
+      const claim = (this.store.readPending().inflight ?? []).find((c: any) => c.id === id)
+      if (!claim || claim.owner !== this.owner()) throw new StateError("In-flight batch acknowledgement does not match")
+      await this.store.acknowledgePending(claim.itemIds, {claimId: id, owner: this.owner()})
     })
   }
 
@@ -291,42 +303,10 @@ export class WatchStore {
     return this.serialize(async () => {
       const pending = this.store.readPending() as any
       const inflight = (pending.inflight ?? []) as any[]
-      const idx = inflight.findIndex((c: any) => c.id === batchID)
-      if (idx < 0) throw new StateError("In-flight batch session binding does not match")
-      if (inflight[idx].sessionID !== undefined) return inflight[idx].sessionID === sessionID
-      inflight[idx] = { ...inflight[idx], sessionID }
-      // write pending with updated inflight through core? core has no direct inflight setter; hack: save via write pending file not exposed.
-      // We'll store sessionID in watch definition as fallback and also in memory by reloading.
-      // Better: use acknowledgePending not suitable. Instead persist by writing pending directly via store internal path is not possible.
-      // For now, keep in-memory via definition isn't right. We'll need to extend core or work around.
-      // Workaround: re-write pending.json through a cheap helper.
-      await this.writeInflightSessionID(batchID, sessionID)
-      return true
+      const found = inflight.find((c: any) => c.id === batchID)
+      if (!found || found.owner !== this.owner()) throw new StateError("In-flight batch session binding does not match")
+      return this.store.bindClaimSession(batchID, sessionID)
     })
-  }
-
-  private async writeInflightSessionID(batchID: string, sessionID: string): Promise<void> {
-    const paths = (this.store as any).paths
-    if (!paths) return
-    const { readFileSync, writeFileSync, renameSync, openSync, closeSync, fsyncSync } = await import("node:fs")
-    const { randomUUID } = await import("node:crypto")
-    const release = await this.store.lockCheckpoints()
-    try {
-      const raw = JSON.parse(readFileSync(paths.pending, "utf8"))
-      const inflight = Array.isArray(raw.inflight) ? raw.inflight : (raw.inflight ? [raw.inflight] : [])
-      const idx = inflight.findIndex((c: any) => c.id === batchID)
-      if (idx >= 0) {
-        inflight[idx].sessionID = sessionID
-        raw.inflight = inflight
-        const tmp = `${paths.pending}.${randomUUID()}.tmp`
-        const fd = openSync(tmp, "w", 0o644)
-        try { writeFileSync(fd, JSON.stringify(raw) + "\n"); fsyncSync(fd) } finally { closeSync(fd) }
-        renameSync(tmp, paths.pending)
-      }
-    } finally {
-      release()
-    }
-    await this.store.reloadCheckpoints().catch(() => {})
   }
 
   async destroy(): Promise<void> {
@@ -335,17 +315,20 @@ export class WatchStore {
 
   async setStopped(stopped: boolean): Promise<void> {
     await this.serialize(async () => {
-      if (this.stoppedValue === stopped) return
-      this.stoppedValue = stopped
-      this.statusValue = stopped ? "stopped" : "starting"
+      if (this.userStopped() === stopped) return
+      this.runState = stopped ? "stopped-user" : "starting"
       await this.persistRecord()
     })
   }
 
   async setStatus(status: WatchStatus, lastError?: string): Promise<void> {
     await this.serialize(async () => {
-      if (this.stoppedValue && status !== "stopped") throw new StateError("A stopped watch cannot have a live status")
-      this.statusValue = status
+      if (status === "stopped") {
+        if (!this.userStopped()) this.runState = "stopped-transport"
+      } else {
+        if (this.userStopped()) throw new StateError("A stopped watch cannot have a live status")
+        this.runState = status
+      }
       this.lastErrorValue = lastError
       await this.persistRecord()
     })

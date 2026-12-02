@@ -162,3 +162,17 @@ describe("WatchStore (core-backed)", () => {
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
 })
+
+describe("WatchStore claim ownership (O2)", () => {
+  it("claims in the owner name including the process pid", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "oc-mcp-events-state-"))
+    try {
+      const key = watchStateKey(dir, "watch-a")
+      const store = await WatchStore.create(storage(), key, "/project", definition(), {}, dir)
+      await store.accept(event("evt-1"))
+      await store.beginBatch()
+      const shared = await WatchStore.openShared(dir, {})
+      expect(shared.readPending().inflight?.[0]?.owner).toBe(`opencode:${process.pid}:watch-a`)
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+})
