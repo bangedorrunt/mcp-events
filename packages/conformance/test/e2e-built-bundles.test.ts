@@ -144,10 +144,20 @@ describe('built bundle e2e (sandboxed, spare ports, temp HOME)', () => {
     b = await launch();
     try {
       await waitFor(async () => {
-        const lw = await b.call('list_watches');
+        let lw: any = null;
+        try {
+          lw = await b.call('list_watches');
+        } catch (e) {
+          try { appendFileSync(join(dir, 'e2e-restart.log'), 'list_watches THREW ' + String(e).slice(0, 160) + '\n'); } catch {}
+          return false;
+        }
         const watches = (lw.value as any)?.watches;
-        return Array.isArray(watches) && watches.length > 0;
-      }, 90000);
+        const ok = Array.isArray(watches) && watches.length > 0;
+        if (!ok) {
+          try { appendFileSync(join(dir, 'e2e-restart.log'), 'list_watches empty err=' + lw.isError + ' ' + String(lw.raw).slice(0, 200) + '\n'); } catch {}
+        }
+        return ok;
+      }, 90000).catch((e) => { try { const p = join(dir, 'e2e-restart.log'); if (existsSync(p)) console.log('E2E-RESTART-LOG:', readFileSync(p, 'utf8').slice(-2000)); } catch {} throw e; });
       fx.emit('alpha', 6);
       await waitFor(async () => { await drainBatch(b.call).catch(() => false); return seen.includes('6') ? true : false; }, 90000);
       // Final sweep: no more unacked mail.
@@ -310,18 +320,12 @@ let child = runOnce();
     expect(Date.parse(marker.startedAt), 'stale marker').toBeGreaterThanOrEqual(t0 - 60_000);
   }, 240000);
 
-  // Owner-blocked (SnowySparrow): this case imports dist/manager.js +
-  // dist/load-marker.js, but the current build only emits .d.ts + the
-  // index/tui/rpc bundles, so those files are stale leftovers that predate the
-  // core-StateStore migration (zero openStateStore/storeBeforeAck/claimPending
-  // references vs 4 in current src). Under vitest the spawned child subscribes
-  // fine (active, no warnings) and the fixture pushes every event, but nothing
-  // is ever delivered; the identical flow works standalone. Ask: a testable
-  // export of WatchManager + writeLoadMarker from a built bundle (or restore
-  // per-module JS emit), then flip this back to a live kill-restart case.
-  // it.fails so this turns red-to-green when fixed, not silently absent.
-  it.fails('opencode manager (built dist): kill mid-stream, restart, no loss, window-only repeat, v1 marker fresh', async () => {
-    expect(existsSync(join(opencodeDist, 'manager.js'))).toBe(true);
+  // Resolved (SnowySparrow): the build now emits a single testable bundle
+  // dist/testing.js (WatchManager + marker helpers, one module state) and
+  // cleans dist/ before every build, so no stale per-module file can be
+  // loaded. This case drives the built bundle through kill-restart.
+  it('opencode manager (built dist): kill mid-stream, restart, no loss, window-only repeat, v1 marker fresh', async () => {
+    expect(existsSync(join(opencodeDist, 'testing.js'))).toBe(true);
     const dir = tdir('mcp-events-e2e-opencode-');
     const projectDir = join(dir, 'project');
     mkdirSync(projectDir, {recursive: true});
@@ -334,8 +338,8 @@ let child = runOnce();
     writeFileSync(runner, `
 import {appendFileSync, mkdirSync, readFileSync as rf, writeFileSync as wf, existsSync as ex} from 'node:fs';
 import {join as j} from 'node:path';
-import {WatchManager} from ${JSON.stringify(join(opencodeDist, 'manager.js'))};
-import {writeLoadMarker} from ${JSON.stringify(join(opencodeDist, 'load-marker.js'))};
+import {WatchManager} from ${JSON.stringify(join(opencodeDist, 'testing.js'))};
+import {writeLoadMarker} from ${JSON.stringify(join(opencodeDist, 'testing.js'))};
 const url = process.env.URL;
 const stateDir = process.env.STATE_DIR;
 const projectDir = process.env.PROJECT_DIR;
