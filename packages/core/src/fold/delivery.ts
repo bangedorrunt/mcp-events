@@ -86,7 +86,7 @@ export type DeliveryModel =
       persistence: Persistence;
       /** Most recent unanswered store.claim; re-emitted on the store-retry
        * tick while degraded. Cleared by any items.stored. */
-      pending: {owner: string; max: number; ceilingMs: number} | null;
+      pending: {owner: string; max: number; ceilingMs: number; watchKey?: string} | null;
       /** Serve awaiting probe confirmations; superseded by the next demand. */
       pendingServe: PendingServe | null;
       /** Demand waiting on a fresh claim round trip. Set when a drain or
@@ -99,7 +99,7 @@ export type DeliveryModel =
 
 export type DeliveryMsg =
   | {type: 'items.stored'; items: ItemDescriptor[]; claimId: ClaimId | null}
-  | {type: 'drain.requested'; maxEvents: number; maxBytes: number}
+  | {type: 'drain.requested'; maxEvents: number; maxBytes: number; watchKey?: string}
   | {type: 'offer.requested'}
   | {type: 'batch.acked'; batchId: string}
   | {type: 'batch.released'; batchId: string}
@@ -112,7 +112,7 @@ export type DeliveryMsg =
   | {type: 'closed'};
 
 export type DeliveryCmd =
-  | {type: 'store.claim'; owner: string; max: number; ceilingMs: number}
+  | {type: 'store.claim'; owner: string; max: number; ceilingMs: number; watchKey?: string}
   | {type: 'store.ack'; claimId: ClaimId; itemIds: ItemId[]}
   | {type: 'store.release'; claimId: ClaimId}
   | {type: 'store.renew'; claimId: ClaimId}
@@ -426,7 +426,14 @@ export function createDeliveryFold(options: {owner: string; claimCeilingMs?: num
           if (next.persistence.kind === 'degraded') {
             return {model: {...next, pendingDemand: null}, cmds: [{type: 'respond.empty', reason: 'empty'}]};
           }
-          const pending = {owner, max: Math.max(0, Math.floor(maxEvents)), ceilingMs};
+          const pending = {
+            owner,
+            max: Math.max(0, Math.floor(maxEvents)),
+            ceilingMs,
+            // Watch-scoped drains claim only their watch's items, so one
+            // watch can never take another's pending items.
+            ...(msg.type === 'drain.requested' && msg.watchKey !== undefined ? {watchKey: msg.watchKey} : {}),
+          };
           const withPending: DeliveryModel = {...next, pending};
           const cmds: DeliveryCmd[] = [{type: 'store.claim', ...pending}];
           return {model: withPending, cmds: [...cmds, ...renewalFlip(wasOutstanding, outstanding(withPending))]};

@@ -84,8 +84,24 @@ function rig(start: DeliveryModel = initialDelivery()) {
 }
 
 describe('delivery fold', () => {
-  it('holds stored items and serves them on drain, renewing first', () => {
+  it('scopes claims and retries to the requested watch key', () => {
     const t = rig();
+    // A watch-scoped drain claims only its watch's items; the retry tick
+    // re-emits the same scope instead of widening to the whole store.
+    const demanded = t.ask({type: 'drain.requested', maxEvents: 10, maxBytes: 1000, watchKey: 'w1'});
+    expect(demanded).toContainEqual({type: 'store.claim', owner: 'test-owner', max: 10, ceilingMs: 60_000, watchKey: 'w1'});
+    const failed = t.ask({type: 'store.failed', error: 'disk full', readableQueue: [], op: 'claim'});
+    expect(failed).toContainEqual({type: 'respond.empty', reason: 'empty'});
+    const retried = t.ask({type: 'timer.elapsed', tag: 'store-retry'});
+    expect(retried).toContainEqual({type: 'store.claim', owner: 'test-owner', max: 10, ceilingMs: 60_000, watchKey: 'w1'});
+    // An unscoped drain claims everything, as before.
+    const t2 = rig();
+    const demandedAll = t2.ask({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});
+    expect(demandedAll).toContainEqual({type: 'store.claim', owner: 'test-owner', max: 10, ceilingMs: 60_000});
+    expect(demandedAll.find(cmd => cmd.type === 'store.claim' && 'watchKey' in cmd)).toBeUndefined();
+  });
+
+  it('holds stored items and serves them on drain, renewing first', () => {    const t = rig();
     expect(t.ask(stored(['e1', 'e2'], 'c1'))).toEqual([{type: 'timer.schedule', tag: 'renew', ms: 20_000}]);
     // The drain probes first; no batch is served yet.
     const probed = t.ask({type: 'drain.requested', maxEvents: 10, maxBytes: 1000});

@@ -447,7 +447,12 @@ export class EventsInterpreter {
       switch (cmd.type) {
         case 'store.claim': {
           const result = await this.runOp('claim', () =>
-            this.store.claimPending({owner: cmd.owner, max: cmd.max, ceilingMs: cmd.ceilingMs}),
+            this.store.claimPending({
+              owner: cmd.owner,
+              max: cmd.max,
+              ceilingMs: cmd.ceilingMs,
+              ...(cmd.watchKey === undefined ? {} : {watchKey: cmd.watchKey}),
+            }),
           );
           if (!result.ok) {
             await this.onStoreFailure(result.error, 'claim');
