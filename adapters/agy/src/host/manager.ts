@@ -16,7 +16,6 @@ import {
   readConfig,
   retryable,
   selectDeliveryMode,
-  statePaths,
   type ClientModel,
   type DeliveryMode,
   type EventsConfig,

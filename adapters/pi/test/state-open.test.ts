@@ -2,8 +2,7 @@ import {mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync} from 'node:fs
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, describe, expect, it} from 'vitest';
-import {acquireStateLock} from '@mcp-events/core/internals';
-import {statePaths} from '@mcp-events/core';
+import {acquireStateLock, statePaths} from '@mcp-events/core/internals';
 import {SessionState} from '../src/session-state.js';
 
 const dirs: string[] = [];

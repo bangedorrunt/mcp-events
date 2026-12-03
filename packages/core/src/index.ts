@@ -29,11 +29,9 @@ export type {
   WebhooksFileV1,
 } from "./state/types.js";
 export { DEFAULT_STATE_LIMITS } from "./state/types.js";
-// Internal file/lock/legacy helpers (core review C10). Canonical home is
-// ./internals.js; these aliases keep current adapter and test callers
-// compiling until step 3 removes them. New code must import internals.js.
-/** @deprecated Import from "@mcp-events/core/internals" instead. */
-export { readJsonFile, statePaths, writeJsonFileAtomic } from "./internals.js";
+// File/lock/legacy helpers live only in "./internals.js" (core review C10).
+// Adapter runtime code must use the core store ops instead of these; tests
+// reach past the public API via "@mcp-events/core/internals".
 export type { LockHandle, LockOptions } from "./state/lock.js";
 export { createSeenSet } from "./internals.js";
 export type { OpenStateStoreOptions, StateStore } from "./state/store.js";
@@ -41,15 +39,6 @@ export { openStateStore, scopedEventSeenKey, scopedEventPendingId, scopedGapPend
 export { degradeToTmpStore, type DegradedStoreItem } from "./state/degrade.js";
 export type { LegacyReader, LegacyStateSnapshot, MigrationResult } from "./internals.js";
 export type { MigrateOptions } from "./internals.js";
-/** @deprecated Import from "@mcp-events/core/internals" instead. */
-export {
-  builtinLegacyReaders,
-  migrateLegacyState,
-  readAgyLegacy,
-  readClaudeLegacy,
-  readOpencodeLegacy,
-  readPiLegacy,
-} from "./internals.js";
 
 // Non-state core (ported from pi-mcp-events fork, stronger pieces from agy/opencode where noted)
 export { EventsClient, type ClientOptions, type CatchUpOptions, type WatchOptions, type Watch, type WatchStatus as ClientWatchStatus, type Observation, ConsumerError } from "./client.js";
