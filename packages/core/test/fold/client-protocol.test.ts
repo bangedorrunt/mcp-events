@@ -317,3 +317,42 @@ describe('seen bound (bd-alfv0 table)', () => {
     expect(flat(cmds).filter(cmd => cmd.type === 'deliver.observation')).toHaveLength(3);
   });
 });
+
+describe('renewal grant authority (bd-alfv0 item 19 ruling a)', () => {
+  it('treats an older renewal cursor as authoritative and drops the replay by seen id', () => {
+    // Intake delivers three events, advancing to c9.
+    const intake = run([
+      {type: 'stream.active', next: null, truncated: false, nowMs: 100},
+      {type: 'stream.event', event: evt('e1', 'c7')},
+      {type: 'stream.event', event: evt('e2', 'c8')},
+      {type: 'stream.event', event: evt('e3', 'c9')},
+    ]);
+    expect(flat(intake.cmds).filter(cmd => cmd.type === 'deliver.observation')).toHaveLength(3);
+    expect(intake.model.cursor).toBe('c9');
+
+    // The renewal grant carries an older cursor: authoritative, so the fold
+    // regresses and checkpoints the grant cursor instead of holding c9.
+    const renewed = run([{type: 'stream.active', next: 'c5', truncated: false, nowMs: 200}], intake.model);
+    expect(renewed.model.cursor).toBe('c5');
+    expect(flat(renewed.cmds)).toContainEqual({type: 'checkpoint.write', cursor: 'c5'});
+
+    // The server replays everything after c5 with the same event ids: none
+    // redeliver, the cursor re-advances, each id is delivered exactly once
+    // across the whole log.
+    const replay = run(
+      [
+        {type: 'stream.event', event: evt('e1', 'c7')},
+        {type: 'stream.event', event: evt('e2', 'c8')},
+        {type: 'stream.event', event: evt('e3', 'c9')},
+      ],
+      renewed.model,
+    );
+    expect(flat(replay.cmds).filter(cmd => cmd.type === 'deliver.observation')).toHaveLength(0);
+    expect(replay.model.cursor).toBe('c9');
+    const delivered = (id: string) => [...flat(intake.cmds), ...flat(replay.cmds)]
+      .filter(cmd => cmd.type === 'deliver.observation' && cmd.observation.kind === 'event' && cmd.observation.eventId === id);
+    expect(delivered('e1')).toHaveLength(1);
+    expect(delivered('e2')).toHaveLength(1);
+    expect(delivered('e3')).toHaveLength(1);
+  });
+});
