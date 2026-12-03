@@ -33,6 +33,31 @@ Maps SEP-3415 / mcp-events client rules to core code and tests. Adapters must no
 
 No wake limits by default for fleet seats. Any limit must be configurable and never "stop until the user types".
 
+## Model checking (TLA+)
+
+`verification/seen-ids/SeenIds.tla` models per-watch seen-id persistence across
+restart as the core does it: store seen + pending before checkpoint/ack
+(C-STORE-BEFORE-ACK), bounded FIFO seen per watch (C-SEEN-BOUNDED, scoped keys),
+cursor checkpoint after delivery. Checked properties: NoRepeat (no id delivered
+twice across a restart) and NoLoss (every accepted event is delivered or still
+retained on the path to delivery, then eventually delivered).
+
+Run from `verification/seen-ids/` (needs Java; `tla2tools.jar` resolves via
+mise with the shims fallback):
+
+```sh
+java -cp $(mise which tla2tools.jar 2>/dev/null || echo ~/.local/share/mise/shims/tla2tools.jar) tlc2.TLC -config SeenIds.cfg SeenIds
+```
+
+Expected results (TLC 2.19: 901 distinct states, no error for the passing
+config; each broken config violates exactly its target invariant):
+
+| Config | Order / persistence | Result |
+|---|---|---|
+| `SeenIds.cfg` | store-before-ack, seen persisted | passes: NoRepeat + NoLoss hold |
+| `SeenIds_NoRepeat_Broken.cfg` | seen set not persisted | fails `NoRepeatInv`: post-restart replay re-queues and redelivers |
+| `SeenIds_NoLoss_Broken.cfg` | checkpoint before store | fails `NoLossSafeInv`: crash loses the volatile observation after the cursor advanced |
+
 ## Legacy compat window
 
 Flywheel verifier and core read legacy layouts for this cutover only. Follow-up bead deletes compat readers once all four seats have migrated. During compat window, readers are read-only; writers emit only v1 layout.
