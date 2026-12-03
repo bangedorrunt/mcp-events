@@ -6,13 +6,10 @@ import {afterEach, describe, expect, it} from 'vitest';
 import {
   createSeenSet,
   openStateStore,
-  readJsonFile,
-  statePaths,
-  writeJsonFileAtomic,
 } from '@mcp-events/core';
 // Test-harness internals (core review C10): file/lock/seen helpers live in
 // the internal entry; the public barrel no longer exposes them.
-import {parseSeenFile, withStateLock} from '@mcp-events/core/internals';
+import {parseSeenFile, readJsonFile, statePaths, withStateLock, writeJsonFileAtomic} from '@mcp-events/core/internals';
 import type {ConformanceShim} from './shim.js';
 
 function legacyFixtureDir(adapter: string): string {
