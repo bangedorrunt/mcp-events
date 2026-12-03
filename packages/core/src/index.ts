@@ -127,9 +127,9 @@ export { writeLoadMarker, writeLoadMarkerV1, readLoadMarker, pluginLoadMarker, c
 export { failureDiagnostic, webhookDiagnostic } from "./diagnostics.js";
 
 // Pi/agy state helpers (ported for adapter compat; v1 store is in state/*)
-export { Inbox, Checkpoints, type InboxItem, type InboxOptions, type CheckpointOptions } from "./inbox.js";
+export { type InboxItem, type InboxOptions, type CheckpointOptions } from "./inbox.js";
 export { SessionState, type SessionIdentity, type SessionStateOptions, type PersistenceWarning } from "./session-state.js";
-export { WatchDefinitions, watchDefinition, type WatchDefinition } from "./watch-definitions.js";
+export { watchDefinition, type WatchDefinition } from "./watch-definitions.js";
 export { encodeState, decodeState, readState, writeState } from "./state-file.js";
 
 // Phase B folds + store interpreter (pure; the interpreter drives them with HostArms).
