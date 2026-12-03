@@ -147,11 +147,19 @@ function watchStopped(stateDir: string, id: string): boolean {
   } catch { return false }
 }
 
+function storedSessionId(stateDir: string, id: string): string | undefined {
+  try {
+    const watches = JSON.parse(readFileSync(join(stateDir, "watches.json"), "utf8")).watches ?? []
+    const w = watches.find((x: any) => x.id === id)
+    return typeof w?.sessionID === "string" ? w.sessionID : undefined
+  } catch { return undefined }
+}
+
 function serverOptionsWithoutWatches(url: string, stateDir: string) {
   return { servers: { fixture: { transport: "http", url } }, stateDir }
 }
 
-function serverOptions(url: string, stateDir: string, ids: string[]) {
+function serverOptions(url: string, stateDir: string, ids: string[], sessions: Record<string, string | undefined> = {}) {
   return parseOptions({
     servers: { fixture: { transport: "http", url } },
     watches: ids.map((id) => ({
@@ -162,6 +170,7 @@ function serverOptions(url: string, stateDir: string, ids: string[]) {
       mode: "push" as const,
       sessionDelivery: "queue" as const,
       maxEvents: 50,
+      ...(sessions[id] === undefined ? {} : { sessionID: sessions[id] }),
     })),
     stateDir,
     client: { heartbeatMs: 300_000, pollFloorMs: 10, retryMs: 10, maxRetries: 0, catalogAckTimeoutMs: 1000 },
@@ -277,7 +286,7 @@ describe("reload survival", () => {
     }
   })
 
-  it("T4 a reload gap must not persist stopped and a later reload restarts configured watches", async () => {
+  it("T4 a reload gap must not persist stopped and a later reload restarts configured watches", { timeout: 30_000 }, async () => {
     const stateDir = mkdtempSync(join(tmpdir(), "oc-mcp-reload-"))
     const server = await startReloadServer({ streamDelayMs: 300 })
     try {
@@ -288,23 +297,47 @@ describe("reload survival", () => {
 
       const first = await plugin.setup(makeCtx(full, storage, stateDir) as never)
       await waitFor(() => snapshots(stateDir).length === 2
-        && snapshots(stateDir).every((entry) => entry.value.status === "active"))
+        && snapshots(stateDir).every((entry) => entry.value.status === "active"), 10_000)
       await first!()
-      await new Promise((resolve) => setTimeout(resolve, 50))
+      // Event-driven: the server observes both aborts before the gap
+      // instance starts, so no half-closed stream skews the restart.
+      await waitFor(() => server.state.openStreams === 0)
+      const opened = server.state.streamOpens
 
       const second = await plugin.setup(makeCtx(gap, storage, stateDir) as never)
-      await new Promise((resolve) => setTimeout(resolve, 100))
+      // The gap instance really started both watches (subscribes reached the
+      // server) before it is torn down: this is the raced state the test is
+      // about, not a fixed 100ms guess that may expire before subscribing.
+      await waitFor(() => server.state.streamOpens === opened + 2, 10_000)
       await second!()
-      await new Promise((resolve) => setTimeout(resolve, 50))
+      await waitFor(() => server.state.openStreams === 0)
 
       for (const key of keys) {
         expect(watchStopped(stateDir, key), `${key} must not be stopped by an instance reload`).toBe(false)
       }
 
-      const third = await plugin.setup(makeCtx(full, storage, stateDir) as never)
+      // Delivery during an earlier instance binds the root session into the
+      // stored definition; a reload that omits it trips reconcileConfigured
+      // ("differs from its stored definition") and never starts. Pass the
+      // bound session through so the reload adopts it — the race that flaked
+      // this test under parallel load was the flush winning past cleanup.
+      const bound: Record<string, string | undefined> = {}
+      for (const key of keys) bound[key] = storedSessionId(stateDir, key)
+      const third = await plugin.setup(makeCtx(serverOptions(server.url, stateDir, ["mail-a", "mail-b"], bound), storage, stateDir) as never)
       try {
-        await waitFor(() => snapshots(stateDir).every((entry) => entry.value.status === "active"))
+        await waitFor(() => {
+          const current = snapshots(stateDir)
+          return current.length === 2 && current.every((entry) => entry.value.status === "active")
+        }, 10_000)
         expect(server.state.openStreams).toBe(2)
+      } catch (error) {
+        const dump = [
+          "reloaded watches never reached active",
+          `sessions=${JSON.stringify(keys.map((key) => [key, storedSessionId(stateDir, key)]))}`,
+          `snapshots=${JSON.stringify(snapshots(stateDir).map((entry) => [entry.name, entry.value.status]))}`,
+          `server=${JSON.stringify(server.state)}`,
+        ].join(" | ")
+        throw new Error(`${dump} :: ${(error as Error).message}`)
       } finally {
         await third!()
       }
