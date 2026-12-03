@@ -2,6 +2,7 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it, vi } from "vitest"
+import { EventsClientError, EventsClientErrorCode } from "@mcp-events/core"
 import { parseOptions } from "../src/config.js"
 import { WatchManager } from "../src/manager.js"
 import type { SessionGateway, SessionInfo } from "../src/session.js"
@@ -171,6 +172,68 @@ describe("WatchManager flush retry", () => {
       process.off("unhandledRejection", listener)
       await manager.close()
       await fixture.close()
+    }
+  })
+
+  it("rethrows a non-retryable accept failure from flushPending instead of parking it (bd-alfv0 item 11)", async () => {
+    const { startEventsServer } = await import("./fixtures/events-server.mjs")
+    const fixture = await startEventsServer()
+    const dir = mkdtempSync(join(tmpdir(), "oc-mcp-events-flush-rethrow-"))
+    const synthetic = vi.fn(async () => {})
+    const session: SessionGateway = {
+      list: async () => ({ data: [{ id: "ses_root", time: { updated: 1 }, location: { directory: "/project" } }] }),
+      get: async ({ sessionID }) => ({ id: sessionID, time: { updated: 1 }, location: { directory: "/project" } }),
+      synthetic,
+    }
+    const opts = parseOptions({
+      servers: { fixture: { transport: "http", url: fixture.url } },
+      watches: [{ id: "watch-a", server: "fixture", name: "test.push", mode: "push" }],
+      stateDir: dir,
+      batchMs: 1,
+    })
+    const manager = new WatchManager(opts, "/project", { storage: storage(), session })
+    try {
+      await manager.start()
+      const entry = (manager as any).watches.get("watch-a")
+      expect(entry?.accepting).toBe(true)
+      // The fixture emits one event on open; let delivery finish it so the
+      // scripted failures below run on a quiet system instead of racing it.
+      await expect.poll(() => synthetic.mock.calls.length, { timeout: 15000, interval: 50 }).toBeGreaterThanOrEqual(1)
+      await expect.poll(
+        () => ((manager as any).pendingRedelivery as Map<string, unknown[]>).size
+          + ((manager as any).flushingRedelivery as Set<string>).size
+          + entry.store.pendingCount,
+        { timeout: 15000, interval: 50 },
+      ).toBe(0)
+      const observation = {
+        type: "event",
+        event: { eventId: "pin-1", name: "test.push", timestamp: "2026-11-26T10:00:00Z", data: {}, cursor: "c-pin" },
+      } as never
+      // Scripted accept: two retryable failures park, then a non-retryable
+      // failure must rethrow, then the real store drains what is still queued.
+      const realAccept = entry.store.accept.bind(entry.store)
+      const failures: unknown[] = [
+        new EventsClientError(EventsClientErrorCode.RequestFailed, "busy"),
+        new EventsClientError(EventsClientErrorCode.RequestFailed, "busy"),
+        new Error("non-retryable boom"),
+      ]
+      vi.spyOn(entry.store, "accept").mockImplementation(async (...args: unknown[]) => {
+        const next = failures.shift()
+        if (next !== undefined) throw next
+        return (realAccept as (...a: unknown[]) => Promise<void>)(...args)
+      })
+      await (manager as any).deliverWithRetry(entry, observation)
+      expect(((manager as any).pendingRedelivery.get("watch-a") ?? [])).toHaveLength(1)
+      await expect((manager as any).flushPending(entry)).rejects.toThrow("non-retryable boom")
+      // The failed item stays queued and the flushing guard is released, so a
+      // healthy accept drains it on the next flush.
+      expect(((manager as any).pendingRedelivery.get("watch-a") ?? [])).toHaveLength(1)
+      await (manager as any).flushPending(entry)
+      expect(((manager as any).pendingRedelivery.get("watch-a") ?? [])).toHaveLength(0)
+    } finally {
+      await manager.close()
+      await fixture.close()
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })
