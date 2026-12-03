@@ -11,7 +11,7 @@ import {failureDiagnostic, webhookDiagnostic} from '@mcp-events/core';
 import {EventsClientError, EventsClientErrorCode, ConsumerError} from '@mcp-events/core';
 import {MESSAGE_TYPE, OBSERVATION_EVENT, STATUS_MESSAGE_TYPE} from './pi-contract.js';
 import {renderEventMessage} from './message-renderer.js';
-import {watchDefinition, type WatchDefinition} from './watch-definitions.js';
+import {watchDefinition, type WatchDefinition} from '@mcp-events/core';
 import {canonical, normalizeTimestampOffset, selectDeliveryMode} from '@mcp-events/core';
 import type {WatchLifecycleMsg, WatchPhase, WatchStatus} from '@mcp-events/core';
 import type {ClientModel, Observation, ObservationDescriptor} from '@mcp-events/core';

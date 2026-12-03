@@ -45,4 +45,4 @@ export {
 } from '@mcp-events/core';
 
 export { SessionState, type SessionStateOptions, type PersistenceWarning, type InboxItem, type InboxOptions, type CheckpointOptions, type WatchDefinition } from './session-state.js';
-export { watchDefinition } from './watch-definitions.js';
+export { watchDefinition } from '@mcp-events/core';

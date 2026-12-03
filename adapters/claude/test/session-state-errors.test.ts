@@ -6,12 +6,16 @@ import {ConsumerError} from '@mcp-events/core';
 import {SessionState} from '../src/core/session-state.js';
 
 const openCtl = vi.hoisted(() => ({boom: false}));
-vi.mock('@mcp-events/core', async (importOriginal) => {
-  const mod = await importOriginal<typeof import('@mcp-events/core')>();
-  return {...mod, openStateStore: (...args: any[]) => {
+// Defect injection inside open: the facade calls core internals directly
+// (not via the barrel), so the boom rides mkdirSync — still within the
+// doInitialize try, still a TypeError, still the rethrow branch.
+vi.mock('node:fs', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('node:fs')>();
+  const realMkdir = mod.mkdirSync;
+  return {...mod, mkdirSync: ((...args: any[]) => {
     if (openCtl.boom) throw new TypeError('boom');
-    return (mod.openStateStore as any)(...args);
-  }};
+    return (realMkdir as any)(...args);
+  }) as typeof mod.mkdirSync};
 });
 
 const evt = (eventId: string) => ({

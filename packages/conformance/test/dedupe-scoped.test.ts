@@ -4,8 +4,7 @@ import {join} from 'node:path';
 import {afterEach, describe, expect, it} from 'vitest';
 import {SessionState as PiSessionState} from '../../../adapters/pi/src/session-state.js';
 import {SessionState as ClaudeSessionState} from '../../../adapters/claude/src/core/session-state.js';
-import {openPiStateStore} from '../../../adapters/pi/src/state-store.js';
-import {openClaudeStateStore} from '../../../adapters/claude/src/state-store.js';
+import {openStateStore} from '@mcp-events/core';
 import {WatchStore as OpencodeWatchStore, watchStateKey, type MemoryStorage} from '../../../adapters/opencode/src/state.js';
 import {SessionState as AgySessionState} from '../../../adapters/agy/src/state/session-state.js';
 import {scopedEventPendingId} from '@mcp-events/core';
@@ -88,22 +87,18 @@ describe('dedupe-scoped: claude', () => {
   });
 });
 
-describe('dedupe-scoped: state-store wrappers require watchKey', () => {
-  // The pi/claude hasDelivered/markDelivered wrappers take a required
-  // watchKey and forward it to the scoped core form. Marking wk1 must not
-  // suppress wk2: this pins the scoped form so the unscoped core form can
-  // be removed.
-  for (const [name, open] of [
-    ['pi', openPiStateStore],
-    ['claude', openClaudeStateStore],
-  ] as const) {
-    it(`${name}: scoped mark suppresses only its own watch`, async () => {
-      const state = open({storeDir: tempDir(`mcp-events-conf-${name}-scoped-`)});
-      await state.initialize();
-      await state.markDelivered('e1', 'wk1');
-      expect(state.hasDelivered('e1', 'wk1')).toBe(true);
-      expect(state.hasDelivered('e1', 'wk2')).toBe(false);
-      await state.close();
+describe('dedupe-scoped: one core store serves both collapsed adapters', () => {
+  // The pi/claude state-store wrappers are gone (bd-alfv0 step 6): both
+  // adapters run on the core facade, so the scoped core form is asserted
+  // once per adapter identity. Marking wk1 must not suppress wk2.
+  for (const adapter of ['pi', 'claude'] as const) {
+    it(`${adapter}: scoped mark suppresses only its own watch`, async () => {
+      const store = openStateStore({storeDir: tempDir(`mcp-events-conf-${adapter}-scoped-`), adapter});
+      await store.initialize();
+      await store.markDelivered('e1', 'wk1');
+      expect(store.hasDelivered('e1', 'wk1')).toBe(true);
+      expect(store.hasDelivered('e1', 'wk2')).toBe(false);
+      await store.close();
     });
   }
 });
