@@ -560,6 +560,34 @@ describe('BridgeManager & ConversationWatchManager', () => {
     }
   });
 
+  it('relayNext scan honors a frozen clock: the deadline needs no Date.now', async () => {
+    const cfgPath = join(dir, 'mcp-events.json');
+    writeStdioConfig(cfgPath);
+    const bridge = new BridgeManager({
+      dataDir: join(dir, 'data-frozen'),
+      envConfig: cfgPath,
+      homeDir: join(dir, 'home'),
+      relayDeferCooldownMs: 50,
+    });
+    try {
+      await bridge.requireManager('conv-frozen');
+      // Freeze the host clock for the whole wait: a remaining computed from
+      // Date.now would never decrease and the loop would spin past the
+      // deadline. The deadline is a timer, so the wait still ends on time.
+      const frozen = Date.now();
+      const realNow = Date.now;
+      Date.now = () => frozen;
+      try {
+        const idle = await bridge.relayNext({waitMs: 300});
+        expect(idle.batch).toBeNull();
+      } finally {
+        Date.now = realNow;
+      }
+    } finally {
+      await bridge.close();
+    }
+  }, 15000);
+
   it('connects to SEP-3415 Streamable HTTP fixture over SSE push and poll', async () => {
     const httpFixture = createHttpEventsFixture();
     const {url} = await httpFixture.start();

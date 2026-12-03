@@ -1370,7 +1370,11 @@ type ConversationRecord = {
   opened: boolean;
   opening: Promise<void>;
   postInvocationContinuations: number;
-  relayDeferUntil: number;
+  /** Relay backoff after a refused batch: set on a failed relay ack, cleared
+   * by its own cooldown timer (which re-wakes the relay loop). Boolean
+   * state, not a timestamp, so the scan loop never reads the clock. */
+  relayDeferred: boolean;
+  relayDeferTimer: NodeJS.Timeout | undefined;
 };
 
 const DEFAULT_RELAY_DEFER_COOLDOWN_MS = 1500;
@@ -1408,7 +1412,8 @@ export class BridgeManager {
         opened: false,
         opening: Promise.resolve(),
         postInvocationContinuations: 0,
-        relayDeferUntil: 0,
+        relayDeferred: false,
+        relayDeferTimer: undefined,
       };
       this.conversations.set(id, record);
     }
@@ -1684,56 +1689,54 @@ export class BridgeManager {
       };
     }
 
-    const deadline = Date.now() + waitMs;
-    while (!this.closed && !signal?.aborted) {
-      const now = Date.now();
-      const candidates = [...this.conversations.values()].filter(
-        record => record.conversationId !== 'default' && record.manager && !record.manager.closed,
-      );
-      let nextCooldownAt = Infinity;
-      const eligible: ConversationRecord[] = [];
-      for (const record of candidates) {
-        if (record.relayDeferUntil > now) {
-          if (record.relayDeferUntil < nextCooldownAt) nextCooldownAt = record.relayDeferUntil;
-          continue;
-        }
-        eligible.push(record);
-      }
+    // The deadline is a one-shot timer, not clock arithmetic: arm once, exit
+    // when it fires. Deferral is per-record boolean state cleared by its own
+    // cooldown timer; arrivals wake the parked gate via notifyChange. The
+    // gate parks before each scan so a wake landing mid-scan is never lost.
+    // The host never reads the clock here.
+    let deadlineFired = false;
+    const deadlineTimer = setTimeout(() => {
+      deadlineFired = true;
+      for (const wake of this.relayWaiters) wake();
+      this.relayWaiters.clear();
+    }, waitMs);
+    try {
+      while (!this.closed && !signal?.aborted) {
+        const gate = this.parkRelayWaiter(signal);
+        try {
+          const candidates = [...this.conversations.values()].filter(
+            record => record.conversationId !== 'default' && record.manager && !record.manager.closed,
+          );
+          const eligible = candidates.filter(record => !record.relayDeferred);
 
-      if (eligible.length > 0) {
-        const start = this.relayRoundRobinIndex % eligible.length;
-        for (let offset = 0; offset < eligible.length; offset++) {
-          const idx = (start + offset) % eligible.length;
-          const record = eligible[idx]!;
-          const manager = record.manager!;
-          const batch: Batch | undefined = await manager.delivery.offerForRelay();
-          if (batch) {
-            this.relayRoundRobinIndex = (idx + 1) % eligible.length;
-            return {
-              conversationId: record.conversationId,
-              batch: {batchId: batch.batchId, count: batch.events.length, text: batch.text},
-              notices: manager.delivery.takeNotices(),
-            };
+          if (eligible.length > 0) {
+            const start = this.relayRoundRobinIndex % eligible.length;
+            for (let offset = 0; offset < eligible.length; offset++) {
+              const idx = (start + offset) % eligible.length;
+              const record = eligible[idx]!;
+              const manager = record.manager!;
+              const batch: Batch | undefined = await manager.delivery.offerForRelay();
+              if (batch) {
+                this.relayRoundRobinIndex = (idx + 1) % eligible.length;
+                return {
+                  conversationId: record.conversationId,
+                  batch: {batchId: batch.batchId, count: batch.events.length, text: batch.text},
+                  notices: manager.delivery.takeNotices(),
+                };
+              }
+            }
           }
+
+          if (deadlineFired || this.closed || signal?.aborted) break;
+          await gate.waited;
+        } catch {
+          // Lost the race with close; the head re-checks and exits.
+        } finally {
+          gate.release();
         }
       }
-
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      const sleepFor = Number.isFinite(nextCooldownAt)
-        ? Math.max(1, Math.min(remaining, nextCooldownAt - Date.now()))
-        : remaining;
-      await new Promise<void>(resolveWait => {
-        const done = () => {
-          clearTimeout(timer);
-          signal?.removeEventListener('abort', done);
-          this.relayWaiters.delete(done);
-          resolveWait();
-        };
-        const timer = setTimeout(done, sleepFor);
-        signal?.addEventListener('abort', done, {once: true});
-        this.relayWaiters.add(done);
-      });
+    } finally {
+      clearTimeout(deadlineTimer);
     }
     return {batch: null, notices: []};
   }
@@ -1746,18 +1749,62 @@ export class BridgeManager {
       ? await manager.delivery.ack(params.batchId)
       : manager.delivery.release(params.batchId);
     if (params.delivered) {
-      record.relayDeferUntil = 0;
+      record.relayDeferred = false;
+      if (record.relayDeferTimer !== undefined) {
+        clearTimeout(record.relayDeferTimer);
+        this.deferTimers.delete(record.relayDeferTimer);
+        record.relayDeferTimer = undefined;
+      }
     } else if (ok && this.relayDeferCooldownMs > 0) {
-      record.relayDeferUntil = Date.now() + this.relayDeferCooldownMs;
+      record.relayDeferred = true;
+      if (record.relayDeferTimer !== undefined) {
+        clearTimeout(record.relayDeferTimer);
+        this.deferTimers.delete(record.relayDeferTimer);
+      }
       const timer = setTimeout(() => {
         this.deferTimers.delete(timer);
+        if (record.relayDeferTimer !== timer) return;
+        record.relayDeferTimer = undefined;
+        record.relayDeferred = false;
         if (!this.closed) this.notifyChange();
       }, this.relayDeferCooldownMs);
       timer.unref();
+      record.relayDeferTimer = timer;
       this.deferTimers.add(timer);
     }
     this.notifyChange();
     return {ok};
+  }
+
+  /**
+   * Park until an arrival, deferral change, deadline, or abort wakes the
+   * shared relay waiter set. Register here BEFORE scanning, so a wake
+   * landing mid-scan resolves an already-parked waiter instead of being
+   * lost. The fold owns per-conversation deadlines; this only holds the
+   * multi-scan wait.
+   */
+  private parkRelayWaiter(signal?: AbortSignal): {waited: Promise<void>; release(): void} {
+    let resolveWaited!: () => void;
+    const waited = new Promise<void>(resolve => {
+      resolveWaited = resolve;
+    });
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', done);
+      this.relayWaiters.delete(done);
+      resolveWaited();
+    };
+    this.relayWaiters.add(done);
+    signal?.addEventListener('abort', done, {once: true});
+    if (this.closed || signal?.aborted) done();
+    return {
+      waited,
+      release: () => {
+        done();
+      },
+    };
   }
 
   statusSnapshot(): StatusSnapshot {
