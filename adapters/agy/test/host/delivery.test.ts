@@ -32,7 +32,7 @@ function neverTimers(): TimerControl {
 describe('Delivery', () => {
   it('uses stable fold batch ids and filters out status-only observations', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
-    const delivery = new Delivery(state, {scope: 'conv-1', coalesceMs: 10});
+    const delivery = new Delivery(state, {scope: 'conv-1'});
 
     await state.accept(makeStatus());
     await state.accept(makeStatus());
@@ -58,7 +58,7 @@ describe('Delivery', () => {
 
   it('implements offered -> claimed -> done and re-serves released batches promptly', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
-    const delivery = new Delivery(state, {scope: 'conv-1', coalesceMs: 10, claimCeilingMs: 60_000});
+    const delivery = new Delivery(state, {scope: 'conv-1', claimCeilingMs: 60_000});
     await state.accept(makeEvent(1));
 
     const first = (await delivery.offerForRelay())!;
@@ -87,8 +87,8 @@ describe('Delivery', () => {
 
   it('a released batch is immediately claimable by another bridge', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
-    const first = new Delivery(state, {scope: 'conv-release-a', coalesceMs: 10, claimCeilingMs: 300});
-    const second = new Delivery(state, {scope: 'conv-release-b', coalesceMs: 10, claimCeilingMs: 300});
+    const first = new Delivery(state, {scope: 'conv-release-a', claimCeilingMs: 300});
+    const second = new Delivery(state, {scope: 'conv-release-b', claimCeilingMs: 300});
     await state.accept(makeEvent(1));
 
     const offered = (await first.offerForRelay())!;
@@ -114,8 +114,8 @@ describe('Delivery', () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
     // Frozen timers: the first bridge never renews, so its claim lapses on
     // schedule and the second bridge takes over exactly once.
-    const first = new Delivery(state, {scope: 'conv-expire-a', coalesceMs: 10, claimCeilingMs: 300, timers: neverTimers()});
-    const second = new Delivery(state, {scope: 'conv-expire-b', coalesceMs: 10, claimCeilingMs: 300});
+    const first = new Delivery(state, {scope: 'conv-expire-a', claimCeilingMs: 300, timers: neverTimers()});
+    const second = new Delivery(state, {scope: 'conv-expire-b', claimCeilingMs: 300});
     await state.accept(makeEvent(2));
 
     const offered = (await first.offerForRelay())!;
@@ -144,8 +144,8 @@ describe('Delivery', () => {
     // Generous ceiling: renewal ticks every ceiling/3, so the test needs a
     // jitter budget well above event-loop stalls under parallel-suite load.
     // A 100ms ceiling (33ms period) flakes; 500ms (166ms period) does not.
-    const first = new Delivery(state, {scope: 'conv-hold-a', coalesceMs: 10, claimCeilingMs: 500});
-    const second = new Delivery(state, {scope: 'conv-hold-b', coalesceMs: 10, claimCeilingMs: 500});
+    const first = new Delivery(state, {scope: 'conv-hold-a', claimCeilingMs: 500});
+    const second = new Delivery(state, {scope: 'conv-hold-b', claimCeilingMs: 500});
     await state.accept(makeEvent(1));
 
     const offered = (await first.offerForRelay())!;
@@ -167,7 +167,7 @@ describe('Delivery', () => {
 
   it('drops an offered batch whose core claim lapsed and claims fresh instead', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
-    const delivery = new Delivery(state, {scope: 'conv-stale', coalesceMs: 10, claimCeilingMs: 100, timers: neverTimers()});
+    const delivery = new Delivery(state, {scope: 'conv-stale', claimCeilingMs: 100, timers: neverTimers()});
     await state.accept(makeEvent(1));
 
     const offered = (await delivery.offerForRelay())!;
@@ -187,7 +187,7 @@ describe('Delivery', () => {
   it('caps batches at 100 items or 256 KiB, always taking at least 1 oversized item', async () => {
     // Roomy inbox: this tests the fold's per-batch caps, not inbox limits.
     const state = new SessionState(undefined, {inbox: {maxItems: 1000, maxBytes: 8 * 1024 * 1024}});
-    const delivery = new Delivery(state, {scope: 'conv-cap', coalesceMs: 10});
+    const delivery = new Delivery(state, {scope: 'conv-cap'});
 
     for (let i = 1; i <= 110; i++) await state.accept(makeEvent(i));
     const batch1 = (await delivery.drain())!;
@@ -217,7 +217,7 @@ describe('Delivery', () => {
 
   it('drain() skips an offered prefix without disturbing it', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
-    const delivery = new Delivery(state, {scope: 'conv-skip', coalesceMs: 10});
+    const delivery = new Delivery(state, {scope: 'conv-skip'});
 
     await state.accept(makeEvent(1));
     const offered = (await delivery.offerForRelay())!;
@@ -244,7 +244,7 @@ describe('Delivery', () => {
   it('drains past an offered prefix atomically even above 500 queued items', async () => {
     // Roomy inbox: this tests drain/offer isolation, not inbox limits.
     const state = new SessionState(undefined, {inbox: {maxItems: 1000, maxBytes: 8 * 1024 * 1024}});
-    const delivery = new Delivery(state, {scope: 'conv-large', coalesceMs: 10});
+    const delivery = new Delivery(state, {scope: 'conv-large'});
 
     await state.accept(makeEvent(1));
     const offered = (await delivery.offerForRelay())!;
@@ -266,7 +266,7 @@ describe('Delivery', () => {
 
   it('prevents hooks and relay from stealing batches while wait_events is parked and coalesces bursts', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
-    const delivery = new Delivery(state, {scope: 'conv-wait', coalesceMs: 40});
+    const delivery = new Delivery(state, {scope: 'conv-wait'});
 
     const waitPromise = delivery.wait(2000);
     expect(delivery.hasParkedWaiter).toBe(true);
@@ -303,7 +303,7 @@ describe('Delivery', () => {
 
   it('wait resolves at the deadline on the fold coalesce timer with no arrivals', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
-    const delivery = new Delivery(state, {scope: 'conv-deadline', coalesceMs: 20});
+    const delivery = new Delivery(state, {scope: 'conv-deadline'});
     const start = Date.now();
     const result = await delivery.wait(150);
     const elapsed = Date.now() - start;
@@ -315,11 +315,30 @@ describe('Delivery', () => {
     delivery.close();
   }, 30_000);
 
+  it('wait honors a frozen clock: the fold owns the deadline, not Date.now', async () => {
+    const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
+    const delivery = new Delivery(state, {scope: 'conv-frozen'});
+    // Freeze the host clock for the whole wait: remaining computed from
+    // Date.now would never decrease and the loop would hang. The fold timer
+    // fires on real time, so the wait still ends at the deadline.
+    const frozen = Date.now();
+    const realNow = Date.now;
+    Date.now = () => frozen;
+    try {
+      const result = await delivery.wait(150);
+      expect(result.batch).toBeUndefined();
+    } finally {
+      Date.now = realNow;
+    }
+    expect(delivery.hasParkedWaiter).toBe(false);
+    delivery.close();
+  }, 30_000);
+
   it('redelivers an unacked drain after the claim ceiling but never an acked one', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
     // Frozen timers: nothing renews, so every claim lapses on schedule and
     // redelivery is deterministic.
-    const delivery = new Delivery(state, {scope: 'conv-redeliver', coalesceMs: 10, claimCeilingMs: 150, timers: neverTimers()});
+    const delivery = new Delivery(state, {scope: 'conv-redeliver', claimCeilingMs: 150, timers: neverTimers()});
     await state.accept(makeEvent(1));
 
     // Acked drain is gone for good.

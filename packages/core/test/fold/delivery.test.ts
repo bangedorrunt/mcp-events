@@ -530,3 +530,54 @@ describe('coalesce timer (bd-alfv0 item 1)', () => {
     expect(t.ask({type: 'coalesce.request', tag: 'wait', ms: 40})).toEqual([]);
   });
 });
+
+describe('deadline timer (bd-alfv0 item a)', () => {
+  it('arms one timer from nowMs + waitMs and records the fold-owned deadline', () => {
+    const t = rig();
+    expect(t.ask({type: 'deadline.request', tag: 'wait', nowMs: 1000, waitMs: 150})).toEqual([
+      {type: 'timer.schedule', tag: 'wait', ms: 150},
+    ]);
+    expect(open(t.get()).deadlines).toEqual({wait: 1150});
+  });
+
+  it('floors a negative wait at zero instead of scheduling the past', () => {
+    const t = rig();
+    expect(t.ask({type: 'deadline.request', tag: 'relay', nowMs: 1000, waitMs: -5})).toEqual([
+      {type: 'timer.schedule', tag: 'relay', ms: 0},
+    ]);
+    expect(open(t.get()).deadlines).toEqual({relay: 1000});
+  });
+
+  it('replaces the deadline on re-arm so the latest wait wins', () => {
+    const t = rig();
+    t.ask({type: 'deadline.request', tag: 'wait', nowMs: 1000, waitMs: 150});
+    expect(t.ask({type: 'deadline.request', tag: 'wait', nowMs: 1100, waitMs: 50})).toEqual([
+      {type: 'timer.schedule', tag: 'wait', ms: 50},
+    ]);
+    expect(open(t.get()).deadlines).toEqual({wait: 1150});
+  });
+
+  it('emits elapsed once when the owned deadline fires, then clears it', () => {
+    const t = rig();
+    t.ask({type: 'deadline.request', tag: 'wait', nowMs: 1000, waitMs: 150});
+    t.ask({type: 'deadline.request', tag: 'relay', nowMs: 1000, waitMs: 25});
+    expect(t.ask({type: 'timer.elapsed', tag: 'wait'})).toEqual([
+      {type: 'notify.deadlineElapsed', tag: 'wait'},
+    ]);
+    expect(open(t.get()).deadlines).toEqual({relay: 1025});
+    // The cleared tag falls back to the coalesce path; the other tag is untouched.
+    expect(t.ask({type: 'timer.elapsed', tag: 'wait'})).toEqual([
+      {type: 'notify.coalesced', tag: 'wait'},
+    ]);
+    expect(t.ask({type: 'timer.elapsed', tag: 'relay'})).toEqual([
+      {type: 'notify.deadlineElapsed', tag: 'relay'},
+    ]);
+  });
+
+  it('ignores deadline requests once closed', () => {
+    const t = rig();
+    t.ask({type: 'closed'});
+    expect(t.get().kind).toBe('closed');
+    expect(t.ask({type: 'deadline.request', tag: 'wait', nowMs: 1000, waitMs: 150})).toEqual([]);
+  });
+});

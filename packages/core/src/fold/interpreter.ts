@@ -87,6 +87,12 @@ export interface HostArms {
    * only emits notify.coalesced after a coalesce.request armed one.
    */
   coalesceElapsed?(tag: CoalesceTag): void | Promise<void>;
+  /**
+   * End a parked wait for a tag whose fold-owned deadline elapsed.
+   * Optional: only hosts that arm deadline timers implement it; the fold
+   * only emits notify.deadlineElapsed after a deadline.request armed one.
+   */
+  deadlineElapsed?(tag: CoalesceTag): void | Promise<void>;
   persistPhase(watchId: string, phase: WatchPhase, status: WatchStatus): void | Promise<void>;
   clientStart(watchId: string): void | Promise<void>;
   clientStop(watchId: string): void | Promise<void>;
@@ -706,6 +712,10 @@ export class EventsInterpreter {
         }
         case 'notify.coalesced': {
           await this.callHost(() => this.arms.coalesceElapsed?.(cmd.tag));
+          break;
+        }
+        case 'notify.deadlineElapsed': {
+          await this.callHost(() => this.arms.deadlineElapsed?.(cmd.tag));
           break;
         }
         case 'persist.phase': {

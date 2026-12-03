@@ -152,6 +152,7 @@ type ArmCalls = {
   deliverObservation: unknown[];
   checkpointWrite: Array<string | null>;
   coalesceElapsed: string[];
+  deadlineElapsed: string[];
   /** Cross-arm order log for deliver-then-advance proofs. */
   order: string[];
 };
@@ -170,6 +171,7 @@ function recordingArms(): {arms: HostArms; calls: ArmCalls} {
     deliverObservation: [],
     checkpointWrite: [],
     coalesceElapsed: [],
+    deadlineElapsed: [],
     order: [],
   };
   const arms: HostArms = {
@@ -212,6 +214,9 @@ function recordingArms(): {arms: HostArms; calls: ArmCalls} {
     },
     coalesceElapsed: async tag => {
       calls.coalesceElapsed.push(tag);
+    },
+    deadlineElapsed: async tag => {
+      calls.deadlineElapsed.push(tag);
     },
   };
   return {arms, calls};
@@ -670,6 +675,22 @@ describe('coalesce timer arm (bd-alfv0 item 1)', () => {
     expect(armed[0]!.ms).toBe(40);
     timers.fireTag('wait');
     await vi.waitFor(() => expect(calls.coalesceElapsed).toEqual(['wait']));
+    expect(interp.errors).toEqual([]);
+    interp.close();
+  });
+});
+
+describe('deadline timer arm (bd-alfv0 item a)', () => {
+  it('routes the fold-owned deadline elapsed to the host deadline arm', async () => {
+    const {timers, calls, interp} = setup();
+    await interp.start();
+    await interp.dispatchDelivery({type: 'deadline.request', tag: 'wait', nowMs: 1000, waitMs: 40});
+    const armed = [...timers.pending.values()].filter(timer => timer.tag === 'wait');
+    expect(armed).toHaveLength(1);
+    expect(armed[0]!.ms).toBe(40);
+    timers.fireTag('wait');
+    await vi.waitFor(() => expect(calls.deadlineElapsed).toEqual(['wait']));
+    expect(calls.coalesceElapsed).toEqual([]);
     expect(interp.errors).toEqual([]);
     interp.close();
   });

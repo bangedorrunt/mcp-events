@@ -44,7 +44,6 @@ export type WatchArms = {
 
 export type DeliveryOptions = {
   scope?: string;
-  coalesceMs?: number;
   resolvePayload?: PayloadResolver;
   onChange?: () => void;
   /** Core claim ceiling override (tests shorten it to observe expiry redelivery). */
@@ -59,7 +58,6 @@ export type DeliveryOptions = {
 export const INBOX_LIMITS = {maxItems: 100, maxPendingBytes: 256 * 1024};
 export const MAX_BATCH_ITEMS = 100;
 export const MAX_BATCH_BYTES = 256 * 1024;
-export const DEFAULT_COALESCE_MS = 100;
 /** Claim ceiling shorter than the core default so abandoned batches recycle quickly. */
 export const CLAIM_CEILING_MS = 60_000;
 const MAX_NOTICES = 100;
@@ -76,7 +74,6 @@ const MAX_NOTICES = 100;
  */
 export class Delivery {
   private readonly scope: string;
-  private readonly coalesceMs: number;
   private readonly resolvePayload: PayloadResolver;
   private readonly onChange: (() => void) | undefined;
   private readonly owner: string;
@@ -86,6 +83,9 @@ export class Delivery {
   private interp: EventsInterpreter | null = null;
   private readonly waiters = new Set<() => void>();
   private readonly coalesceWaiters = new Map<CoalesceTag, Set<() => void>>();
+  /** Tags whose fold-owned deadline elapsed while parked. Set by the
+   * deadlineElapsed arm, consumed by the wait loops, cleared on entry. */
+  private readonly deadlineFired = new Set<CoalesceTag>();
   /**
    * Batches the fold served while no round trip was listening. A dispatch
    * that queues behind a busy interpreter resolves instantly, so its answer
@@ -102,7 +102,6 @@ export class Delivery {
 
   constructor(private readonly state: SessionState, options: DeliveryOptions = {}) {
     this.scope = options.scope ?? 'default';
-    this.coalesceMs = options.coalesceMs ?? DEFAULT_COALESCE_MS;
     this.resolvePayload = options.resolvePayload ?? 'full';
     this.onChange = options.onChange;
     this.owner = `agy:${process.pid}:${this.scope}`;
@@ -162,6 +161,7 @@ export class Delivery {
   close() {
     this.closed = true;
     this.schedule();
+    this.deadlineFired.clear();
     this.interp?.close();
     this.interp = null;
     const pending = this.pendingRespond;
@@ -191,10 +191,10 @@ export class Delivery {
   }
 
   /**
-   * Park until the fold's coalesce timer for tag elapses, an arrival wakes
+   * Park until the fold's deadline timer for tag elapses, an arrival wakes
    * the shared waiter set, or the signal aborts. Register here BEFORE
-   * dispatching coalesce.request, so the elapsed wake cannot land before
-   * the waiter exists. The fold owns the timing; this only holds the wait.
+   * demanding, so a wake landing mid-demand resolves an already-parked
+   * waiter instead of being lost.
    */
   private parkCoalesce(tag: CoalesceTag, signal?: AbortSignal): {waited: Promise<void>; release(): void} {
     let resolveWaited: (() => void) | undefined;
@@ -251,6 +251,12 @@ export class Delivery {
           this.schedule();
         },
         coalesceElapsed: tag => {
+          this.wakeCoalesce(tag);
+        },
+        // Fold-owned deadline: record it so the wait loops exit, and wake
+        // the parked gate so they re-check promptly.
+        deadlineElapsed: tag => {
+          this.deadlineFired.add(tag);
           this.wakeCoalesce(tag);
         },
         // Transport arms without an attached runner are no-ops; notifyStatus
@@ -433,27 +439,37 @@ export class Delivery {
     return this.roundTrip({type: 'offer.requested'});
   }
 
-  /** Long-polls for the optional push relay, bursting on new arrivals. */
+  /** Long-polls for the optional push relay, bursting on new arrivals.
+   * The fold owns the deadline: stamped once, armed once. The gate parks
+   * before each demand so a wake landing mid-demand is never lost; a batch
+   * that arrives with the deadline still wins over it. */
   async nextForRelay(waitMs: number, signal?: AbortSignal): Promise<{batch?: Batch; notices: string[]}> {
-    const deadline = Date.now() + Math.max(0, waitMs);
-    while (!this.closed && !signal?.aborted) {
+    const wait = Math.max(0, Math.floor(waitMs));
+    if (this.closed || signal?.aborted) return {notices: this.takeNotices()};
+    if (wait === 0) {
       const batch = await this.offerForRelay();
-      if (batch) return {batch, notices: this.takeNotices()};
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      const ms = Math.min(this.coalesceMs, remaining);
-      const interp = await this.ready();
-      if (this.closed || signal?.aborted) break;
-      if (interp === null) {
-        // Fold unreachable (storeless): preserve the deadline with the
-        // arrival/abort waiter instead of spinning.
-        await this.waitForSignal(ms, signal);
-        continue;
-      }
+      return batch === undefined ? {notices: this.takeNotices()} : {batch, notices: this.takeNotices()};
+    }
+    const interp = await this.ready();
+    if (this.closed || signal?.aborted) return {notices: this.takeNotices()};
+    if (interp === null) {
+      // Fold unreachable (storeless): no deadline to own, so bound the wait
+      // with a single arrival/abort waiter instead of spinning.
+      await this.waitForSignal(wait, signal);
+      return {notices: this.takeNotices()};
+    }
+    this.deadlineFired.delete('relay');
+    try {
+      await interp.dispatchDelivery({type: 'deadline.request', tag: 'relay', nowMs: Date.now(), waitMs: wait});
+    } catch {
+      return {notices: this.takeNotices()};
+    }
+    while (!this.closed && !signal?.aborted) {
       const gate = this.parkCoalesce('relay', signal);
       try {
-        await interp.dispatchDelivery({type: 'coalesce.request', tag: 'relay', ms});
-        if (this.closed || signal?.aborted) break;
+        const batch = await this.offerForRelay();
+        if (batch !== undefined) return {batch, notices: this.takeNotices()};
+        if (this.deadlineFired.has('relay') || this.closed || signal?.aborted) break;
         await gate.waited;
       } catch {
         // Lost the race with close; the loop head re-checks and exits.
@@ -465,39 +481,47 @@ export class Delivery {
   }
 
   /**
-   * Parks a `wait_events` waiter until a deliverable batch arrives, `waitMs`
-   * elapses, or `signal` aborts. While parked, hooks and the relay do not
-   * steal batches.
+   * Parks a `wait_events` waiter until a deliverable batch arrives, the
+   * fold-owned deadline elapses, or `signal` aborts. While parked, hooks
+   * and the relay do not steal batches.
    */
   async wait(waitMs: number, signal?: AbortSignal): Promise<{batch?: Batch; notices: string[]}> {
+    const wait = Math.max(0, Math.floor(waitMs));
     this.parkedWaiters++;
     this.onChange?.();
     this.poke({type: 'waiter.parked'});
-    const deadline = Date.now() + Math.max(0, waitMs);
     try {
-      while (!this.closed && !signal?.aborted) {
+      if (this.closed || signal?.aborted) return {notices: this.takeNotices()};
+      if (wait === 0) {
         // drain() serves the stash first: a serve that outlived its round
         // trip is still deliverable work, never a reason to claim again.
         const batch = await this.drain();
-        if (batch) return {batch, notices: this.takeNotices()};
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) break;
-        const ms = Math.min(this.coalesceMs, remaining);
-        const interp = await this.ready();
-        if (this.closed || signal?.aborted) break;
-        if (interp === null) {
-          // Fold unreachable (storeless): preserve the deadline with the
-          // arrival/abort waiter instead of spinning.
-          await this.waitForSignal(ms, signal);
-          continue;
-        }
-        // Register before arming: the elapsed wake cannot land before the
-        // waiter exists. A queued dispatch still resolves instantly, but its
-        // late answer lands in the stash above instead of fencing the items.
+        return batch === undefined ? {notices: this.takeNotices()} : {batch, notices: this.takeNotices()};
+      }
+      const interp = await this.ready();
+      if (this.closed || signal?.aborted) return {notices: this.takeNotices()};
+      if (interp === null) {
+        // Fold unreachable (storeless): no deadline to own, so bound the
+        // wait with a single arrival/abort waiter instead of spinning.
+        await this.waitForSignal(wait, signal);
+        return {notices: this.takeNotices()};
+      }
+      this.deadlineFired.delete('wait');
+      try {
+        await interp.dispatchDelivery({type: 'deadline.request', tag: 'wait', nowMs: Date.now(), waitMs: wait});
+      } catch {
+        return {notices: this.takeNotices()};
+      }
+      while (!this.closed && !signal?.aborted) {
+        // drain() serves the stash first: a serve that outlived its round
+        // trip is still deliverable work, never a reason to claim again.
+        // The gate parks before demanding so a wake landing mid-drain is
+        // never lost.
         const gate = this.parkCoalesce('wait', signal);
         try {
-          await interp.dispatchDelivery({type: 'coalesce.request', tag: 'wait', ms});
-          if (this.closed || signal?.aborted) break;
+          const batch = await this.drain();
+          if (batch !== undefined) return {batch, notices: this.takeNotices()};
+          if (this.deadlineFired.has('wait') || this.closed || signal?.aborted) break;
           await gate.waited;
         } catch {
           // Lost the race with close; the loop head re-checks and exits.

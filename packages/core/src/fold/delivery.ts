@@ -94,6 +94,10 @@ export type DeliveryModel =
        * resolves (batch, or empty if it returns nothing or fails), then
        * cleared. Superseded by the next demand. */
       pendingDemand: {kind: 'offer' | 'drain'; maxEvents: number; maxBytes: number} | null;
+      /** Fold-owned wait deadlines per loop kind, as absolute ms: set by
+       * deadline.request (nowMs + waitMs), cleared when the timer elapses.
+       * The host never computes remaining; it only stamps the request. */
+      deadlines: Partial<Record<CoalesceTag, number>>;
     }
   | {kind: 'closed'};
 
@@ -110,6 +114,7 @@ export type DeliveryMsg =
   | {type: 'timer.elapsed'; tag: 'renew' | 'store-retry' | CoalesceTag}
   | {type: 'waiter.parked'} | {type: 'waiter.unparked'}
   | {type: 'coalesce.request'; tag: CoalesceTag; ms: number}
+  | {type: 'deadline.request'; tag: CoalesceTag; nowMs: number; waitMs: number}
   | {type: 'closed'};
 
 /**
@@ -132,11 +137,12 @@ export type DeliveryCmd =
   | {type: 'timer.cancel'; tag: 'renew' | 'store-retry' | CoalesceTag}
   | {type: 'notify.text'; text: string}
   | {type: 'notify.coalesced'; tag: CoalesceTag}
+  | {type: 'notify.deadlineElapsed'; tag: CoalesceTag}
   | {type: 'respond.batch'; batch: BatchView}
   | {type: 'respond.empty'; reason: string};
 
 export function initialDelivery(): DeliveryModel {
-  return {kind: 'open', held: [], parkedWaiters: 0, offer: {kind: 'none'}, handedOff: [], persistence: {kind: 'durable'}, pending: null, pendingServe: null, pendingDemand: null};
+  return {kind: 'open', held: [], parkedWaiters: 0, offer: {kind: 'none'}, handedOff: [], persistence: {kind: 'durable'}, pending: null, pendingServe: null, pendingDemand: null, deadlines: {}};
 }
 
 /** Serve cap for offer.requested (mirrors agy MAX_BATCH_ITEMS). */
@@ -617,9 +623,14 @@ export function createDeliveryFold(options: {owner: string; claimCeilingMs?: num
       }
       case 'timer.elapsed': {
         if (msg.tag === 'wait' || msg.tag === 'relay') {
-          // Coalesce wait elapsed: wake the host loop, which re-demands.
-          // Firing consumes the arm; a loop that keeps waiting re-arms, so
-          // no cancel bookkeeping is needed and no live timer is ever cut.
+          // A fold-owned deadline ends the host wait with elapsed; a bare
+          // coalesce tick only wakes it to re-demand. Firing consumes the
+          // deadline, so a later stray tick takes the coalesce path.
+          if (model.deadlines[msg.tag] !== undefined) {
+            const deadlines = {...model.deadlines};
+            delete deadlines[msg.tag];
+            return {model: {...model, deadlines}, cmds: [{type: 'notify.deadlineElapsed', tag: msg.tag}]};
+          }
           return {model, cmds: [{type: 'notify.coalesced', tag: msg.tag}]};
         }
         if (msg.tag === 'store-retry') {
@@ -668,6 +679,16 @@ export function createDeliveryFold(options: {owner: string; claimCeilingMs?: num
         // registered its waiter before dispatching, so the elapsed wake
         // cannot land before the waiter exists.
         return {model, cmds: [{type: 'timer.schedule', tag: msg.tag, ms: Math.max(0, msg.ms)}]};
+      }
+      case 'deadline.request': {
+        // Arm (or re-arm: latest wins) the loop's deadline timer. nowMs +
+        // waitMs ride the message so replay pins the exact deadline; the
+        // host never computes remaining itself.
+        const wait = Math.max(0, Math.floor(msg.waitMs));
+        return {
+          model: {...model, deadlines: {...model.deadlines, [msg.tag]: msg.nowMs + wait}},
+          cmds: [{type: 'timer.schedule', tag: msg.tag, ms: wait}],
+        };
       }
       default:
         return {model, cmds: []};
