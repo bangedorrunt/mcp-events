@@ -3,6 +3,7 @@ import {
   systemTimers,
   type BatchView,
   type ClientModel,
+  type CoalesceTag,
   type DeliveryMsg,
   type HostArms,
   type InboxItem,
@@ -84,6 +85,15 @@ export class Delivery {
   private readonly watchArms: WatchArms;
   private interp: EventsInterpreter | null = null;
   private readonly waiters = new Set<() => void>();
+  private readonly coalesceWaiters = new Map<CoalesceTag, Set<() => void>>();
+  /**
+   * Batches the fold served while no round trip was listening. A dispatch
+   * that queues behind a busy interpreter resolves instantly, so its answer
+   * can land after the caller moved on; stashing it here (instead of
+   * dropping it) keeps the claimed items deliverable instead of fenced
+   * behind an unacked claim. drain() serves the stash first.
+   */
+  private readonly stashedBatches: Batch[] = [];
   private parkedWaiters = 0;
   private closed = false;
   private tail: Promise<void> = Promise.resolve();
@@ -180,6 +190,50 @@ export class Delivery {
     });
   }
 
+  /**
+   * Park until the fold's coalesce timer for tag elapses, an arrival wakes
+   * the shared waiter set, or the signal aborts. Register here BEFORE
+   * dispatching coalesce.request, so the elapsed wake cannot land before
+   * the waiter exists. The fold owns the timing; this only holds the wait.
+   */
+  private parkCoalesce(tag: CoalesceTag, signal?: AbortSignal): {waited: Promise<void>; release(): void} {
+    let resolveWaited: (() => void) | undefined;
+    const waited = new Promise<void>(resolve => {
+      resolveWaited = resolve;
+    });
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', done);
+      this.waiters.delete(done);
+      this.coalesceWaiters.get(tag)?.delete(done);
+      resolveWaited?.();
+    };
+    this.waiters.add(done);
+    let tagged = this.coalesceWaiters.get(tag);
+    if (!tagged) {
+      tagged = new Set();
+      this.coalesceWaiters.set(tag, tagged);
+    }
+    tagged.add(done);
+    signal?.addEventListener('abort', done, {once: true});
+    if (this.closed || signal?.aborted) done();
+    return {
+      waited,
+      release: () => {
+        done();
+      },
+    };
+  }
+
+  /** Fold-timer wake: resolve every waiter parked for the elapsed tag. */
+  private wakeCoalesce(tag: CoalesceTag): void {
+    const waiting = this.coalesceWaiters.get(tag);
+    if (!waiting || waiting.size === 0) return;
+    for (const done of [...waiting]) done();
+  }
+
   private async ready(): Promise<EventsInterpreter | null> {
     if (this.closed) return null;
     if (!this.interp) {
@@ -195,6 +249,9 @@ export class Delivery {
           this.notices.push(text);
           if (this.notices.length > MAX_NOTICES) this.notices.splice(0, this.notices.length - MAX_NOTICES);
           this.schedule();
+        },
+        coalesceElapsed: tag => {
+          this.wakeCoalesce(tag);
         },
         // Transport arms without an attached runner are no-ops; notifyStatus
         // without a watch id comes from the delivery fold and stays quiet.
@@ -237,12 +294,23 @@ export class Delivery {
   private answer(batch: BatchView | undefined): void {
     const pending = this.pendingRespond;
     this.pendingRespond = null;
-    if (!pending) return;
-    if (batch === undefined) {
-      pending(undefined);
+    if (pending) {
+      if (batch === undefined) {
+        pending(undefined);
+        return;
+      }
+      pending(this.materialize(batch));
       return;
     }
-    pending(this.materialize(batch));
+    // No round trip is listening (a queued dispatch resolved before its
+    // serve completed). Stash the batch for the next drain instead of
+    // dropping it: dropping would fence the claimed items behind an
+    // unacked claim the host can never release.
+    if (batch === undefined) return;
+    const stashed = this.materialize(batch);
+    if (stashed === undefined) return;
+    this.stashedBatches.push(stashed);
+    this.schedule();
   }
 
   /** Best-effort fold notification that needs no reply (e.g. waiter counts). */
@@ -373,9 +441,25 @@ export class Delivery {
       if (batch) return {batch, notices: this.takeNotices()};
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
-      await this.waitForSignal(Math.min(this.coalesceMs, remaining), signal);
+      const ms = Math.min(this.coalesceMs, remaining);
+      const interp = await this.ready();
       if (this.closed || signal?.aborted) break;
-      await new Promise(resolve => setTimeout(resolve, Math.min(this.coalesceMs, Math.max(0, deadline - Date.now()))));
+      if (interp === null) {
+        // Fold unreachable (storeless): preserve the deadline with the
+        // arrival/abort waiter instead of spinning.
+        await this.waitForSignal(ms, signal);
+        continue;
+      }
+      const gate = this.parkCoalesce('relay', signal);
+      try {
+        await interp.dispatchDelivery({type: 'coalesce.request', tag: 'relay', ms});
+        if (this.closed || signal?.aborted) break;
+        await gate.waited;
+      } catch {
+        // Lost the race with close; the loop head re-checks and exits.
+      } finally {
+        gate.release();
+      }
     }
     return {notices: this.takeNotices()};
   }
@@ -392,13 +476,34 @@ export class Delivery {
     const deadline = Date.now() + Math.max(0, waitMs);
     try {
       while (!this.closed && !signal?.aborted) {
+        // drain() serves the stash first: a serve that outlived its round
+        // trip is still deliverable work, never a reason to claim again.
         const batch = await this.drain();
         if (batch) return {batch, notices: this.takeNotices()};
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
-        await this.waitForSignal(Math.min(this.coalesceMs, remaining), signal);
+        const ms = Math.min(this.coalesceMs, remaining);
+        const interp = await this.ready();
         if (this.closed || signal?.aborted) break;
-        await new Promise(resolve => setTimeout(resolve, Math.min(this.coalesceMs, Math.max(0, deadline - Date.now()))));
+        if (interp === null) {
+          // Fold unreachable (storeless): preserve the deadline with the
+          // arrival/abort waiter instead of spinning.
+          await this.waitForSignal(ms, signal);
+          continue;
+        }
+        // Register before arming: the elapsed wake cannot land before the
+        // waiter exists. A queued dispatch still resolves instantly, but its
+        // late answer lands in the stash above instead of fencing the items.
+        const gate = this.parkCoalesce('wait', signal);
+        try {
+          await interp.dispatchDelivery({type: 'coalesce.request', tag: 'wait', ms});
+          if (this.closed || signal?.aborted) break;
+          await gate.waited;
+        } catch {
+          // Lost the race with close; the loop head re-checks and exits.
+        } finally {
+          gate.release();
+        }
       }
       return {notices: this.takeNotices()};
     } finally {
@@ -414,6 +519,8 @@ export class Delivery {
    * bridges never drain the same item.
    */
   async drain(maxEvents?: number): Promise<Batch | undefined> {
+    const stashed = this.stashedBatches.shift();
+    if (stashed) return stashed;
     const cap = maxEvents === undefined ? MAX_BATCH_ITEMS : Math.max(1, Math.min(MAX_BATCH_ITEMS, Math.floor(maxEvents)));
     return this.roundTrip({type: 'drain.requested', maxEvents: cap, maxBytes: MAX_BATCH_BYTES});
   }

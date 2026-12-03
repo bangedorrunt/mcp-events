@@ -107,9 +107,19 @@ export type DeliveryMsg =
   | {type: 'claim.renewed'; claimId: ClaimId}
   | {type: 'store.failed'; error: string; readableQueue: PendingItemV1[]; op: StoreOp}
   | {type: 'store.ready'}
-  | {type: 'timer.elapsed'; tag: 'renew' | 'store-retry'}
+  | {type: 'timer.elapsed'; tag: 'renew' | 'store-retry' | CoalesceTag}
   | {type: 'waiter.parked'} | {type: 'waiter.unparked'}
+  | {type: 'coalesce.request'; tag: CoalesceTag; ms: number}
   | {type: 'closed'};
+
+/**
+ * Coalesce-wait ownership. The relay long-poll and parked wait_events
+ * waiters share one delivery fold but arm independent timers: a shared tag
+ * would let one loop's re-arm shift the other's deadline (and a cancel
+ * would break it outright). Per-kind tags keep every deadline exact while
+ * the fold stays stateless about the waits themselves.
+ */
+export type CoalesceTag = 'wait' | 'relay';
 
 export type DeliveryCmd =
   | {type: 'store.claim'; owner: string; max: number; ceilingMs: number; watchKey?: string}
@@ -118,9 +128,10 @@ export type DeliveryCmd =
   | {type: 'store.renew'; claimId: ClaimId}
   | {type: 'store.dropStatus'; claimId: ClaimId; itemIds: ItemId[]}
   | {type: 'store.reseed'; items: PendingItemV1[] }
-  | {type: 'timer.schedule'; tag: 'renew' | 'store-retry'; ms: number}
-  | {type: 'timer.cancel'; tag: 'renew' | 'store-retry'}
+  | {type: 'timer.schedule'; tag: 'renew' | 'store-retry' | CoalesceTag; ms: number}
+  | {type: 'timer.cancel'; tag: 'renew' | 'store-retry' | CoalesceTag}
   | {type: 'notify.text'; text: string}
+  | {type: 'notify.coalesced'; tag: CoalesceTag}
   | {type: 'respond.batch'; batch: BatchView}
   | {type: 'respond.empty'; reason: string};
 
@@ -605,6 +616,12 @@ export function createDeliveryFold(options: {owner: string; claimCeilingMs?: num
         return {model: next, cmds: [{type: 'timer.cancel', tag: 'store-retry'}]};
       }
       case 'timer.elapsed': {
+        if (msg.tag === 'wait' || msg.tag === 'relay') {
+          // Coalesce wait elapsed: wake the host loop, which re-demands.
+          // Firing consumes the arm; a loop that keeps waiting re-arms, so
+          // no cancel bookkeeping is needed and no live timer is ever cut.
+          return {model, cmds: [{type: 'notify.coalesced', tag: msg.tag}]};
+        }
         if (msg.tag === 'store-retry') {
           if (model.persistence.kind !== 'degraded') return {model, cmds: []};
           // Re-emit the pending claim so recovery is automatic. With no
@@ -645,6 +662,12 @@ export function createDeliveryFold(options: {owner: string; claimCeilingMs?: num
       case 'waiter.unparked': {
         const next: DeliveryModel = {...model, parkedWaiters: Math.max(0, model.parkedWaiters - 1)};
         return {model: next, cmds: []};
+      }
+      case 'coalesce.request': {
+        // Arm (or re-arm: latest wins) the loop's coalesce timer. The host
+        // registered its waiter before dispatching, so the elapsed wake
+        // cannot land before the waiter exists.
+        return {model, cmds: [{type: 'timer.schedule', tag: msg.tag, ms: Math.max(0, msg.ms)}]};
       }
       default:
         return {model, cmds: []};

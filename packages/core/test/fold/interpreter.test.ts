@@ -151,6 +151,7 @@ type ArmCalls = {
   transportOpenStream: Array<string | null>;
   deliverObservation: unknown[];
   checkpointWrite: Array<string | null>;
+  coalesceElapsed: string[];
   /** Cross-arm order log for deliver-then-advance proofs. */
   order: string[];
 };
@@ -168,6 +169,7 @@ function recordingArms(): {arms: HostArms; calls: ArmCalls} {
     transportOpenStream: [],
     deliverObservation: [],
     checkpointWrite: [],
+    coalesceElapsed: [],
     order: [],
   };
   const arms: HostArms = {
@@ -207,6 +209,9 @@ function recordingArms(): {arms: HostArms; calls: ArmCalls} {
     checkpointWrite: async cursor => {
       calls.checkpointWrite.push(cursor);
       calls.order.push(`checkpoint:${cursor ?? 'null'}`);
+    },
+    coalesceElapsed: async tag => {
+      calls.coalesceElapsed.push(tag);
     },
   };
   return {arms, calls};
@@ -652,5 +657,20 @@ describe('clientSettled', () => {
     expect(calls.transportFetchPage).toHaveLength(1);
     interp.close();
     await expect(settled).resolves.toMatchObject({status: {state: 'retrying'}});
+  });
+});
+
+describe('coalesce timer arm (bd-alfv0 item 1)', () => {
+  it('arms the fold timer and wakes the host arm when it elapses', async () => {
+    const {timers, calls, interp} = setup();
+    await interp.start();
+    await interp.dispatchDelivery({type: 'coalesce.request', tag: 'wait', ms: 40});
+    const armed = [...timers.pending.values()].filter(timer => timer.tag === 'wait');
+    expect(armed).toHaveLength(1);
+    expect(armed[0]!.ms).toBe(40);
+    timers.fireTag('wait');
+    await vi.waitFor(() => expect(calls.coalesceElapsed).toEqual(['wait']));
+    expect(interp.errors).toEqual([]);
+    interp.close();
   });
 });

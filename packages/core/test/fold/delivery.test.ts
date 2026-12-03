@@ -501,3 +501,32 @@ describe('delivery fold', () => {
     expect(ask(stored(['e1'], 'c1'))).toEqual([{type: 'timer.schedule', tag: 'renew', ms: 100}]);
   });
 });
+
+describe('coalesce timer (bd-alfv0 item 1)', () => {
+  it('arms one timer per waiter kind on coalesce.request', () => {
+    const t = rig();
+    expect(t.ask({type: 'coalesce.request', tag: 'wait', ms: 40})).toEqual([
+      {type: 'timer.schedule', tag: 'wait', ms: 40},
+    ]);
+    // The relay arms independently: re-arming one kind never shifts the other.
+    expect(t.ask({type: 'coalesce.request', tag: 'relay', ms: 25})).toEqual([
+      {type: 'timer.schedule', tag: 'relay', ms: 25},
+    ]);
+  });
+
+  it('wakes only the elapsed waiter kind', () => {
+    const t = rig();
+    t.ask({type: 'coalesce.request', tag: 'wait', ms: 40});
+    t.ask({type: 'coalesce.request', tag: 'relay', ms: 25});
+    expect(t.ask({type: 'timer.elapsed', tag: 'relay'})).toEqual([
+      {type: 'notify.coalesced', tag: 'relay'},
+    ]);
+  });
+
+  it('ignores coalesce requests once closed', () => {
+    const t = rig();
+    t.ask({type: 'closed'});
+    expect(t.get().kind).toBe('closed');
+    expect(t.ask({type: 'coalesce.request', tag: 'wait', ms: 40})).toEqual([]);
+  });
+});

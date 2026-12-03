@@ -301,6 +301,20 @@ describe('Delivery', () => {
     expect(state.size).toBe(0);
   });
 
+  it('wait resolves at the deadline on the fold coalesce timer with no arrivals', async () => {
+    const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
+    const delivery = new Delivery(state, {scope: 'conv-deadline', coalesceMs: 20});
+    const start = Date.now();
+    const result = await delivery.wait(150);
+    const elapsed = Date.now() - start;
+    expect(result.batch).toBeUndefined();
+    // Deadline, not instant and not hanging: the fold timer owns the wait.
+    expect(elapsed).toBeGreaterThanOrEqual(120);
+    expect(elapsed).toBeLessThan(10_000);
+    expect(delivery.hasParkedWaiter).toBe(false);
+    delivery.close();
+  }, 30_000);
+
   it('redelivers an unacked drain after the claim ceiling but never an acked one', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
     // Frozen timers: nothing renews, so every claim lapses on schedule and

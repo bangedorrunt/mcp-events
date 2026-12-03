@@ -24,6 +24,7 @@ import {
   initialDelivery,
   type BatchView,
   type ClaimId,
+  type CoalesceTag,
   type DeliveryCmd,
   type DeliveryFold,
   type DeliveryModel,
@@ -80,6 +81,12 @@ export interface HostArms {
   notifyStatus(status: ClientModel['status'], watchId?: string): void | Promise<void>;
   respondBatch(batch: BatchView): void | Promise<void>;
   respondEmpty(reason: string): void | Promise<void>;
+  /**
+   * Wake the parked coalesce waiter for a tag whose fold timer elapsed.
+   * Optional: only hosts that arm coalesce timers implement it; the fold
+   * only emits notify.coalesced after a coalesce.request armed one.
+   */
+  coalesceElapsed?(tag: CoalesceTag): void | Promise<void>;
   persistPhase(watchId: string, phase: WatchPhase, status: WatchStatus): void | Promise<void>;
   clientStart(watchId: string): void | Promise<void>;
   clientStop(watchId: string): void | Promise<void>;
@@ -439,7 +446,7 @@ export class EventsInterpreter {
     this.timerHandles.delete(`${slotKey(slot)}:${tag}`);
     const now = this.clock();
     if (slot.kind === 'delivery') {
-      if (tag === 'renew' || tag === 'store-retry') {
+      if (tag === 'renew' || tag === 'store-retry' || tag === 'wait' || tag === 'relay') {
         void this.dispatch(slot, async () => {
           const result = this.deliveryFold(this.delivery, {type: 'timer.elapsed', tag});
           this.delivery = result.model;
@@ -695,6 +702,10 @@ export class EventsInterpreter {
         }
         case 'respond.empty': {
           await this.callHost(() => this.arms.respondEmpty(cmd.reason));
+          break;
+        }
+        case 'notify.coalesced': {
+          await this.callHost(() => this.arms.coalesceElapsed?.(cmd.tag));
           break;
         }
         case 'persist.phase': {

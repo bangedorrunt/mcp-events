@@ -161,6 +161,7 @@ export {
   type DeliveryMsg,
   type DeliveryCmd,
   type DeliveryFold,
+  type CoalesceTag,
   type Persistence,
   type StoreOp,
   type PendingServe,
