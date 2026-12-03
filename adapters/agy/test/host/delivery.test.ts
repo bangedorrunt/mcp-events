@@ -29,6 +29,48 @@ function neverTimers(): TimerControl {
   return {schedule: () => 0, cancel: () => {}};
 }
 
+/** Controllable clock: claim expiry follows fake time, never wall sleeps. */
+function fakeClock(startMs = 1_700_000_000_000) {
+  let nowMs = startMs;
+  return {
+    now: () => new Date(nowMs),
+    advance: (ms: number) => { nowMs += ms; },
+  };
+}
+
+/** Scripted timers: renewal fires only when the test fires it. Firing then
+ * awaiting any delivery round trip flushes the interpreter queue (single
+ * global dispatch order), so no wall-clock sleep is needed. */
+function scriptedTimers() {
+  const pending: Array<{tag: string; fire: () => void}> = [];
+  return {
+    control: {
+      schedule: (tag: string, _ms: number, fire: () => void): unknown => {
+        const entry = {tag, fire};
+        pending.push(entry);
+        return entry;
+      },
+      cancel: (handle: unknown): void => {
+        const i = pending.indexOf(handle as {tag: string; fire: () => void});
+        if (i >= 0) pending.splice(i, 1);
+      },
+    } satisfies TimerControl,
+    pending,
+  };
+}
+
+/** Event wait: poll until ready without wall-clock sleeps. setImmediate ticks
+ * only pump the event loop; the iteration cap fails fast when broken. */
+async function pollUntil<T>(fn: () => Promise<T | undefined>, ready: (v: T | undefined) => boolean, cap = 2000): Promise<T | undefined> {
+  let v: T | undefined;
+  for (let i = 0; i < cap; i++) {
+    v = await fn();
+    if (ready(v)) return v;
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+  return v;
+}
+
 describe('Delivery', () => {
   it('uses stable fold batch ids and filters out status-only observations', async () => {
     const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
@@ -95,14 +137,9 @@ describe('Delivery', () => {
     expect(offered.events).toHaveLength(1);
     expect(first.release(offered.batchId)).toBe(true);
 
-    // Released claims are claimable again right away: poll with a deadline so
-    // slow CI still passes while the async core release lands.
-    let taken = await second.offerForRelay();
-    const deadline = Date.now() + 10000;
-    while (!taken && Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 25));
-      taken = await second.offerForRelay();
-    }
+    // Released claims are claimable again right away: poll until the async
+    // core release lands.
+    const taken = await pollUntil(() => second.offerForRelay(), v => v !== undefined);
     expect(taken?.events).toHaveLength(1);
     expect(await second.ack(taken!.batchId)).toBe(true);
     expect(state.size).toBe(0);
@@ -111,9 +148,10 @@ describe('Delivery', () => {
   }, 30000);
 
   it('an unreleased batch waits for the claim ceiling before another bridge takes it', async () => {
-    const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
-    // Frozen timers: the first bridge never renews, so its claim lapses on
-    // schedule and the second bridge takes over exactly once.
+    const clock = fakeClock();
+    const state = new SessionState(undefined, {inbox: INBOX_LIMITS, now: clock.now});
+    // Frozen timers: the first bridge never renews, so its claim lapses as
+    // soon as fake time passes the ceiling; the second bridge takes over.
     const first = new Delivery(state, {scope: 'conv-expire-a', claimCeilingMs: 300, timers: neverTimers()});
     const second = new Delivery(state, {scope: 'conv-expire-b', claimCeilingMs: 300});
     await state.accept(makeEvent(2));
@@ -124,14 +162,9 @@ describe('Delivery', () => {
     expect(await second.offerForRelay()).toBeUndefined();
 
     // Past the ceiling the lapsed claim frees the items; the second bridge
-    // takes over once.
-    await new Promise(resolve => setTimeout(resolve, 450));
-    let retaken = await second.offerForRelay();
-    const deadline = Date.now() + 10000;
-    while (!retaken && Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 25));
-      retaken = await second.offerForRelay();
-    }
+    // takes over once. No wall sleep: expiry follows the fake clock.
+    clock.advance(500);
+    const retaken = await pollUntil(() => second.offerForRelay(), v => v !== undefined);
     expect(retaken?.events).toHaveLength(1);
     expect(await second.ack(retaken!.batchId)).toBe(true);
     expect(state.size).toBe(0);
@@ -140,22 +173,31 @@ describe('Delivery', () => {
   }, 30000);
 
   it('renews a held offer past the claim ceiling so no second bridge can take it', async () => {
-    const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
-    // Generous ceiling: renewal ticks every ceiling/3, so the test needs a
-    // jitter budget well above event-loop stalls under parallel-suite load.
-    // A 100ms ceiling (33ms period) flakes; 500ms (166ms period) does not.
-    const first = new Delivery(state, {scope: 'conv-hold-a', claimCeilingMs: 500});
-    const second = new Delivery(state, {scope: 'conv-hold-b', claimCeilingMs: 500});
+    const clock = fakeClock();
+    const state = new SessionState(undefined, {inbox: INBOX_LIMITS, now: clock.now});
+    // Scripted renewal: the test fires each renew tick while fake time crosses
+    // several ceilings, so no wall sleep is needed and load cannot starve it.
+    const scripted = scriptedTimers();
+    const first = new Delivery(state, {scope: 'conv-hold-a', claimCeilingMs: 500, timers: scripted.control});
+    const second = new Delivery(state, {scope: 'conv-hold-b', claimCeilingMs: 500, timers: scripted.control});
     await state.accept(makeEvent(1));
 
     const offered = (await first.offerForRelay())!;
     expect(offered.events).toHaveLength(1);
 
-    // The hold outlives the ceiling several times over, but renewal keeps
-    // the claim live: no second bridge can take it, and the ack still lands
-    // on the live claim.
-    await new Promise(resolve => setTimeout(resolve, 1500));
-    expect(await second.offerForRelay()).toBeUndefined();
+    // Cross three ceilings one renew period at a time: each fired tick
+    // refreshes claimedAt to fake now, so the hold stays live throughout and
+    // no second bridge can take it. A fired timer queues interpreter work
+    // without waiting for it, so the next demand may resolve instantly while
+    // the renew is still queued (the late serve stashes); poll until a
+    // demand gets a full drain and re-serves the memo.
+    for (let i = 0; i < 9; i++) {
+      clock.advance(500 / 3);
+      for (const entry of scripted.pending.splice(0).filter(e => e.tag === 'renew')) entry.fire();
+      const re = await pollUntil(() => first.offerForRelay(), v => v?.batchId === offered.batchId);
+      expect(re?.batchId).toBe(offered.batchId);
+      expect(await second.offerForRelay()).toBeUndefined();
+    }
 
     // Once acked the items are gone for everyone.
     expect(await first.ack(offered.batchId)).toBe(true);
@@ -166,17 +208,20 @@ describe('Delivery', () => {
   }, 30000);
 
   it('drops an offered batch whose core claim lapsed and claims fresh instead', async () => {
-    const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
+    const clock = fakeClock();
+    const state = new SessionState(undefined, {inbox: INBOX_LIMITS, now: clock.now});
     const delivery = new Delivery(state, {scope: 'conv-stale', claimCeilingMs: 100, timers: neverTimers()});
     await state.accept(makeEvent(1));
 
     const offered = (await delivery.offerForRelay())!;
     expect(offered.events).toHaveLength(1);
-    // No renewal runs, so the claim lapses. The next offer probes the memo,
-    // finds the backing claim dead, and drops it (answering empty); the one
-    // after claims the freed items fresh.
-    await new Promise(resolve => setTimeout(resolve, 250));
-    expect(await delivery.offerForRelay()).toBeUndefined();
+    // No renewal runs, so advancing fake time past the ceiling lapses the
+    // claim. The next offer probes the memo, finds the backing claim dead,
+    // and drops it (answering empty); the one after claims the freed items
+    // fresh.
+    clock.advance(250);
+    const dropped = await pollUntil(() => delivery.offerForRelay(), v => v === undefined);
+    expect(dropped).toBeUndefined();
     const fresh = (await delivery.offerForRelay())!;
     expect(fresh.events).toHaveLength(1);
     expect(await delivery.ack(fresh.batchId)).toBe(true);
@@ -335,9 +380,10 @@ describe('Delivery', () => {
   }, 30_000);
 
   it('redelivers an unacked drain after the claim ceiling but never an acked one', async () => {
-    const state = new SessionState(undefined, {inbox: INBOX_LIMITS});
-    // Frozen timers: nothing renews, so every claim lapses on schedule and
-    // redelivery is deterministic.
+    const clock = fakeClock();
+    const state = new SessionState(undefined, {inbox: INBOX_LIMITS, now: clock.now});
+    // Frozen timers: nothing renews, so every claim lapses when fake time
+    // passes the ceiling and redelivery is deterministic.
     const delivery = new Delivery(state, {scope: 'conv-redeliver', claimCeilingMs: 150, timers: neverTimers()});
     await state.accept(makeEvent(1));
 
@@ -356,8 +402,8 @@ describe('Delivery', () => {
 
     // Past the ceiling the lapsed claim frees the items; the next drain
     // re-serves them under the same deterministic batch id.
-    await new Promise(resolve => setTimeout(resolve, 400));
-    const redelivered = await delivery.drain();
+    clock.advance(400);
+    const redelivered = await pollUntil(() => delivery.drain(), v => v?.batchId === unacked.batchId);
     expect(redelivered?.text).toContain('evt-2');
     expect(redelivered!.batchId).toBe(unacked.batchId);
     expect(await delivery.ack(redelivered!.batchId)).toBe(true);

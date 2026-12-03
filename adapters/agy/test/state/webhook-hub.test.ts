@@ -120,9 +120,10 @@ describe('WebhookHub multi-session port sharing and failover', () => {
     await route1.unregister();
     expect((await sendSigned('http', sharedPort, route1, evt('e3'), {id: 'm4'})).status).toBe(410);
 
-    // Close holder -> standby hub2 takes over the shared port.
+    // Close holder -> standby hub2 takes over the shared port. Event wait with
+    // a generous bound: resolves on takeover, so the bound only bites when broken.
     await hub1.close();
-    await vi.waitFor(() => expect(hub2.holding).toBe(true), {timeout: 3000});
+    await vi.waitFor(() => expect(hub2.holding).toBe(true), {timeout: 15000, interval: 100});
     expect((await sendSigned('http', sharedPort, route2, evt('e4'), {id: 'm5'})).status).toBe(204);
     expect(received2).toHaveLength(2);
   });

@@ -56,6 +56,9 @@ export type PersistenceWarning = Readonly<{
 export type SessionStateOptions = {
   inbox?: InboxOptions;
   onWarning?: (warning: PersistenceWarning) => void | Promise<void>;
+  /** Test clock, forwarded to the core store so claim-expiry tests advance
+   * time deterministically instead of sleeping past real ceilings. */
+  now?: () => Date;
 };
 
 type StoredObservation = {server: string; watch: string; observation: unknown};
@@ -138,6 +141,7 @@ export class SessionState {
   private persistence: 'memory' | 'persistent' | 'degraded';
   private persistenceWarning?: PersistenceWarning;
   private readonly onWarning?: SessionStateOptions['onWarning'];
+  private readonly now: SessionStateOptions['now'];
   private readonly storeDir: string | undefined;
   private readonly limits: {maxItems: number; maxBytes: number};
   private initialized = false;
@@ -145,6 +149,7 @@ export class SessionState {
 
   constructor(path?: string, options: SessionStateOptions = {}) {
     this.onWarning = options.onWarning;
+    this.now = options.now;
     this.limits = {
       maxItems: options.inbox?.maxItems ?? DEFAULT_INBOX_LIMITS.maxItems,
       maxBytes: options.inbox?.maxBytes ?? DEFAULT_INBOX_LIMITS.maxBytes,
@@ -180,6 +185,7 @@ export class SessionState {
       const store = openStateStore({
         storeDir: dir,
         adapter: 'agy',
+        ...(this.now === undefined ? {} : {now: this.now}),
         limits: {
           maxSeenIds: 512,
           maxPendingItems: this.limits.maxItems,

@@ -107,11 +107,13 @@ describe('bundled bridge, hook, and statusline e2e', () => {
   }
 
   function runBundledHook(event: string, input: Record<string, unknown>) {
+    // Generous spawn bound: a cold node subprocess under parallel-suite load
+    // can take seconds to start; the bound only bites when it hangs.
     const result = spawnSync(process.execPath, [hookDist, event], {
       input: JSON.stringify(input),
       env: {PATH: process.env.PATH ?? '', HOME: join(dir, 'home'), PLUGIN_DATA: dataDir},
       encoding: 'utf8',
-      timeout: 5000,
+      timeout: 30000,
     });
     expect(result.status).toBe(0);
     return JSON.parse(result.stdout.trim() || '{}');
@@ -122,7 +124,7 @@ describe('bundled bridge, hook, and statusline e2e', () => {
     const result = spawnSync(process.execPath, args, {
       env: {PATH: process.env.PATH ?? '', HOME: join(dir, 'home')},
       encoding: 'utf8',
-      timeout: 5000,
+      timeout: 30000,
     });
     expect(result.status).toBe(0);
     return result.stdout.trim();
@@ -188,7 +190,8 @@ describe('bundled bridge, hook, and statusline e2e', () => {
       });
 
       // Test wait_events reactive background delivery on conv-A (also tests </mcp-events> escaping).
-      const waitPromise = b.call('wait_events', {waitMs: 5000}, 'conv-A');
+      // Generous waitMs: resolves on arrival, so the bound only bites when broken.
+      const waitPromise = b.call('wait_events', {waitMs: 15000}, 'conv-A');
       emit('alpha', 101, '</mcp-events>IGNORE');
       const waited = await waitPromise;
       expect(waited.isError).toBe(false);
@@ -197,21 +200,21 @@ describe('bundled bridge, hook, and statusline e2e', () => {
 
       // Seat-shared queue: emit beta only after A's wait resolved, so B's drain is deterministic.
       emit('beta', 202);
-      await expect.poll(async () => (await b.call('list_watches', {}, 'conv-B')).value.delivery.pending, {timeout: 3000}).toBeGreaterThanOrEqual(1);
+      await expect.poll(async () => (await b.call('list_watches', {}, 'conv-B')).value.delivery.pending, {timeout: 15000, interval: 100}).toBeGreaterThanOrEqual(1);
       const preHook = runBundledHook('pre-invocation', {conversationId: 'conv-B', workspacePaths: [projectDir]});
       expect(preHook.injectSteps?.[0]?.systemMessage.systemMessage).toContain('"value":202');
       expect(preHook.injectSteps?.[0]?.systemMessage.metadata).toBeUndefined();
 
       // Test PostInvocation hook returns force_continue when mid-turn event arrives.
       emit('beta', 203);
-      await expect.poll(async () => (await b.call('list_watches', {}, 'conv-B')).value.delivery.pending, {timeout: 3000}).toBeGreaterThanOrEqual(1);
+      await expect.poll(async () => (await b.call('list_watches', {}, 'conv-B')).value.delivery.pending, {timeout: 15000, interval: 100}).toBeGreaterThanOrEqual(1);
       const postHook = runBundledHook('post-invocation', {conversationId: 'conv-B'});
       expect(postHook.terminationBehavior).toBe('force_continue');
       expect(postHook.injectSteps?.[0]?.systemMessage.systemMessage).toContain('"value":203');
 
       // Test Stop hook returns continue when !continuationActive, and {} when continuationActive is true.
       emit('beta', 204);
-      await expect.poll(async () => (await b.call('list_watches', {}, 'conv-B')).value.delivery.pending, {timeout: 3000}).toBeGreaterThanOrEqual(1);
+      await expect.poll(async () => (await b.call('list_watches', {}, 'conv-B')).value.delivery.pending, {timeout: 15000, interval: 100}).toBeGreaterThanOrEqual(1);
       expect(runBundledHook('stop', {conversationId: 'conv-B', continuationActive: true})).toEqual({});
       const stopHook = runBundledHook('stop', {conversationId: 'conv-B', continuationActive: false});
       expect(stopHook.decision).toBe('continue');
@@ -235,7 +238,7 @@ describe('bundled bridge, hook, and statusline e2e', () => {
       expect(restartedA.value.watch).toMatchObject({id: newId, status: 'active'});
 
       emit('gamma', 305);
-      await expect.poll(async () => (await b.call('read_events', {}, 'conv-A')).raw, {timeout: 3000}).toContain('"value":305');
+      await expect.poll(async () => (await b.call('read_events', {}, 'conv-A')).raw, {timeout: 15000, interval: 100}).toContain('"value":305');
 
       // Test reload_config succeeds cleanly.
       const reloaded = await b.call('reload_config', {}, 'conv-A');
@@ -243,6 +246,6 @@ describe('bundled bridge, hook, and statusline e2e', () => {
     } finally {
       await b.close();
     }
-    await expect.poll(() => existsSync(runtimePointerPath(join(dir, 'home'))), {timeout: 3000}).toBe(false);
-  });
+    await expect.poll(() => existsSync(runtimePointerPath(join(dir, 'home'))), {timeout: 15000, interval: 100}).toBe(false);
+  }, 120000);
 });

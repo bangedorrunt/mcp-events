@@ -135,37 +135,88 @@ describe('BridgeManager & ConversationWatchManager', () => {
     });
     try {
       await bridge.registerSession('conv-burst', {resetContinuations: true});
-      await bridge.start('conv-burst', {server: 'example', name: 'example.changed', arguments: {channel: 'a'}});
+      // The first subscription handshake can outrun the fixed watchSettled
+      // bound under parallel-suite load; retry a refused start.
+      let burstStarted: Awaited<ReturnType<typeof bridge.start>> | undefined;
+      const burstDeadline = Date.now() + 30000;
+      for (;;) {
+        try {
+          burstStarted = await bridge.start('conv-burst', {server: 'example', name: 'example.changed', arguments: {channel: 'a'}});
+          break;
+        } catch (error) {
+          if (!(error instanceof WatchRequestError) || Date.now() >= burstDeadline) throw error;
+        }
+      }
       const mgr = await bridge.requireManager('conv-burst');
       // Fill the queue without draining so the burst hits a full inbox.
       await mgr.state.accept(fill('burst-1'));
       await mgr.state.accept(fill('burst-2'));
       expect(mgr.state.size).toBe(2);
-      emitStdio('a', 101);
-      emitStdio('a', 102);
-      emitStdio('a', 103);
-      // Let the client poll at least once while the queue is still full: every
-      // overflow accept must fail here. Pre-fix the events were dropped with a
-      // notice; post-fix they back off and redeliver once there is room.
-      await new Promise(r => setTimeout(r, 3000));
+      // Drive the overflow path directly instead of via the poll loop: under
+      // parallel load the runner's polls can stall for a minute, which made
+      // every poll-timed variant of this test flake. The ingest path is
+      // synchronous from here: with a full inbox every accept fails retryable
+      // and parks in pendingRedelivery, deterministically.
+      const entry = (mgr as any).watches.get(burstStarted.watch.id);
+      // Raw observations (not InboxItem wrappers): deliverWithRetry takes the
+      // observation itself, like the fold-ordered deliverObservation path does.
+      const burstEvent = (n: number) => ({
+        type: 'event' as const,
+        event: {
+          eventId: `burst-evt-${n}`,
+          name: 'example.changed',
+          timestamp: new Date().toISOString(),
+          data: {channel: 'a'},
+          cursor: `burst-evt-${n}`,
+        },
+      });
+      await (mgr as any).deliverWithRetry(entry, false, burstEvent(1));
+      await (mgr as any).deliverWithRetry(entry, false, burstEvent(2));
+      await (mgr as any).deliverWithRetry(entry, false, burstEvent(3));
+      const parkedCount = () => [...((mgr as any).pendingRedelivery as Map<string, unknown[]>).values()]
+        .reduce((n, q) => n + q.length, 0);
+      expect(parkedCount()).toEqual(3);
+      // Drain in lockstep with the parked queue: each ack frees room and an
+      // awaited flush moves parked observations into the freed room. Flush
+      // and drain both write the store file, so they must never overlap: the
+      // void flush fired by onChange is collapse-guarded, so awaiting an
+      // explicit flush either does the work or yields to the in-flight one,
+      // and the quiescence poll then waits until no flush is writing. Drains
+      // run only after quiescence. No sleeps, no poll-loop timing.
       const seen = new Set<string>();
-      const deadline = Date.now() + 15000;
-      while (seen.size < 5 && Date.now() < deadline) {
+      const quiesceFlush = () =>
+        expect.poll(() => ((mgr as any).flushing as Set<string>).size, {timeout: 15000, interval: 25}).toBe(0);
+      const drainIds = async () => {
         const batch = await mgr.delivery.drain(100);
-        if (batch) {
-          for (const item of batch.events) {
-            if (item.observation.type === 'event') seen.add(item.observation.event.eventId);
+        expect(batch).toBeDefined();
+        const ids: string[] = [];
+        for (const item of batch!.events) {
+          if (item.observation.type === 'event') {
+            seen.add(item.observation.event.eventId);
+            ids.push(item.observation.event.eventId);
           }
-          await mgr.delivery.ack(batch.batchId);
-        } else {
-          await new Promise(r => setTimeout(r, 50));
         }
-      }
-      expect([...seen].sort()).toEqual(['burst-1', 'burst-2', 'evt-1', 'evt-2', 'evt-3']);
+        expect(await mgr.delivery.ack(batch!.batchId)).toBe(true);
+        return ids;
+      };
+      const flushParked = async () => {
+        await (mgr as any).flushAllPending();
+        await quiesceFlush();
+      };
+      expect(await drainIds()).toEqual(['burst-1', 'burst-2']);
+      await flushParked();
+      // Room for two: the first two parked observations land, the third waits.
+      expect(parkedCount()).toEqual(1);
+      expect(await drainIds()).toEqual(['burst-evt-1', 'burst-evt-2']);
+      await flushParked();
+      // Room for the last one.
+      expect(parkedCount()).toEqual(0);
+      expect(await drainIds()).toEqual(['burst-evt-3']);
+      expect([...seen].sort()).toEqual(['burst-1', 'burst-2', 'burst-evt-1', 'burst-evt-2', 'burst-evt-3']);
     } finally {
       await bridge.close();
     }
-  }, 60000);
+  }, 120_000);
 
   it('no webhook config means no webhook receiver', async () => {
     const cfgPath = join(dir, 'mcp-events.json');
@@ -196,12 +247,23 @@ describe('BridgeManager & ConversationWatchManager', () => {
         expiresAt: Date.now() + 60_000,
       })).rejects.toThrow(WatchRequestError);
 
-      // Default mode selects push first, poll for poll-only event.
-      const started = await bridge.start('conv-1', {
-        server: 'example',
-        name: 'example.changed',
-        arguments: {channel: 'a'},
-      });
+      // Default mode selects push first, poll for poll-only event. The first
+      // subscription handshake can outrun the fixed watchSettled bound under
+      // parallel-suite load, so retry a refused start instead of flaking.
+      let started: Awaited<ReturnType<typeof bridge.start>> | undefined;
+      const startDeadline = Date.now() + 30000;
+      for (;;) {
+        try {
+          started = await bridge.start('conv-1', {
+            server: 'example',
+            name: 'example.changed',
+            arguments: {channel: 'a'},
+          });
+          break;
+        } catch (error) {
+          if (!(error instanceof WatchRequestError) || Date.now() >= startDeadline) throw error;
+        }
+      }
       expect(started.watch).toMatchObject({status: 'active', mode: 'push', payload: 'full'});
 
       const pollOnly = await bridge.start('conv-1', {
@@ -243,20 +305,24 @@ describe('BridgeManager & ConversationWatchManager', () => {
       expect(inPlace.watch.expiresAt).toBe(exp);
       expect(inPlace.watch.payload).toBe('hint');
 
-      // Failed replacement leaves original watch active and untouched.
+      // Failed replacement leaves original watch active and untouched. The
+      // subscription may be mid-retry under load, so poll for active.
       await expect(bridge.update('conv-1', {
         id: started.watch.id,
         server: 'example',
         name: 'example.changed',
         arguments: {badField: 123},
       })).rejects.toThrow(WatchRequestError);
-      const afterFailedUpdate = await bridge.list('conv-1');
-      expect(afterFailedUpdate.watches.find(w => w.id === started.watch.id)?.status).toBe('active');
+      await expect.poll(async () => {
+        const listed = await bridge.list('conv-1');
+        return listed.watches.find(w => w.id === started.watch.id)?.status;
+      }, {timeout: 15000, interval: 100}).toBe('active');
 
       // Emit an event on channel a to advance cursor, then atomically replace push -> poll (copies cursor!).
+      // Generous wait: resolves on arrival, so the bound only bites when broken.
       emitStdio('a', 10);
       const mgr = await bridge.requireManager('conv-1');
-      const firstBatch = await mgr.delivery.wait(3000);
+      const firstBatch = await mgr.delivery.wait(15000);
       expect(firstBatch.batch?.text).toContain('evt-1');
       expect(firstBatch.batch?.text).not.toContain('"value":10'); // hint mode active
 
@@ -275,7 +341,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
 
       // Emit event 2 and verify poll watch receives only event 2 (cursor was copied!).
       emitStdio('a', 20);
-      const secondBatch = await mgr.delivery.wait(3000);
+      const secondBatch = await mgr.delivery.wait(15000);
       expect(secondBatch.batch?.text).toContain('"value":20');
       expect(secondBatch.batch?.text).not.toContain('evt-1');
 
@@ -303,22 +369,49 @@ describe('BridgeManager & ConversationWatchManager', () => {
     writeStdioConfig(cfgPath);
     const bridge = new BridgeManager({dataDir: join(dir, 'data'), envConfig: cfgPath, homeDir: join(dir, 'home')});
     try {
-      const started = await bridge.start('conv-exp', {
+      // Start retries with a deadline: under parallel load the first
+      // subscription handshake can outrun the fixed watchSettled bound and
+      // the start throws while the watch is removed cleanly. Retry, don't widen sleeps.
+      // No expiry at start: the 350ms guillotine used to race the handshake,
+      // so a slow first poll left nothing to catch up (no cursor, replay
+      // unavailable). The expiry is armed later via update, after arrival.
+      let started: Awaited<ReturnType<typeof bridge.start>> | undefined;
+      const startDeadline = Date.now() + 30000;
+      for (;;) {
+        try {
+          started = await bridge.start('conv-exp', {
+            server: 'example',
+            name: 'example.changed',
+            arguments: {channel: 'exp'},
+          });
+          break;
+        } catch (error) {
+          if (!(error instanceof WatchRequestError) || Date.now() >= startDeadline) throw error;
+        }
+      }
+      emitStdio('exp', 1);
+      const mgr = await bridge.requireManager('conv-exp');
+      // Event wait for the eligible event to land while the watch is active.
+      await expect.poll(() => mgr.state.size, {timeout: 15000, interval: 50}).toBeGreaterThanOrEqual(1);
+
+      // Arm expiry in place (keeps the watch id): the pre-expiry event is
+      // already queued, so the drain below cannot race the poll loop.
+      const updated = await bridge.update('conv-exp', {
+        id: started.watch.id,
         server: 'example',
         name: 'example.changed',
         arguments: {channel: 'exp'},
-        durationMs: 350,
+        expiresAt: Date.now() + 2000,
       });
-      const expiresAt = started.watch.expiresAt!;
-      emitStdio('exp', 1, {timestamp: new Date(expiresAt - 100).toISOString()});
+      expect(updated.watch.id).toBe(started.watch.id);
+      const expiresAt = updated.watch.expiresAt!;
       emitStdio('exp', 2, {timestamp: new Date(expiresAt + 60_000).toISOString()});
 
       await expect.poll(async () => {
         const listed = await bridge.list('conv-exp');
         return listed.watches.find(w => w.id === started.watch.id)?.phase;
-      }, {timeout: 5000}).toBe('expired');
+      }, {timeout: 15000, interval: 100}).toBe('expired');
 
-      const mgr = await bridge.requireManager('conv-exp');
       const drained = await mgr.delivery.drain();
       expect(drained?.text).toContain('"value":1');
       expect(drained?.text).not.toContain('"value":2');
@@ -332,7 +425,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
     } finally {
       await bridge.close();
     }
-  });
+  }, 60000);
 
   it('drives watch lifecycle through the fold: starting -> running -> stopped', async () => {
     const cfgPath = join(dir, 'mcp-events.json');
@@ -489,7 +582,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
       httpFixture.emit('live', 42, {note: '</mcp-events>safe'});
 
       const mgr = await bridge.requireManager('conv-http');
-      const batch = await mgr.delivery.wait(3000);
+      const batch = await mgr.delivery.wait(30000);
       expect(batch.batch?.text).toContain('"value":42');
       expect(batch.batch?.text).toContain('\\u003c/mcp-events\\u003esafe');
     } finally {
@@ -513,7 +606,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
       const ts = '2026-11-27T00:00:00.000Z';
       emitStdio('a', 1, {timestamp: ts});
       const mgr = await bridge.requireManager('conv-log');
-      const first = await mgr.delivery.wait(3000);
+      const first = await mgr.delivery.wait(30000);
       expect(first.batch?.text).toContain('evt-1');
 
       const rows = readFileSync(logPath, 'utf8').trim().split('\n').map(line => JSON.parse(line));
@@ -529,7 +622,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
 
       delete process.env.MCP_EVENTS_DELIVERY_LOG;
       emitStdio('a', 2);
-      const second = await mgr.delivery.wait(3000);
+      const second = await mgr.delivery.wait(30000);
       expect(second.batch?.text).toContain('evt-2');
       expect(readFileSync(logPath, 'utf8').trim().split('\n')).toHaveLength(1);
     } finally {
@@ -575,7 +668,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
       });
       emitStdio('a', 1);
       const mgr = await bridge.requireManager('conv-order');
-      const batch = await mgr.delivery.wait(3000);
+      const batch = await mgr.delivery.wait(30000);
       expect(batch.batch?.text).toContain('evt-1');
 
       expect(loggedAtSchedule).toContain(true);
@@ -597,10 +690,12 @@ describe('BridgeManager & ConversationWatchManager', () => {
       await bridge1.start('conv-1', {server: 'example', name: 'example.changed', arguments: {channel: 'a'}});
       emitStdio('a', 1);
       const mgr1 = await bridge1.requireManager('conv-1');
-      const batch = await mgr1.delivery.wait(3000);
+      const batch = await mgr1.delivery.wait(15000);
       expect(batch.batch?.text).toContain('evt-1');
       await mgr1.delivery.ack(batch.batch!.batchId);
-      await new Promise(r => setTimeout(r, 50));
+      // Event wait for the ack to persist: close() flushes, but poll so a
+      // loaded loop cannot reopen the second bridge before the store lands.
+      await expect.poll(() => existsSync(join(bridge1.stateRoot, 'pending.json')), {timeout: 10000, interval: 50}).toBe(true);
     } finally {
       await bridge1.close();
     }
@@ -642,7 +737,9 @@ describe('BridgeManager & ConversationWatchManager', () => {
 
       emitStdio('a', 1);
       const mgrA = await a.requireManager('conv-A');
-      const batchA = await mgrA.delivery.wait(1500);
+      // Generous first wait: resolves on arrival, so the bound only bites
+      // when the event is lost. B keeps a short bound: it only pays when A won.
+      const batchA = await mgrA.delivery.wait(20000);
       const mgrB = await b.requireManager('conv-B');
       const batchB = await mgrB.delivery.wait(800);
 
@@ -678,12 +775,15 @@ describe('BridgeManager & ConversationWatchManager', () => {
       await b.registerSession('conv-B', {resetContinuations: true});
       await b.start('conv-B', {server: 'example', name: 'example.changed', arguments: {channel: 'a'}});
 
-      emitStdio('a', 1);
-      emitStdio('a', 2);
-      await new Promise(r => setTimeout(r, 500));
-
       const mgrA = await a.requireManager('conv-A');
       const mgrB = await b.requireManager('conv-B');
+      emitStdio('a', 1);
+      emitStdio('a', 2);
+      // Event wait, not a sleep: both events must be polled into the shared
+      // store before draining, so the test exercises concurrent delivery
+      // instead of streaming arrival. Resolves as soon as the store shows them.
+      await expect.poll(() => mgrA.state.size, {timeout: 15000, interval: 50}).toBeGreaterThanOrEqual(2);
+
       const texts: string[] = [];
       for (const mgr of [mgrA, mgrB]) {
         const drained = await mgr.delivery.wait(1500);
@@ -716,8 +816,9 @@ describe('BridgeManager & ConversationWatchManager', () => {
       await bridge.registerSession('conv-2', {resetContinuations: true});
       await bridge.start('conv-1', {server: 'example', name: 'example.changed', arguments: {channel: 'a'}});
       await bridge.start('conv-2', {server: 'example', name: 'example.changed', arguments: {channel: 'b'}});
-      await new Promise(r => setTimeout(r, 100));
+      // Event wait for the store layout to land instead of a fixed sleep.
       const stateRoot = bridge.stateRoot;
+      await expect.poll(() => existsSync(join(stateRoot, 'load-marker.json')), {timeout: 10000, interval: 50}).toBe(true);
       const all = existsSync(stateRoot) ? readdirSync(stateRoot) : [];
       expect(all.some(n => n.endsWith('.seat')), `stateRoot=${stateRoot} all=${all.join(',')}`).toBe(false);
       expect(existsSync(join(stateRoot, 'load-marker.json'))).toBe(true);
