@@ -289,6 +289,9 @@ export class WatchManager {
       throw new WatchRequestError(`Watch ID "${input.id}" belongs to a conversational watch`)
     }
     const modeConfigured = input.mode !== undefined
+    // A reload that omits sessionID re-adopts the stored binding (bd-mzap5
+    // S17): only an explicitly named *different* session is a mismatch.
+    const sessionMismatch = input.sessionID !== undefined && stored.sessionID !== input.sessionID
     const mismatch = stored.server !== input.server
       || stored.name !== input.name
       || canonical(stored.arguments) !== canonical(input.arguments)
@@ -296,7 +299,7 @@ export class WatchManager {
       || stored.maxEvents !== input.maxEvents
       || (stored.modeConfigured !== undefined && stored.modeConfigured !== modeConfigured)
       || (modeConfigured && stored.mode !== input.mode)
-      || stored.sessionID !== input.sessionID
+      || sessionMismatch
       || stored.payload !== input.payload
       || stored.ttlMs !== input.ttlMs
       || stored.maxAgeMs !== input.maxAgeMs

@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { describe, expect, it, vi } from "vitest"
 import { parseOptions } from "../src/config.js"
 import { EventsClient } from "@mcp-events/core"
@@ -252,6 +255,73 @@ describe("WatchManager lifecycle", () => {
       EventsClient.prototype.connect = originalConnect
       await manager.close()
       await fixture.close()
+    }
+  })
+
+  it("reload without a sessionID re-adopts the bound session instead of failing reconcile (bd-mzap5 S17)", async () => {
+    const { startEventsServer } = await import("./fixtures/events-server.mjs")
+    const fixture = await startEventsServer()
+    const dir = mkdtempSync(join(tmpdir(), "oc-mcp-events-s17-"))
+    const options = () => parseOptions({
+      servers: { fixture: { transport: "http", url: fixture.url } },
+      watches: [{ id: "watch-a", server: "fixture", name: "test.push", mode: "push", sessionDelivery: "queue", maxEvents: 50 }],
+      stateDir: dir,
+    })
+    try {
+      const manager = new WatchManager(options(), "/project", { storage: storage(), session: session() })
+      try {
+        await manager.start()
+        const entry = (manager as any).watches.get("watch-a")
+        // Simulate a prior delivery having bound the session.
+        expect(await entry.store.bindSessionID("ses_root")).toBe(true)
+      } finally {
+        await manager.close().catch(() => {})
+      }
+      const reloaded = new WatchManager(options(), "/project", { storage: storage(), session: session() })
+      try {
+        // Same project reload with no sessionID in config: adopts the stored
+        // binding instead of throwing "differs from its stored definition".
+        await reloaded.start()
+        const entry = (reloaded as any).watches.get("watch-a")
+        expect(entry.store.definition.sessionID).toBe("ses_root")
+        await waitFor(() => reloaded.summary("watch-a")?.status === "active")
+      } finally {
+        await reloaded.close().catch(() => {})
+      }
+    } finally {
+      await fixture.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("reload with a different sessionID still fails reconcile (bd-mzap5 S17)", async () => {
+    const { startEventsServer } = await import("./fixtures/events-server.mjs")
+    const fixture = await startEventsServer()
+    const dir = mkdtempSync(join(tmpdir(), "oc-mcp-events-s17b-"))
+    const options = (sessionID?: string) => parseOptions({
+      servers: { fixture: { transport: "http", url: fixture.url } },
+      watches: [{ id: "watch-a", server: "fixture", name: "test.push", mode: "push", sessionDelivery: "queue", maxEvents: 50, ...(sessionID === undefined ? {} : { sessionID }) }],
+      stateDir: dir,
+    })
+    try {
+      const manager = new WatchManager(options(), "/project", { storage: storage(), session: session() })
+      try {
+        await manager.start()
+        const entry = (manager as any).watches.get("watch-a")
+        expect(await entry.store.bindSessionID("ses_root")).toBe(true)
+      } finally {
+        await manager.close().catch(() => {})
+      }
+      // An explicitly different session is still a config drift, not an adoption.
+      const reloaded = new WatchManager(options("ses_other"), "/project", { storage: storage(), session: session() })
+      try {
+        await expect(reloaded.start()).rejects.toThrow(/differs from its stored definition/)
+      } finally {
+        await reloaded.close().catch(() => {})
+      }
+    } finally {
+      await fixture.close()
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })
