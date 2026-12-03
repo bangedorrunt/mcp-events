@@ -301,3 +301,19 @@ describe('transport kickoff and source status', () => {
     expect(model.seenIds.ids).toEqual([]);
   });
 });
+
+describe('seen bound (bd-alfv0 table)', () => {
+  it('evicts the oldest seen id past the cap so redelivery stays bounded', () => {
+    const start = initialClient({maxSeen: 2});
+    const {model, cmds} = run(
+      [
+        {type: 'stream.event', event: evt('e1', 'c1')},
+        {type: 'stream.event', event: evt('e2', 'c2')},
+        {type: 'stream.event', event: evt('e3', 'c3')},
+      ],
+      start,
+    );
+    expect(model.seenIds.ids).toEqual(['e2', 'e3']);
+    expect(flat(cmds).filter(cmd => cmd.type === 'deliver.observation')).toHaveLength(3);
+  });
+});

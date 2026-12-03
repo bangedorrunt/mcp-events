@@ -1,5 +1,6 @@
 import {describe, expect, it, vi} from 'vitest';
 import {EventNotification, EventProtocolError, EventProtocolErrorCode} from '../../src/protocol.js';
+import {EventsClientError, EventsClientErrorCode} from '../../src/errors.js';
 import {TransportRunner, type RunnerDeps, type RunnerSpec} from '../../src/fold/transport.js';
 import type {ClientMsg} from '../../src/fold/client-protocol.js';
 import type {EventsWire} from '../../src/wire.js';
@@ -97,7 +98,7 @@ function fakeReceiver() {
 function setup(
   spec: Partial<RunnerSpec> & {mode: 'poll' | 'push' | 'webhook'},
   wire: EventsWire,
-  extra?: {receiver?: RunnerDeps['receiver']},
+  extra?: {receiver?: RunnerDeps['receiver']; validate?: RunnerDeps['validateEvent']; onRefresh?: () => void | Promise<void>},
 ) {
   const reported: ClientMsg[] = [];
   const refreshed: unknown[] = [];
@@ -121,9 +122,11 @@ function setup(
     unsubscribeTimeoutMs: 50,
     refreshCatalog: async () => {
       refreshed.push(true);
+      await extra?.onRefresh?.();
     },
     validateEvent: event => {
       validated.push(event);
+      extra?.validate?.(event);
     },
     onListChanged: () => () => {},
   };
@@ -289,5 +292,138 @@ describe('transport runner', () => {
     await runner.fetchPage(null);
     await vi.waitFor(() => expect(reported.some(msg => msg.type === 'failed' && (msg as {retryable: boolean}).retryable === false)).toBe(true));
     await expect(runner.closed).rejects.toThrow();
+  });
+});
+
+describe('transport runner coverage ports (bd-alfv0 table)', () => {
+  it('revalidates a polled event once after the refresh, then delivers it', async () => {
+    const {wire} = fakeWire({
+      poll: [{events: [occurrence('bad', 'c1')], cursor: 'c1', truncated: false, hasMore: false, nextPollMs: 0}],
+    });
+    let refreshed = false;
+    const {runner, reported} = setup({mode: 'poll', cursor: 'c0'}, wire, {
+      validate: event => {
+        if (event.eventId === 'bad' && !refreshed) {
+          throw new EventsClientError(EventsClientErrorCode.InvalidEvent, 'stale schema');
+        }
+      },
+      onRefresh: async () => {
+        refreshed = true;
+      },
+    });
+    const fetched = runner.fetchPage('c0');
+    await vi.waitFor(() => expect(reported.some(msg => msg.type === 'catalog.stale')).toBe(true));
+    await runner.relist();
+    await fetched;
+    await vi.waitFor(() => expect(reported.some(msg =>
+      msg.type === 'stream.event' && (msg as {event: {eventId: string}}).event.eventId === 'bad',
+    )).toBe(true));
+    expect(refreshed).toBe(true);
+    await runner.close();
+  });
+
+  it('bounds poll resume by resumeMaxAgeMs, honors explicit maxAgeMs, sends none fresh', async () => {
+    const page = {events: [], cursor: 'c9', truncated: false, hasMore: false, nextPollMs: 0};
+    const first = fakeWire({poll: [page]});
+    const resumed = setup({mode: 'poll', cursor: 'c0', resumeMaxAgeMs: 9}, first.wire).runner;
+    await resumed.fetchPage('c0');
+    expect(first.requests.filter(req => req.method === 'events/poll')).toHaveLength(1);
+    expect(first.requests[0]!.params.maxAgeMs).toBe(9);
+    await resumed.close();
+
+    const second = fakeWire({poll: [page]});
+    const explicit = setup({mode: 'poll', cursor: 'c0', maxAgeMs: 500, resumeMaxAgeMs: 9}, second.wire).runner;
+    await explicit.fetchPage('c0');
+    expect(second.requests[0]!.params.maxAgeMs).toBe(500);
+    await explicit.close();
+
+    const third = fakeWire({poll: [page]});
+    const fresh = setup({mode: 'poll', cursor: null, resumeMaxAgeMs: 9}, third.wire).runner;
+    await fresh.fetchPage(null);
+    expect(third.requests[0]!.params.maxAgeMs).toBeUndefined();
+    await fresh.close();
+  });
+
+  it('fails a stalled poll backlog retryable without advancing', async () => {
+    const {wire} = fakeWire({
+      poll: [{events: [], cursor: 'c0', truncated: false, hasMore: true, nextPollMs: 0}],
+    });
+    const {runner, reported} = setup({mode: 'poll', cursor: 'c0'}, wire);
+    await runner.fetchPage('c0');
+    await vi.waitFor(() => expect(reported.some(msg =>
+      msg.type === 'failed'
+      && (msg as {retryable: boolean}).retryable === true
+      && (msg as {error: string}).error.includes('did not advance'),
+    )).toBe(true));
+    expect(reported.some(msg => msg.type === 'stream.event')).toBe(false);
+    await runner.close();
+  });
+
+  it('rejects a webhook open with no receiver as an invalid option', async () => {
+    const {wire} = fakeWire({subscribe: {id: 'g1', refreshBefore: null, cursor: null, truncated: false}});
+    const {runner, reported} = setup({
+      mode: 'webhook',
+      cursor: null,
+      webhook: {identity: {routeId: 'route-1', secret: 's3cret'} as never},
+    }, wire);
+    await runner.openStream(null);
+    await vi.waitFor(() => expect(reported.some(msg =>
+      msg.type === 'failed' && (msg as {retryable: boolean}).retryable === false,
+    )).toBe(true));
+    await expect(runner.closed).rejects.toThrow(/webhook receiver/i);
+  });
+
+  it('rediscovers a terminated push stream, then delivers on reopen', async () => {
+    const terminated = new EventsClientError(
+      EventsClientErrorCode.SubscriptionTerminated,
+      'terminated',
+      {cause: new EventProtocolError({code: EventProtocolErrorCode.NotFound, message: 'gone'})},
+    );
+    const {wire} = fakeWire({
+      streams: [
+        [{throw: terminated}],
+        [
+          {method: EventNotification.Active, value: {cursor: 'c0', truncated: false}},
+          {method: EventNotification.Event, value: occurrence('e1', 'c1')},
+        ],
+      ],
+    });
+    const {runner, reported} = setup({mode: 'push', cursor: null}, wire);
+    const first = runner.openStream(null);
+    await vi.waitFor(() => expect(reported.some(msg => msg.type === 'catalog.stale')).toBe(true));
+    await runner.relist();
+    await vi.waitFor(() => expect(reported.some(msg =>
+      msg.type === 'stream.event' && (msg as {event: {eventId: string}}).event.eventId === 'e1',
+    )).toBe(true));
+    await runner.close();
+    await first;
+  });
+
+  it('rejects a no-expiry grant the watch did not ask for, accepts one it did', async () => {
+    const noExpiry = {id: 'g1', refreshBefore: null, cursor: 'c1', truncated: false};
+    const allowed = fakeWire({subscribe: noExpiry});
+    const granted = setup({
+      mode: 'webhook',
+      cursor: null,
+      ttlMs: null,
+      webhook: {identity: {routeId: 'route-1', secret: 's3cret'} as never},
+    }, allowed.wire, {receiver: fakeReceiver().receiver as never});
+    // ttlMs null means no explicit expiry request, so a null refreshBefore is fine.
+    await granted.runner.openStream(null);
+    await vi.waitFor(() => expect(granted.reported.some(msg =>
+      msg.type === 'grant.received' && (msg as {refreshInMs: number | null}).refreshInMs === null,
+    )).toBe(true));
+    await granted.runner.close();
+    const {runner: refusing, reported} = setup({
+      mode: 'webhook',
+      cursor: null,
+      ttlMs: 60_000,
+      webhook: {identity: {routeId: 'route-1', secret: 's3cret'} as never},
+    }, fakeWire({subscribe: noExpiry}).wire, {receiver: fakeReceiver().receiver as never});
+    await refusing.openStream(null);
+    await vi.waitFor(() => expect(reported.some(msg =>
+      msg.type === 'failed' && (msg as {retryable: boolean}).retryable === false,
+    )).toBe(true));
+    await expect(refusing.closed).rejects.toThrow(/no expiry/i);
   });
 });

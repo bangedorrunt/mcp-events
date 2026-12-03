@@ -399,14 +399,7 @@ export class TransportRunner {
   /** Validate + report one occurrence; true when it delivered something new. */
   private async emitEvent(event: EventOccurrence, signal: AbortSignal): Promise<boolean> {
     signal.throwIfAborted();
-    try {
-      this.deps.validateEvent(event);
-    } catch (error) {
-      signal.throwIfAborted();
-      if (!(error instanceof EventsClientError)) throw error;
-      await this.staleAndRetry(signal);
-      return false;
-    }
+    await this.validate(event, signal);
     // Cursorless events inherit the stream position so the fold's
     // deliver-then-checkpoint does not regress past the last page.
     const cursor = event.cursor ?? this.cursor ?? '';
@@ -425,6 +418,24 @@ export class TransportRunner {
       },
     });
     return true;
+  }
+
+  /**
+   * Validate against the catalog, refreshing once on failure like the old
+   * loop: a schema the server just rolled forward validates after the
+   * re-list; a still-unknown event throws and fails the page or stream.
+   */
+  private async validate(event: EventOccurrence, signal: AbortSignal): Promise<void> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        this.deps.validateEvent(event);
+        return;
+      } catch (error) {
+        signal.throwIfAborted();
+        if (!(error instanceof EventsClientError) || attempt > 0) throw error;
+        await this.staleAndRetry(signal);
+      }
+    }
   }
 
   /** Report stale, wait for the re-list the fold commands, then continue. */
@@ -522,13 +533,7 @@ export class TransportRunner {
           return;
         }
         const event = body as unknown as EventOccurrence;
-        try {
-          this.deps.validateEvent(event);
-        } catch {
-          signal.throwIfAborted();
-          await this.staleAndRetry(signal);
-          return;
-        }
+        await this.validate(event, signal);
         this.cursor = event.cursor ?? this.cursor;
         const cursor = event.cursor ?? this.cursor ?? '';
         await this.emit({
