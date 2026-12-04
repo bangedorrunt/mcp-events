@@ -1,6 +1,6 @@
 # MCP Events Conformance
 
-Status: draft for L1 milestone, frozen with state-layout v1 contract (`bd-events-plugins-uniform-05zl7`).
+Status: frozen with the state-layout v1 contract.
 
 ## Scope
 
@@ -8,19 +8,45 @@ Maps SEP-3415 / mcp-events client rules to core code and tests. Adapters must no
 
 ## Rules
 
-| Rule | Requirement | Core API / area | Test |
+Every adapter runs `packages/conformance/src/suite.ts` (`defineConformance`) against its own host shim; rows whose test column names a suite case run once per adapter.
+
+### State rules
+
+| Rule | Requirement | Code | Test |
 |---|---|---|---|
-| C-STORE-BEFORE-ACK | MUST persist event observation + seen + pending mutation durably before cursor checkpoint/ack | `state/store.ts`, `delivery/ack.ts` | `packages/core/test/unit/store-before-ack.test.ts` (L1) |
-| C-NO-REPEAT | MUST NOT redeliver an event id already in durable seen/cursor-acked state after restart. Delivery is exactly once except one window, a crash after the host received the event and before acknowledgePending, which redelivers it once. | `state/seen.ts`, `state/checkpoints.ts`, adapter startup | `packages/core/test/unit/restart-no-repeat.test.ts` (L1) |
-| C-NO-LOSS | MUST retain durably-stored pre-ack event across crash/restart until delivered/acked | `state/pending.ts`, `state/store.ts` | `packages/core/test/unit/restart-no-loss.test.ts` (L1) |
-| C-SEEN-BOUNDED | MUST bound seen ids (default 8192) with FIFO eviction | `state/seen.ts` | unit |
-| C-LOCK | MUST guard mutating state ops with lock; timeout 5s; stale takeover dead pid or age>30s | `state/lock.ts` | unit |
-| C-ATOMIC-WRITE | MUST write JSON via temp+fsync+rename; fsync dir where supported | `state/fs.ts` | unit |
-| C-VERSION | MUST hard-error on unknown `v` | `state/parse.ts` | unit |
-| C-MIGRATION-IDEMPOTENT | MUST be idempotent when `layout.json.v==1`; never rewind cursor | `compat/migrate.ts` | migration fixtures |
-| C-MIGRATION-SEEN-INCOMPLETE | MUST record `migration.json.seen_incomplete=true` when legacy cursor exists without seen ids | `compat/migrate.ts` | migration fixtures |
-| C-STATE-DIR-CANONICAL | MUST treat stateDir as canonical; opencode KV optional cache only | adapter + core store | opencode adapter tests (L3) |
-| C-DELIVERY-LOG | MUST preserve `MCP_EVENTS_DELIVERY_LOG` env behavior | `delivery/log.ts` | adapter/core tests |
+| C-STORE-BEFORE-ACK | MUST persist event observation + seen + pending mutation durably before cursor checkpoint/ack | `packages/core/src/state/store.ts` (`storeBeforeAck`) | `packages/core/test/state/store.test.ts` (storeBeforeAck, crash between store and ack); suite `C-STORE-BEFORE-ACK`; TLA+ `NoLossSafeInv` |
+| C-NO-REPEAT | MUST NOT redeliver an event id already in durable seen/cursor-acked state after restart. Delivery is exactly once except one window, a crash after the host received the event and before acknowledgePending, which redelivers it once. | `state/seen.ts`, `state/store.ts` | `store.test.ts` (two processes, restart); suite `C-NO-REPEAT`; TLA+ `NoRepeatInv` |
+| C-NO-LOSS | MUST retain durably-stored pre-ack event across crash/restart until delivered/acked | `state/store.ts` (pending) | `store.test.ts` (crash between store and ack); suite `C-NO-LOSS`; TLA+ `NoLossSafeInv`, `NoLossLive` |
+| C-SEEN-BOUNDED | MUST bound seen ids (default 8192) with FIFO eviction | `state/seen.ts` | `store.test.ts` (seen set); `test/fold/client-protocol.test.ts` (seen bound); suite |
+| C-LOCK | MUST guard mutating state ops with lock; timeout 5s; takeover only of a dead pid, an empty record, or a pid-less record past 30s; a live holder heartbeats and never goes stale by age | `state/lock.ts` | `store.test.ts` (state lock group); suite; TLA+ `NoLiveTakeoverInv`, `LockContenderResolves` |
+| C-ATOMIC-WRITE | MUST write JSON via temp+fsync+rename; fsync dir where supported | `state/fs.ts` | suite `C-ATOMIC-WRITE` |
+| C-VERSION | MUST hard-error on unknown `v` | `state/schema.ts`, `state/fs.ts` | suite `C-VERSION`; `store.test.ts` (v1 file schemas) |
+| C-MIGRATION-IDEMPOTENT | MUST be idempotent when `layout.json.v==1`; never rewind cursor | `compat/migrate.ts` | suite, all four adapters; `test/state/migration.test.ts` |
+| C-MIGRATION-SEEN-INCOMPLETE | MUST record `migration.json.seenIncomplete=true` when a legacy cursor exists without seen ids | `compat/migrate.ts` | suite, all four adapters (fixture seen ids stripped per adapter); `migration.test.ts` |
+| C-STATE-DIR-CANONICAL | MUST treat stateDir as canonical; opencode KV optional cache only | `state/store.ts` (`openStateStore`) | suite `C-STATE-DIR-CANONICAL`; opencode adapter tests |
+| C-DELIVERY-LOG | MUST preserve `MCP_EVENTS_DELIVERY_LOG` env behavior | `delivery-log.ts` | suite `C-DELIVERY-LOG`; `adapters/{claude,opencode}/test/delivery-log.test.ts` |
+| C-CLAIM-FENCE | An ack or renew MUST name a live claim; a lost claim MUST NOT ack; release is owner-fenced | `state/store.ts` (`claimPending`, `acknowledgeClaim`, `renewClaim`, `releaseClaim`) | `store.test.ts` (claim fencing and release); `test/fold/delivery.test.ts`; TLA+ `FencedAck` against `SeenIds_StaleAck_Broken.cfg` |
+| C-FOLD-REPLAY | The delivery, lifecycle and client folds MUST be pure: the same message log gives the same commands | `src/fold/{delivery,watch-lifecycle,client-protocol,notice}.ts` | `test/fold/*.test.ts` (replay cases); `test/fold/interpreter.test.ts` |
+
+### SEP-3415 client rules
+
+| Rule | Requirement | Code | Test |
+|---|---|---|---|
+| C-DEDUPE-SCOPED | Dedupe by eventId inside one subscription, never across watches or servers | `state/store.ts` (`scopedEventSeenKey`) | `store.test.ts` (per-subscription eventId dedupe); `packages/conformance/test/dedupe-scoped.test.ts` |
+| C-RESUME-BOUND | A saved cursor MUST replay at most `resumeMaxAgeMs` back (default 24h); an explicit `maxAgeMs` wins; a fresh start sends none | `fold/transport.ts` | `test/fold/transport.test.ts` (bounds poll resume) |
+| C-TRUNCATED-GAP | A truncated page or stream MUST surface as a gap before its events | `fold/transport.ts`, `fold/client-protocol.ts` | `transport.test.ts` (truncated pages); `client-protocol.test.ts` (truncated streams) |
+| C-DELIVER-THEN-ADVANCE | The cursor MUST checkpoint only after the host accepted the events | `fold/client-protocol.ts` | `client-protocol.test.ts` (delivers before advancing) |
+| C-MODE-SELECT | Pick webhook, then push, then poll; intersect with the event type's delivery list; fail clearly when none fits | `mode.ts` (`selectDeliveryMode`) | `test/unit/select-mode.test.ts` |
+| C-HEARTBEAT-SILENCE | Push silence for 2x the granted heartbeat MUST fail retryable and reopen | `fold/transport.ts` | `transport.test.ts` (fails retryable on silence) |
+| C-RECONNECT-BACKOFF | Reconnect MUST floor at the base, back off exponentially, cap, and take injected randomness | `retry.ts` (`reconnectDelayMs`), `fold/client-protocol.ts` | `test/unit/opencode/retry.test.ts` (push reconnect pause); `client-protocol.test.ts` (injected jitter) |
+| C-RETRY-CLASSIFY | Permanent errors MUST NOT retry; ResourceExhausted retries within a bound; cancellation stops a pending delay | `retry.ts`, `request-error.ts` | `test/unit/opencode/retry.test.ts` |
+| C-PAYLOAD-VALIDATE | Event payloads MUST validate against the descriptor's JSON Schema with size, depth and `$ref` guards; a stale catalog refreshes once | `validation.ts`, `catalog.ts` | `test/unit/agy/validation.test.ts`; `transport.test.ts` (revalidates a polled event) |
+| C-CATALOG-REDISCOVER | A stale or terminated stream MUST re-list the catalog once, then reopen | `fold/client-protocol.ts`, `fold/transport.ts` | `client-protocol.test.ts` (catalog rediscovery); `transport.test.ts` (rediscovers a terminated push stream) |
+| C-WEBHOOK-VERIFY | A webhook delivery MUST verify its signature over the original bytes; verification challenge answers before bind | `webhook.ts` | `test/unit/opencode/webhook.test.ts`; `test/unit/agy/webhook.test.ts` |
+| C-WEBHOOK-ROTATION | Secret rotation MUST accept both secrets until commit; an unregistered route answers 410 | `webhook.ts`, `webhook-subscription.ts` | `test/unit/agy/webhook.test.ts` (dual secret, 410 tombstones) |
+| C-GRANT-REFRESH | A webhook grant MUST refresh before expiry; a no-expiry grant the watch did not ask for is rejected; an older renewal cursor is authoritative and its replay drops by seen id | `fold/client-protocol.ts`, `fold/transport.ts` | `client-protocol.test.ts` (refreshes a webhook grant, renewal grant authority); `transport.test.ts` (no-expiry grant) |
+| C-FULL-INBOX | A full queue MUST back off retryably and lose nothing | `fold/delivery.ts`, agy `host/delivery.ts` | agy `test/host/manager.test.ts` (burst over tiny inbox) |
+| C-OFFICIAL | Official suites (#521 server, #541 client) run against toron and core | `packages/conformance/official-client.mjs` | `scripts/official-conformance.sh`; results below |
 
 ## Delivery/urgent mapping
 
@@ -35,28 +61,27 @@ No wake limits by default for fleet seats. Any limit must be configurable and ne
 
 ## Model checking (TLA+)
 
-`verification/seen-ids/SeenIds.tla` models per-watch seen-id persistence across
-restart as the core does it: store seen + pending before checkpoint/ack
-(C-STORE-BEFORE-ACK), bounded FIFO seen per watch (C-SEEN-BOUNDED, scoped keys),
-cursor checkpoint after delivery. Checked properties: NoRepeat (no id delivered
-twice across a restart) and NoLoss (every accepted event is delivered or still
-retained on the path to delivery, then eventually delivered).
+`verification/seen-ids/SeenIds.tla` models three things in one module:
 
-Run from `verification/seen-ids/` (needs Java; `tla2tools.jar` resolves via
-mise with the shims fallback):
+- per-watch seen-id persistence across restart: store seen + pending before checkpoint/ack (C-STORE-BEFORE-ACK), bounded FIFO seen per watch (C-SEEN-BOUNDED, scoped keys), cursor checkpoint after delivery. Properties: `NoRepeatInv`, `NoLossSafeInv`, `NoLossLive`.
+- claim identities: `ClaimOne`, `AckClaim`, `Expire` and a claim-killing `Crash`, with a fence on ack (C-CLAIM-FENCE). One claim is live at a time; at most `MaxExpiries` claims die.
+- the state lock: a holder that heartbeats, a contender that waits with a typed timeout (C-LOCK). Properties: `NoLiveTakeoverInv` (a stalled but live holder is never taken over) and `LockContenderResolves` (the contender gets the lock or a timeout).
+
+Run from `verification/seen-ids/` (needs Java 17+; `tla2tools.jar` resolves via mise):
 
 ```sh
-java -cp $(mise which tla2tools.jar 2>/dev/null || echo ~/.local/share/mise/shims/tla2tools.jar) tlc2.TLC -config SeenIds.cfg SeenIds
+java -cp $(mise which tla2tools.jar 2>/dev/null || echo ~/.local/share/mise/shims/tla2tools.jar) tlc2.TLC -workers auto -config SeenIds.cfg SeenIds
 ```
 
-Expected results (TLC 2.19: 901 distinct states, no error for the passing
-config; each broken config violates exactly its target invariant):
+TLC writes a `states/` directory beside the module; it is ignored by git. Expected results:
 
-| Config | Order / persistence | Result |
+| Config | Variant | Result |
 |---|---|---|
-| `SeenIds.cfg` | store-before-ack, seen persisted | passes: NoRepeat + NoLoss hold |
+| `SeenIds.cfg` | store-before-ack, seen persisted, fenced ack, lock takeover by dead pid | passes (948,720 distinct states): all invariants plus `NoLossLive` and `LockContenderResolves` hold |
 | `SeenIds_NoRepeat_Broken.cfg` | seen set not persisted | fails `NoRepeatInv`: post-restart replay re-queues and redelivers |
 | `SeenIds_NoLoss_Broken.cfg` | checkpoint before store | fails `NoLossSafeInv`: crash loses the volatile observation after the cursor advanced |
+| `SeenIds_StaleAck_Broken.cfg` | stale-ack-accepted: a dead claim may ack | fails `NoRepeatInv`: the old holder acks an id the new holder then delivers again |
+| `SeenIds_LockAge_Broken.cfg` | lock takeover by record age | fails `NoLiveTakeoverInv`: a live holder loses the lock at the horizon |
 
 ## Legacy compat window
 

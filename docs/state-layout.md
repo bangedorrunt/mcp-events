@@ -40,7 +40,7 @@ All canonical files live under `<stateDir>/`:
 - **Atomic write:** write to `<file>.<uuid>.tmp` in same dir, `fsync` file, rename, `fsync` dir on platforms that support it. A reader must never observe partial JSON.
 - **Version gate:** every JSON file includes `v: 1`. Unknown major `v` is a hard error (`InvalidState`), never silently parsed.
 - **Store-before-ack:** persist event record / seen id / pending mutation with fsync+rename before advancing cursor checkpoint or acknowledging upstream delivery.
-- **Locking:** all mutating operations acquire `locks/state.lock` (default timeout 5000ms). Stale takeover allowed only when lock owner pid is dead, or lock age > 30000ms. Lock payload is diagnostic, not authoritative.
+- **Locking:** all mutating operations acquire `locks/state.lock` (default timeout 5000ms). The holder heartbeats its record, so a live pid never goes stale by age. Takeover is allowed only when the owner pid is dead, the file is empty, or a pid-less legacy record is older than 30000ms. Lock payload is diagnostic, not authoritative.
 - **Bounded seen:** `seen.ids` is a FIFO set capped at `seen.max` (default 8192). An id already present is not duplicated; inserting a new id evicts oldest when over cap.
 - **No replay on restart:** on startup load `cursors.json` + `seen.json` under lock; an event whose id is in seen is dropped before delivery. Cursor advances only after durable store.
 - **Seat-shared agy:** when `MCP_EVENTS_STATE_DIR` is set, agy adapter uses a stable seat key derived from configured watches (not conversationId). Shared state dir holds one v1 layout; lock+seen prevent redelivery across conversationId changes.
