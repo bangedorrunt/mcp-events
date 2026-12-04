@@ -12,6 +12,18 @@ import {
 import {parseSeenFile, readJsonFile, statePaths, withStateLock, writeJsonFileAtomic} from '@mcp-events/core/internals';
 import type {ConformanceShim} from './shim.js';
 
+function stripLegacySeenIds(adapter: string, dir: string): void {
+  const strip = (file: string, field: string) => {
+    const path = join(dir, file);
+    const raw = JSON.parse(readFileSync(path, 'utf8'));
+    delete raw[field];
+    writeFileSync(path, JSON.stringify(raw, null, 2) + '\n');
+  };
+  if (adapter === 'pi') strip('cursors.json', 'deliveredIds');
+  if (adapter === 'agy') strip('state.cursors.json', 'deliveredIds');
+  if (adapter === 'opencode') strip('abc123.watch.json', 'seen');
+}
+
 function legacyFixtureDir(adapter: string): string {
   return fileURLToPath(new URL(`../../../packages/core/test/fixtures/legacy/${adapter}`, import.meta.url));
 }
@@ -20,7 +32,6 @@ function legacyFixtureDir(adapter: string): string {
  * One test set per C-* rule in docs/conformance.md. Every adapter runs this
  * suite against its own host shim.
  *
- * Migration cases stay todo until legacy readers land.
  */
 export function defineConformance(shim: ConformanceShim) {
   describe(`conformance: ${shim.adapter}`, () => {
@@ -194,8 +205,7 @@ export function defineConformance(shim: ConformanceShim) {
     });
 
     describe('C-MIGRATION-IDEMPOTENT', () => {
-      const run = (shim.adapter === 'pi' || shim.adapter === 'claude') ? it : it.todo;
-      run('MUST be idempotent when layout.json.v==1; never rewind cursor (migrateLegacyState)', async () => {
+      it('MUST be idempotent when layout.json.v==1; never rewind cursor (migrateLegacyState)', async () => {
         const dir = tempDir();
         cpSync(legacyFixtureDir(shim.adapter), dir, {recursive: true});
         const store = openStateStore({storeDir: dir, adapter: shim.adapter});
@@ -217,17 +227,10 @@ export function defineConformance(shim: ConformanceShim) {
     });
 
     describe('C-MIGRATION-SEEN-INCOMPLETE', () => {
-      const run = (shim.adapter === 'pi' || shim.adapter === 'claude') ? it : it.todo;
-      run('MUST record migration.json.seen_incomplete=true when legacy cursor exists without seen ids (migrateLegacyState)', async () => {
+      it('MUST record migration.json.seen_incomplete=true when legacy cursor exists without seen ids (migrateLegacyState)', async () => {
         const dir = tempDir();
         cpSync(legacyFixtureDir(shim.adapter), dir, {recursive: true});
-        if (shim.adapter === 'pi') {
-          // pi fixture includes deliveredIds; create a cursor-only case with no seen ids.
-          const cursorPath = join(dir, 'cursors.json');
-          const raw = JSON.parse(readFileSync(cursorPath, 'utf8'));
-          delete raw.deliveredIds;
-          writeFileSync(cursorPath, JSON.stringify(raw, null, 2) + '\n');
-        }
+        stripLegacySeenIds(shim.adapter, dir);
         const store = openStateStore({storeDir: dir, adapter: shim.adapter});
         await store.initialize();
         const migration = JSON.parse(readFileSync(join(dir, 'migration.json'), 'utf8'));

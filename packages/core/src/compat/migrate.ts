@@ -341,6 +341,7 @@ export function readOpencodeLegacy(stateDir: string): LegacyStateSnapshot | unde
   const watches: WatchRecordV1[] = [];
   const items: PendingItemV1[] = [];
   const seenIds: string[] = [];
+  let seenIncomplete = false;
   for (const f of watchFiles) {
     const raw = asObj(readJson(join(stateDir, f)));
     if (!raw || raw.version !== 1) continue;
@@ -360,7 +361,8 @@ export function readOpencodeLegacy(stateDir: string): LegacyStateSnapshot | unde
       });
     }
     if (raw.cursor === null || typeof raw.cursor === 'string') cursors[watchKey] = {cursor: raw.cursor, seq: 0};
-    if (Array.isArray(raw.seen)) for (const id of raw.seen) if (typeof id === 'string') seenIds.push(id);
+    if (Array.isArray(raw.seen)) { for (const id of raw.seen) if (typeof id === 'string') seenIds.push(id); }
+    else if (raw.cursor !== undefined) seenIncomplete = true;
     if (Array.isArray(raw.pending)) {
       for (const it of raw.pending) {
         const o = asObj(it); const obs = asObj(o?.observation);
@@ -376,7 +378,7 @@ export function readOpencodeLegacy(stateDir: string): LegacyStateSnapshot | unde
     }
   }
   if (detected.length === 0) return undefined;
-  const out: LegacyStateSnapshot = {adapter:'opencode', detectedFiles: detected, seenIncomplete: false, notes: []};
+  const out: LegacyStateSnapshot = {adapter:'opencode', detectedFiles: detected, seenIncomplete, notes: seenIncomplete ? ['opencode legacy: cursor without seen ids; seen_incomplete=true'] : []};
   if (watches.length) out.watches = {v:1, watches};
   out.cursors = {v:1, cursors};
   out.seen = normalizeSeen(seenIds);
