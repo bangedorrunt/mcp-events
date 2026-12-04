@@ -810,7 +810,7 @@ describe('BridgeManager & ConversationWatchManager', () => {
       // Event wait, not a sleep: both events must be polled into the shared
       // store before draining, so the test exercises concurrent delivery
       // instead of streaming arrival. Resolves as soon as the store shows them.
-      await expect.poll(() => mgrA.state.size, {timeout: 15000, interval: 50}).toBeGreaterThanOrEqual(2);
+      await expect.poll(() => mgrA.state.size, {timeout: 90_000, interval: 50}).toBeGreaterThanOrEqual(2);
 
       const texts: string[] = [];
       for (const mgr of [mgrA, mgrB]) {

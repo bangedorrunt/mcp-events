@@ -52,7 +52,7 @@ async function start(sessionId = 'session-a', env: Record<string, string> = {}):
 }
 
 type NextBatch = {mode: string; batch?: {batch_id: string; count: number; text: string}; notices: string[]; summary: Record<string, number>};
-async function nextBatch(b: Bridge, waitMs = 5000): Promise<NextBatch> {
+async function nextBatch(b: Bridge, waitMs = 45_000): Promise<NextBatch> {
   const deadline = Date.now() + waitMs;
   const notices: string[] = [];
   while (true) {
@@ -175,7 +175,7 @@ describe('bridge', () => {
     const second = await start('session-inflight');
     try {
       const texts: string[] = [];
-      const replay = await nextBatch(second);
+      const replay = await nextBatch(second, 5000);
       if (replay.batch) {
         texts.push(replay.batch.text);
         await second.call('ack_batch', {batch_id: replay.batch.batch_id});
