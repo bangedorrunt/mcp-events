@@ -1,7 +1,7 @@
 declare const __MCP_EVENTS_VERSION__: string | undefined;
 import { readFileSync } from "node:fs"
 import type { Plugin } from "@opencode/plugin"
-import { parseOptions } from "./config.js"
+import { parseOptions, optionsSource, readEnvOptions, hasStoredWatches } from "./config.js"
 import { writeLoadMarker } from "./load-marker.js"
 import { failureDiagnostic } from "./diagnostics.js"
 import { defaultStateDir, WatchManager } from "./manager.js"
@@ -12,8 +12,23 @@ import { registerTools } from "./tools.js"
 const plugin: Plugin.Plugin = {
   id: "mcp-events",
   async setup(ctx) {
-    const configMissing = typeof ctx.options !== "object" || ctx.options === null || !("watches" in ctx.options)
-    const options = parseOptions(ctx.options)
+    const source = optionsSource(ctx.options)
+    if (source === "none") {
+      const inlineStateDir =
+        typeof ctx.options === "object" &&
+        ctx.options !== null &&
+        "stateDir" in ctx.options &&
+        typeof (ctx.options as { stateDir?: unknown }).stateDir === "string"
+          ? (ctx.options as { stateDir: string }).stateDir
+          : undefined
+      if (!hasStoredWatches(defaultStateDir(ctx.location.directory, inlineStateDir))) {
+        return async () => {}
+      }
+    }
+    const rawOptions = source === "env" ? readEnvOptions() : ctx.options
+    const configMissing =
+      typeof rawOptions !== "object" || rawOptions === null || !("watches" in rawOptions)
+    const options = parseOptions(rawOptions)
     let rev = "unknown"
     try {
       rev = readFileSync(new URL("./REVISION", import.meta.url), "utf8").trim() || "unknown"

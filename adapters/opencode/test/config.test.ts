@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it } from "vitest"
 import { parseOptions } from "../src/config.js"
 
 describe("parseOptions", () => {
@@ -62,5 +62,59 @@ describe("parseOptions", () => {
       mode: "push",
       sessionDelivery: "queue",
     })
+  })
+})
+
+describe("optionsSource", () => {
+  const prev = process.env.MCP_EVENTS_CONFIG
+  afterEach(() => {
+    if (prev === undefined) delete process.env.MCP_EVENTS_CONFIG
+    else process.env.MCP_EVENTS_CONFIG = prev
+  })
+
+  it("prefers inline options when they carry watches, even with MCP_EVENTS_CONFIG set", async () => {
+    process.env.MCP_EVENTS_CONFIG = "/tmp/elsewhere.json"
+    const { optionsSource } = await import("../src/config.js")
+    expect(optionsSource({ servers: {}, watches: [] })).toBe("inline")
+  })
+
+  it("uses the env file when inline options carry no config", async () => {
+    process.env.MCP_EVENTS_CONFIG = "/tmp/mcp-events.json"
+    const { optionsSource } = await import("../src/config.js")
+    expect(optionsSource({ servers: {} })).toBe("env")
+    expect(optionsSource(undefined)).toBe("env")
+  })
+
+  it("reports none with no inline config and no MCP_EVENTS_CONFIG", async () => {
+    delete process.env.MCP_EVENTS_CONFIG
+    const { optionsSource } = await import("../src/config.js")
+    expect(optionsSource({ servers: {} })).toBe("none")
+    expect(optionsSource(undefined)).toBe("none")
+  })
+})
+
+describe("hasStoredWatches", () => {
+  it("is false without a store dir, and true with a non-empty watches.json", async () => {
+    const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import("node:fs")
+    const { tmpdir } = await import("node:os")
+    const { join } = await import("node:path")
+    const { hasStoredWatches } = await import("../src/config.js")
+    const dir = mkdtempSync(join(tmpdir(), "oc-stored-"))
+    try {
+      expect(hasStoredWatches(join(dir, "missing"))).toBe(false)
+      mkdirSync(join(dir, "empty"))
+      expect(hasStoredWatches(join(dir, "empty"))).toBe(false)
+      mkdirSync(join(dir, "blank"))
+      writeFileSync(join(dir, "blank", "watches.json"), JSON.stringify({ v: 1, watches: [] }))
+      expect(hasStoredWatches(join(dir, "blank"))).toBe(false)
+      mkdirSync(join(dir, "broken"))
+      writeFileSync(join(dir, "broken", "watches.json"), "not json")
+      expect(hasStoredWatches(join(dir, "broken"))).toBe(false)
+      mkdirSync(join(dir, "full"))
+      writeFileSync(join(dir, "full", "watches.json"), JSON.stringify({ v: 1, watches: [{ id: "w" }] }))
+      expect(hasStoredWatches(join(dir, "full"))).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

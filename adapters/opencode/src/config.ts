@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 import { z } from "zod"
 import { canonical } from "@mcp-events/core"
 
@@ -148,4 +150,42 @@ export function parseOptions(input: unknown): Options {
   }
 
   return value
+}
+
+/// Where the plugin options come from. Inline options win when present (they
+/// carry a config); otherwise the JSON file named by MCP_EVENTS_CONFIG is
+/// used exactly as inline options; otherwise there is no config and the
+/// plugin stays quiet.
+export function optionsSource(input: unknown): "inline" | "env" | "none" {
+  if (typeof input === "object" && input !== null && "watches" in input) return "inline"
+  if (process.env.MCP_EVENTS_CONFIG?.trim()) return "env"
+  return "none"
+}
+
+export function readEnvOptions(): unknown {
+  const path = process.env.MCP_EVENTS_CONFIG?.trim() ?? ""
+  try {
+    return JSON.parse(readFileSync(path, "utf8"))
+  } catch (error) {
+    throw new OptionsError(`Invalid MCP Events config in MCP_EVENTS_CONFIG=${path}`, { cause: error })
+  }
+}
+
+/// True when the store dir already holds watches from an earlier configured
+/// session. A setup with no current config must still serve those (reload
+/// survival); quiet applies only when there is nothing stored to do. Read-only:
+/// a missing or unreadable file means no stored work.
+export function hasStoredWatches(storeDir: string): boolean {
+  try {
+    if (!existsSync(storeDir)) return false
+    const parsed: unknown = JSON.parse(readFileSync(join(storeDir, "watches.json"), "utf8"))
+    return (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      Array.isArray((parsed as { watches?: unknown }).watches) &&
+      (parsed as { watches: unknown[] }).watches.length > 0
+    )
+  } catch {
+    return false
+  }
 }
