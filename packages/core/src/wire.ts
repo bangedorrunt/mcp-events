@@ -52,6 +52,15 @@ function retryableDisconnect(error: unknown): unknown {
 /** A connect that never settles must not pin every later reconnect attempt. */
 const CONNECT_TIMEOUT_MS = 30_000;
 
+/** A 404 Session-not-found answer means the MCP session is gone. */
+function isSessionLost(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false;
+  const e = error as {status?: unknown; data?: {status?: unknown}; code?: unknown; message?: unknown};
+  if (e.status === 404 || e.data?.status === 404) return true;
+  if (e.code === -32001) return true;
+  return typeof e.message === 'string' && /session not found/i.test(e.message);
+}
+
 function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(signal.reason);
   return new Promise<T>((resolve, reject) => {
@@ -297,8 +306,11 @@ export class EventsWire {
       return await this.withHeaderRecovery(method, options?.signal, () => this.client.request({method, params}, schema, options));
     } catch (error) {
       // A transport-level failure means the server may have forgotten this
-      // session; the next attempt must initialize a fresh transport.
-      if (this.transport === transport && !(error instanceof EventProtocolError || error instanceof ProtocolError)) this.connected = false;
+      // session; the next attempt must initialize a fresh transport. A 404
+      // Session-not-found answer proves it even when it arrives as a protocol
+      // error rather than an HTTP failure.
+      if (this.transport === transport
+        && (isSessionLost(error) || !(error instanceof EventProtocolError || error instanceof ProtocolError))) this.connected = false;
       throw error;
     }
   }
