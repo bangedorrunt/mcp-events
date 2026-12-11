@@ -3,7 +3,7 @@ import type { JSONRPCMessage, Transport, TransportSendOptions } from "@modelcont
 import { EVENTS_EXTENSION, PROTOCOL_VERSION, SUBSCRIPTION_ID } from "@mcp-events/core"
 import { parseOptions } from "../src/config.js"
 import { WatchManager } from "../src/manager.js"
-import type { SessionGateway } from "../src/session.js"
+import { configureSeatIdentity, type SessionGateway } from "../src/session.js"
 import { WatchStore, type MemoryStorage, type StorageJsonValue } from "../src/state.js"
 
 const harness = vi.hoisted(() => ({ transport: undefined as unknown as Transport }))
@@ -19,6 +19,11 @@ class RestartTransport implements Transport {
   streams: Array<{ id: string | number; end: () => void; cursor: string | null }> = []
   private round = 0
   private restarted = false
+
+  constructor(
+    private readonly eventName = "test.event",
+    private readonly eventData: Record<string, unknown> = { message: "m" },
+  ) {}
 
   async start() {}
   async close() { this.onclose?.() }
@@ -36,7 +41,7 @@ class RestartTransport implements Transport {
   }
 
   private event(id: number) {
-    return { eventId: `e${id}`, name: "test.event", timestamp: "2026-01-01T00:00:00.000Z", data: { message: `m${id}` }, cursor: `c${id}` }
+    return { eventId: `e${id}`, name: this.eventName, timestamp: "2026-01-01T00:00:00.000Z", data: { ...this.eventData, message: `m${id}` }, cursor: `c${id}` }
   }
 
   restart() {
@@ -55,11 +60,11 @@ class RestartTransport implements Transport {
       case "events/list":
         this.respond(id, {
           events: [{
-            name: "test.event",
+            name: this.eventName,
             description: "Fixture event",
             delivery: ["poll", "push"],
             inputSchema: { type: "object", additionalProperties: true },
-            payloadSchema: { type: "object", properties: { message: { type: "string" } }, required: ["message"], additionalProperties: false },
+            payloadSchema: { type: "object", additionalProperties: true },
           }],
         })
         return
@@ -135,6 +140,34 @@ describe("WatchManager restart recovery", () => {
       expect(new Set(delivered).size).toBe(6)
     } finally {
       await manager.close()
+    }
+  })
+
+  it("drops a mail.addressed for another pin", async () => {
+    configureSeatIdentity({ pin: "PinA" })
+    try {
+      const transport = new RestartTransport("mail.addressed", { recipient_pin: "PinB" })
+      harness.transport = transport
+      const synthetic = vi.fn(async () => ({ id: "msg_test" }))
+      const session: SessionGateway = {
+        list: async () => ({ data: [] }),
+        get: async ({ sessionID }) => ({ id: sessionID, time: { updated: 1 }, location: { directory: "/project" } }),
+        synthetic,
+      }
+      const manager = new WatchManager(parseOptions({
+        servers: { fixture: { transport: "http", url: "http://127.0.0.1:1/mcp" } },
+        batchMs: 0,
+        watches: [{ id: "watch-a", server: "fixture", name: "mail.addressed", arguments: {}, sessionID: "ses_test" }],
+      }), "/project", { storage: storage(), session })
+      try {
+        await manager.start()
+        await waitFor(() => manager.summary("watch-a")?.diagnostic?.includes("PinB") ?? false)
+        expect(synthetic).not.toHaveBeenCalled()
+      } finally {
+        await manager.close()
+      }
+    } finally {
+      configureSeatIdentity({})
     }
   })
 })

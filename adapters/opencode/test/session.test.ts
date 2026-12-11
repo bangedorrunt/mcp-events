@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, type Mock } from "vitest"
-import { deliverBatch, type SessionGateway, type SessionInfo, type WatchStorePort } from "../src/session.js"
+import { configureSeatIdentity, deliverBatch, type SessionGateway, type SessionInfo, type WatchStorePort } from "../src/session.js"
 
 const sessions: SessionInfo[] = [
   {
@@ -183,6 +183,31 @@ describe("deliverBatch", () => {
     expect(await deliverBatch(gateway, state, "/project", "hint")).toBe(replacement.id)
     expect(state.replaceSessionID).toHaveBeenCalledWith(archived.id, replacement.id)
     expect(synthetic.mock.calls[0]?.[0]?.sessionID).toBe(replacement.id)
+  })
+
+  it("resolves a stale binding to this seat's session, never another pin's newest", async () => {
+    configureSeatIdentity({ sessionID: "ses_seat", pin: "PinB" })
+    try {
+      const seat: SessionInfo = { id: "ses_seat", time: { updated: 1 }, location: { directory: "/project" } }
+      const other: SessionInfo = { id: "ses_other", time: { updated: 999 }, location: { directory: "/project" } }
+      const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
+      const gateway: SessionGateway = {
+        list: async () => ({ data: [other, seat] }),
+        get: async ({ sessionID }) => {
+          if (sessionID === seat.id) return seat
+          if (sessionID === other.id) return other
+          throw { _tag: "SessionNotFoundError", sessionID, message: `Session not found: ${sessionID}` }
+        },
+        synthetic,
+      }
+      const state = store("ses_stale")
+
+      expect(await deliverBatch(gateway, state, "/project", "hint")).toBe("ses_seat")
+      expect(state.replaceSessionID).toHaveBeenCalledWith("ses_stale", "ses_seat")
+      expect(synthetic.mock.calls[0]?.[0]?.sessionID).toBe("ses_seat")
+    } finally {
+      configureSeatIdentity({})
+    }
   })
 
   it("keeps a tool binding that wins while initial session selection is pending", async () => {

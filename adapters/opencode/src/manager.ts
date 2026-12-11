@@ -19,7 +19,7 @@ import {
   type WebhookReceiverPort,
 } from "@mcp-events/core"
 import { failureDiagnostic, webhookDiagnostic } from "./diagnostics.js"
-import { deliverBatch, NoSessionError, type SessionGateway } from "./session.js"
+import { deliverBatch, NoSessionError, seatPin, type SessionGateway } from "./session.js"
 import { recordDelivery } from "./delivery-log.js"
 import { SecretStore } from "./secrets.js"
 import { StateError, WatchStore, watchStateKey, type JsonValue, type MemoryStorage, type ResolvedWatchDefinition, type StoreLimits } from "./state.js"
@@ -517,8 +517,27 @@ export class WatchManager {
     this.notify(entry)
   }
 
+  private mailOwnerMismatch(obs: ObservationDescriptor): string | undefined {
+    if (obs.kind !== "event" || obs.name !== "mail.addressed") return undefined
+    const pin = seatPin()
+    if (pin === undefined || pin === "") return undefined
+    const data = (obs.data ?? {}) as { recipient_pin?: unknown; action?: unknown }
+    const owner = typeof data.recipient_pin === "string"
+      ? data.recipient_pin
+      : typeof data.action === "string"
+        ? /--as\s+(\S+)/.exec(data.action)?.[1]
+        : undefined
+    return owner !== undefined && owner !== pin ? owner : undefined
+  }
+
   private async deliverObservation(entry: RuntimeWatch, obs: ObservationDescriptor): Promise<void> {
     if (this.closed || !entry.accepting) return
+    const foreign = this.mailOwnerMismatch(obs)
+    if (foreign !== undefined) {
+      entry.diagnostic = `dropped mail.addressed for ${foreign}; this watch is ${seatPin()}`
+      this.notify(entry)
+      return
+    }
     if (obs.kind === "status") {
       const detail = (obs.detail ?? {}) as {status?: string; error?: unknown; deliveryStatus?: unknown}
       if (detail.status === "source-error" || detail.status === "webhook-delivery") {

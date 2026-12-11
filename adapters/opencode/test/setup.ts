@@ -7,6 +7,8 @@ let prev: string | undefined
 let dir: string | undefined
 
 beforeEach(() => {
+  delete process.env.FLYWHEEL_MCP_PIN
+  delete process.env.FLYWHEEL_SESSION_ID
   prev = process.env.XDG_CONFIG_HOME
   dir = mkdtempSync(join(tmpdir(), "oc-mcp-xdg-"))
   process.env.XDG_CONFIG_HOME = dir

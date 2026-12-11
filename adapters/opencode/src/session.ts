@@ -8,6 +8,8 @@ export interface SessionInfo {
   id: string
   parentID?: string
   archived?: boolean
+  agent?: string
+  metadata?: { pin?: string }
   time: { busy?: number; updated: number; archived?: number }
   location: { directory: string }
 }
@@ -64,6 +66,24 @@ function isSessionArchived(session: SessionInfo): boolean {
   return session.archived === true || session.time.archived !== undefined
 }
 
+let seat: {sessionID?: string; pin?: string} = {}
+
+/** The plugin sets this once from the seat env; tests set it explicitly. */
+export function configureSeatIdentity(identity: {sessionID?: string; pin?: string}): void {
+  seat = {
+    ...(identity.sessionID === undefined || identity.sessionID.trim() === "" ? {} : {sessionID: identity.sessionID.trim()}),
+    ...(identity.pin === undefined || identity.pin.trim() === "" ? {} : {pin: identity.pin.trim()}),
+  }
+}
+
+export function seatPin(): string | undefined {
+  return seat.pin
+}
+
+function seatIdentity(): {sessionID?: string; pin?: string} {
+  return seat
+}
+
 async function selectSession(gateway: SessionGateway, directory: string, signal?: AbortSignal): Promise<SessionInfo> {
   const page = await withAbort(gateway.list({ directory, limit: 50 }, signal === undefined ? undefined : { signal }), signal)
   const candidates = page.data.filter((session) =>
@@ -71,6 +91,17 @@ async function selectSession(gateway: SessionGateway, directory: string, signal?
     && !isSessionArchived(session)
     && session.location.directory === directory,
   )
+  const seat = seatIdentity()
+  if (seat.sessionID !== undefined) {
+    const own = candidates.find(session => session.id === seat.sessionID)
+    if (own === undefined) throw new NoSessionError()
+    return own
+  }
+  if (seat.pin !== undefined) {
+    const own = candidates.find(session => session.metadata?.pin === seat.pin || session.agent === seat.pin)
+    if (own === undefined) throw new NoSessionError()
+    return own
+  }
   const selected = candidates.sort((left, right) => {
     const leftBusy = left.time.busy === undefined ? 0 : left.time.busy
     const rightBusy = right.time.busy === undefined ? 0 : right.time.busy

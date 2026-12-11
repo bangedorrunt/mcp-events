@@ -6,6 +6,7 @@ import { writeLoadMarker } from "./load-marker.js"
 import { failureDiagnostic } from "./diagnostics.js"
 import { defaultStateDir, WatchManager } from "./manager.js"
 import { McpEvents, registerRpc, type McpEventsClient } from "./rpc.js"
+import { configureSeatIdentity } from "./session.js"
 import { setLoadMarker } from "./state.js"
 import { registerTools } from "./tools.js"
 
@@ -43,6 +44,10 @@ const plugin: Plugin.Plugin = {
     setLoadMarker(marker)
     writeLoadMarker(defaultStateDir(ctx.location.directory, options.stateDir), marker)
     console.log(`[mcp-events] loaded ${marker.package}@${marker.version} (${rev})`)
+    configureSeatIdentity({
+      sessionID: process.env.FLYWHEEL_SESSION_ID,
+      pin: process.env.FLYWHEEL_MCP_PIN,
+    })
     const runtime: {
       registration?: Awaited<ReturnType<typeof registerRpc>>
       tools?: Awaited<ReturnType<typeof registerTools>>
