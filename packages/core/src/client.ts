@@ -109,7 +109,9 @@ export class EventsClient {
     catch (error) {
       this.lifetime.signal.throwIfAborted();
       if (error instanceof ProtocolError || error instanceof EventProtocolError) throw normalizeRequestError(error);
-      throw new EventsClientError(ErrorCode.ConnectionFailed, 'MCP Events connection failed', {cause: error});
+      const normalized = normalizeRequestError(error);
+      if (normalized instanceof EventsClientError && normalized.code === ErrorCode.ConnectionFailed) throw normalized;
+      throw new EventsClientError(ErrorCode.ConnectionFailed, 'MCP Events connection failed', {cause: error, retryable: true});
     }
     await this.refresh();
     this.assertOpen();

@@ -8,6 +8,7 @@ import {
   EventsWire,
   canonical,
   createWebhookIdentity,
+  reconnectDelayMs,
   retryable,
   webhookIdentitySchema,
   type ClientModel,
@@ -66,6 +67,7 @@ type RuntimeWatch = {
   flushController: AbortController | undefined
   deferredCursor: string | null | undefined
   retryAttempt: number
+  startRetryTimer: NodeJS.Timeout | undefined
   diagnostic: string | undefined
   runtimeStopped: boolean
   lifecycle: Promise<void>
@@ -231,6 +233,7 @@ export class WatchManager {
           flushController: undefined,
           deferredCursor: undefined,
           retryAttempt: 0,
+          startRetryTimer: undefined,
           diagnostic: ws.lastError,
           runtimeStopped: false,
           lifecycle: Promise.resolve(),
@@ -276,6 +279,7 @@ export class WatchManager {
       flushController: undefined,
       deferredCursor: undefined,
       retryAttempt: 0,
+      startRetryTimer: undefined,
       diagnostic: undefined,
       runtimeStopped: false,
       lifecycle: Promise.resolve(),
@@ -389,11 +393,32 @@ export class WatchManager {
     return run
   }
 
+  private scheduleStartRetry(entry: RuntimeWatch, error: unknown): boolean {
+    if (this.closed || entry.store.stopped || entry.runtimeStopped) return false
+    if (!retryable(error)) return false
+    const delay = reconnectDelayMs(entry.retryAttempt, 1000)
+    entry.retryAttempt += 1
+    entry.diagnostic = failureDiagnostic(error)
+    entry.accepting = true
+    clearTimeout(entry.startRetryTimer)
+    entry.startRetryTimer = setTimeout(() => {
+      entry.startRetryTimer = undefined
+      if (this.closed || entry.store.stopped || entry.runtimeStopped) return
+      void this.serializeEntry(entry, () => this.startEntry(entry)).catch(() => {})
+    }, delay)
+    entry.startRetryTimer.unref?.()
+    void entry.store.setStatus("retrying", entry.diagnostic).catch(() => {})
+    this.notify(entry)
+    return true
+  }
+
   private startEntry(entry: RuntimeWatch, signal?: AbortSignal): Promise<void> {
     if (entry.starting) return entry.starting
     if (this.closed || entry.store.stopped || entry.runtimeStopped) return Promise.resolve()
     if (signal?.aborted) return Promise.reject(signal.reason)
     if (entry.runner && entry.runner.status !== "stopped") return Promise.resolve()
+    clearTimeout(entry.startRetryTimer)
+    entry.startRetryTimer = undefined
     entry.accepting = true
     entry.starting = (async () => {
       const id = entry.store.definition.id
@@ -444,11 +469,12 @@ export class WatchManager {
           () => {},
           error => {
             if (this.closed || !entry.accepting || entry.store.stopped || entry.runner !== runner) return
-            entry.accepting = false
-            entry.diagnostic = failureDiagnostic(error instanceof Error ? error : new Error(String(error)))
             entry.runner = undefined
             entry.store.detachTransport()
             void runner.close().catch(() => {})
+            if (this.scheduleStartRetry(entry, error)) return
+            entry.accepting = false
+            entry.diagnostic = failureDiagnostic(error instanceof Error ? error : new Error(String(error)))
             void entry.store.setStatus("failed", entry.diagnostic).catch(() => undefined).finally(() => this.notify(entry))
           },
         )
@@ -456,12 +482,13 @@ export class WatchManager {
         if (this.closed || !entry.accepting || entry.store.stopped || entry.runner !== runner) return
         if (!settled || settled.status.state === "failed") {
           const reason = settled?.status.state === "failed" ? settled.status.reason : "client did not become active"
-          entry.accepting = false
-          entry.diagnostic = reason
           const closing = entry.runner
           entry.runner = undefined
           entry.store.detachTransport()
           if (closing) await closing.close().catch(() => {})
+          if (settled?.status.state !== "failed" && this.scheduleStartRetry(entry, new Error(reason))) return
+          entry.accepting = false
+          entry.diagnostic = reason
           await entry.store.setStatus("failed", reason).catch(() => {})
           this.notify(entry)
           return
@@ -479,6 +506,7 @@ export class WatchManager {
         if (runner) await runner.close().catch(() => {})
         if (signal?.aborted) throw error
         if (this.closed || entry.store.stopped || !entry.accepting) return
+        if (this.scheduleStartRetry(entry, error)) return
         entry.accepting = false
         entry.diagnostic = failureDiagnostic(error)
         await entry.store.setStatus("failed", entry.diagnostic)
@@ -803,6 +831,8 @@ export class WatchManager {
       catch (error) { failure = error }
     }
     try {
+      clearTimeout(entry.startRetryTimer)
+      entry.startRetryTimer = undefined
       const runner = entry.runner
       entry.runner = undefined
       entry.store.detachTransport()
@@ -903,6 +933,8 @@ export class WatchManager {
         entry.flushController?.abort(new WatchRequestError("The MCP Events plugin is closed"))
         clearTimeout(entry.flushTimer)
         entry.flushTimer = undefined
+        clearTimeout(entry.startRetryTimer)
+        entry.startRetryTimer = undefined
         this.pendingRedelivery.delete(entry.store.definition.id)
       }
       await Promise.allSettled([...this.watches.values()].map((entry) => {

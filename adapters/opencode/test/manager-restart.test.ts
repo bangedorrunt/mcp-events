@@ -17,6 +17,7 @@ vi.mock("../src/transport.js", async (importOriginal) => {
 class RestartServer {
   private generation = 0
   private seq = 0
+  refusing = false
   readonly transports: RestartTransport[] = []
 
   constructor(
@@ -87,6 +88,9 @@ class RestartTransport implements Transport {
   async send(message: JSONRPCMessage, options?: TransportSendOptions) {
     if (!("method" in message) || message.method === undefined) return
     if (!("id" in message) || message.id === undefined) return
+    if (message.method === "server/discover" && this.server.refusing) {
+      throw new Error("Version negotiation probe failed: ECONNREFUSED")
+    }
     if (this.server.stale(this, this.generation)) throw new Error("Session not found")
     const id = message.id
     switch (message.method) {
@@ -173,6 +177,40 @@ describe("WatchManager restart recovery", () => {
       await waitFor(() => manager.summary("watch-a")?.status === "active" && manager.summary("watch-b")?.status === "active")
       await waitFor(() => delivered.length >= 6)
       expect(new Set(delivered).size).toBe(6)
+    } finally {
+      await manager.close()
+    }
+  })
+
+  it("retries a refused connect until the server comes up", async () => {
+    const server = new RestartServer()
+    server.refusing = true
+    harness.transport = () => server.transport()
+    const delivered: string[] = []
+    const session: SessionGateway = {
+      list: async () => ({ data: [] }),
+      get: async ({ sessionID }) => ({ id: sessionID, time: { updated: 1 }, location: { directory: "/project" } }),
+      synthetic: vi.fn(async (input: { metadata?: { eventIds?: string[] } }) => {
+        delivered.push(...(input.metadata?.eventIds ?? []))
+        return { id: "msg_test" }
+      }),
+    }
+    const manager = new WatchManager(parseOptions({
+      servers: { fixture: { transport: "http", url: "http://127.0.0.1:1/mcp" } },
+      batchMs: 0,
+      watches: [
+        { id: "watch-a", server: "fixture", name: "test.event", arguments: { channel: "a" }, sessionID: "ses_test" },
+        { id: "watch-b", server: "fixture", name: "test.event", arguments: { channel: "b" }, sessionID: "ses_test" },
+      ],
+    }), "/project", { storage: storage(), session })
+    try {
+      const started = manager.start()
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      server.refusing = false
+      await started
+      await waitFor(() => manager.summary("watch-a")?.status === "active" && manager.summary("watch-b")?.status === "active", 15_000)
+      await waitFor(() => delivered.length >= 2, 15_000)
+      expect(new Set(delivered).size).toBe(2)
     } finally {
       await manager.close()
     }
