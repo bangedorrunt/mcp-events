@@ -240,6 +240,21 @@ describe('transport runner', () => {
     await runner.close();
   });
 
+  it('treats a server gap occurrence as a gap, not an invalid event', async () => {
+    const {wire} = fakeWire({streams: [[
+      {method: EventNotification.Active, value: {cursor: null, truncated: false}},
+      {method: EventNotification.Event, value: {
+        eventId: 'gap:1', name: 'gap', timestamp: '2026-01-01T00:00:00.000Z', data: {project: 'p'}, cursor: 'c1',
+      }},
+      {hang: true},
+    ]]});
+    const {runner, reported} = setup({mode: 'push', cursor: null}, wire);
+    const opened = runner.openStream(null);
+    await vi.waitFor(() => expect(reported.some(msg => msg.type === 'stream.event' && (msg as {event: {kind: string}}).event.kind === 'gap')).toBe(true));
+    await runner.close();
+    await opened.catch(() => {});
+  });
+
   it('retries a retryable JSON-RPC stream error and delivers the later events', async () => {
     const transport = new TestTransport();
     const wire = new EventsWire(transport);

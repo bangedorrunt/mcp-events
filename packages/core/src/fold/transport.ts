@@ -399,7 +399,10 @@ export class TransportRunner {
   /** Validate + report one occurrence; true when it delivered something new. */
   private async emitEvent(event: EventOccurrence, signal: AbortSignal): Promise<boolean> {
     signal.throwIfAborted();
-    await this.validate(event, signal);
+    // SEP-3415 gap notices ride the same event notification with name "gap";
+    // they are protocol control, not an occurrence of the subscribed event.
+    const gap = event.name === 'gap';
+    if (!gap) await this.validate(event, signal);
     // Cursorless events inherit the stream position so the fold's
     // deliver-then-checkpoint does not regress past the last page.
     const cursor = event.cursor ?? this.cursor ?? '';
@@ -411,7 +414,7 @@ export class TransportRunner {
         eventId: event.eventId,
         cursor,
         watch: this.spec.watchId,
-        kind: 'event',
+        kind: gap ? 'gap' : 'event',
         name: event.name,
         timestampMs: Date.parse(normalizeTimestampOffset(event.timestamp)),
         data: event.data,
