@@ -55,9 +55,9 @@ describe('watch lifecycle fold', () => {
     expect(last(one.cmds)).toContainEqual({type: 'timer.schedule', tag: 'retry', ms: 1000});
     expect(last(one.cmds)).toContainEqual({type: 'client.stop'});
 
-    // Early tick: nothing yet.
+    // Early tick (timer fired a hair early): re-arm the remainder.
     const early = run([{type: 'retry.elapsed', nowMs: 1999}], one.model);
-    expect(early.cmds).toEqual([[]]);
+    expect(last(early.cmds)).toContainEqual({type: 'timer.schedule', tag: 'retry', ms: 1});
     expect(early.model).toEqual(one.model);
 
     // On time: a fresh attempt starts the client again.

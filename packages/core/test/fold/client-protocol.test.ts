@@ -100,9 +100,9 @@ describe('client protocol fold', () => {
     expect(failed.model.status).toEqual({state: 'retrying', retries: 1, retryAtMs: 2000});
     const schedule = flat(failed.cmds).find(cmd => cmd.type === 'timer.schedule');
     expect(schedule).toEqual({type: 'timer.schedule', tag: 'retry', ms: 1000});
-    // Early tick: nothing.
+    // Early tick (timer fired a hair early): re-arm the remainder.
     const early = run([{type: 'tick', nowMs: 1999}], failed.model);
-    expect(early.cmds).toEqual([[]]);
+    expect(flat(early.cmds)).toContainEqual({type: 'timer.schedule', tag: 'retry', ms: 1});
     // On time with no polled pages: reopen the stream, fresh attempt posture.
     const {model, cmds} = run([{type: 'tick', nowMs: 2000}], failed.model);
     expect(model.status).toEqual({state: 'starting'});
@@ -136,8 +136,8 @@ describe('client protocol fold', () => {
     const granted = run([{type: 'grant.received', refreshInMs: 5000, nowMs: 1000}]);
     expect(granted.model.webhook).toEqual({grantRefreshAtMs: 6000});
     expect(flat(granted.cmds)).toContainEqual({type: 'timer.schedule', tag: 'refresh', ms: 5000});
-    // Early tick: nothing.
-    expect(run([{type: 'tick', nowMs: 5999}], granted.model).cmds).toEqual([[]]);
+    // Early tick: re-arm the remainder.
+    expect(flat(run([{type: 'tick', nowMs: 5999}], granted.model).cmds)).toContainEqual({type: 'timer.schedule', tag: 'refresh', ms: 1});
     // At the deadline with no polled pages: reopen the stream.
     const active = run(
       [{type: 'stream.active', next: 'c1', truncated: false, nowMs: 100}],

@@ -328,7 +328,16 @@ export function protocolFold(
       }
       const grantDue = model.webhook !== undefined && msg.nowMs >= model.webhook.grantRefreshAtMs;
       const retryDue = model.status.state === 'retrying' && msg.nowMs >= model.status.retryAtMs;
-      if (!grantDue && !retryDue) return {model, cmds: []};
+      if (!grantDue && !retryDue) {
+        const rearms: ClientCmd[] = [];
+        if (model.status.state === 'retrying') {
+          rearms.push({type: 'timer.schedule', tag: 'retry', ms: model.status.retryAtMs - msg.nowMs});
+        }
+        if (model.webhook !== undefined && msg.nowMs < model.webhook.grantRefreshAtMs) {
+          rearms.push({type: 'timer.schedule', tag: 'refresh', ms: model.webhook.grantRefreshAtMs - msg.nowMs});
+        }
+        return {model, cmds: rearms};
+      }
       const reopen: ClientCmd = model.pages > 0
         ? {type: 'transport.fetchPage', cursor: model.cursor}
         : {type: 'transport.openStream', cursor: model.cursor};

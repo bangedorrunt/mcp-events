@@ -172,7 +172,9 @@ export function watchLifecycleFold(
     }
     case 'retry.elapsed': {
       if (model.state !== 'failed' || !model.retryable) return {model, cmds: []};
-      if (msg.nowMs < model.retryAtMs) return {model, cmds: []};
+      if (msg.nowMs < model.retryAtMs) {
+        return {model, cmds: [{type: 'timer.schedule', tag: 'retry', ms: model.retryAtMs - msg.nowMs}]};
+      }
       const next: WatchRuntimeState = {state: 'starting', attempt: model.failures + 1};
       return {model: next, cmds: [{type: 'client.start'}, ...persistCmd(next)]};
     }

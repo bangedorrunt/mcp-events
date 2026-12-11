@@ -406,7 +406,6 @@ export class WatchManager {
       if (this.closed || entry.store.stopped || entry.runtimeStopped) return
       void this.serializeEntry(entry, () => this.startEntry(entry)).catch(() => {})
     }, delay)
-    entry.startRetryTimer.unref?.()
     void entry.store.setStatus("retrying", entry.diagnostic).catch(() => {})
     this.notify(entry)
     return true

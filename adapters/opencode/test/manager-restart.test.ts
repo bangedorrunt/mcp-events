@@ -216,6 +216,143 @@ describe("WatchManager restart recovery", () => {
     }
   })
 
+  it("recovers after a restart moments after start with a stopped sibling present", async () => {
+    const server = new RestartServer()
+    harness.transport = () => server.transport()
+    const delivered: string[] = []
+    const session: SessionGateway = {
+      list: async () => ({ data: [] }),
+      get: async ({ sessionID }) => ({ id: sessionID, time: { updated: 1 }, location: { directory: "/project" } }),
+      synthetic: vi.fn(async (input: { metadata?: { eventIds?: string[] } }) => {
+        delivered.push(...(input.metadata?.eventIds ?? []))
+        return { id: "msg_test" }
+      }),
+    }
+    const manager = new WatchManager(parseOptions({
+      servers: { fixture: { transport: "http", url: "http://127.0.0.1:1/mcp" } },
+      batchMs: 0,
+      watches: [
+        { id: "watch-a", server: "fixture", name: "test.event", arguments: { channel: "a" }, sessionID: "ses_test", sessionDelivery: "steer" },
+        { id: "watch-b", server: "fixture", name: "test.event", arguments: { channel: "b" }, sessionID: "ses_test" },
+        { id: "watch-stopped", server: "fixture", name: "test.event", arguments: { channel: "c" }, sessionID: "ses_test" },
+      ],
+    }), "/project", { storage: storage(), session })
+    try {
+      await manager.start()
+      await manager.stop("watch-stopped")
+      await waitFor(() => manager.summary("watch-a")?.status === "active" && manager.summary("watch-b")?.status === "active")
+      await waitFor(() => delivered.length >= 2)
+
+      server.restart()
+      await waitFor(() => manager.summary("watch-a")?.status === "active" && manager.summary("watch-b")?.status === "active", 15_000)
+      await waitFor(() => delivered.length >= 4, 15_000)
+      expect(new Set(delivered).size).toBe(4)
+      expect(manager.summary("watch-stopped")?.status).toBe("stopped")
+    } finally {
+      await manager.close()
+    }
+  })
+
+  it("recovers when a restart lands while the first connect is still refused", async () => {
+    const server = new RestartServer()
+    server.refusing = true
+    harness.transport = () => server.transport()
+    const delivered: string[] = []
+    const session: SessionGateway = {
+      list: async () => ({ data: [] }),
+      get: async ({ sessionID }) => ({ id: sessionID, time: { updated: 1 }, location: { directory: "/project" } }),
+      synthetic: vi.fn(async (input: { metadata?: { eventIds?: string[] } }) => {
+        delivered.push(...(input.metadata?.eventIds ?? []))
+        return { id: "msg_test" }
+      }),
+    }
+    const manager = new WatchManager(parseOptions({
+      servers: { fixture: { transport: "http", url: "http://127.0.0.1:1/mcp" } },
+      batchMs: 0,
+      watches: [
+        { id: "watch-a", server: "fixture", name: "test.event", arguments: { channel: "a" }, sessionID: "ses_test" },
+        { id: "watch-b", server: "fixture", name: "test.event", arguments: { channel: "b" }, sessionID: "ses_test" },
+      ],
+    }), "/project", { storage: storage(), session })
+    try {
+      const started = manager.start()
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      const restarting = manager.restart("watch-a")
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      server.refusing = false
+      await started
+      await restarting
+      await waitFor(() => manager.summary("watch-a")?.status === "active" && manager.summary("watch-b")?.status === "active", 15_000)
+      await waitFor(() => delivered.length >= 2, 15_000)
+    } finally {
+      await manager.close()
+    }
+  })
+
+  it("recovers when connects stay refused for a window after a restart", async () => {
+    const server = new RestartServer()
+    harness.transport = () => server.transport()
+    const delivered: string[] = []
+    const session: SessionGateway = {
+      list: async () => ({ data: [] }),
+      get: async ({ sessionID }) => ({ id: sessionID, time: { updated: 1 }, location: { directory: "/project" } }),
+      synthetic: vi.fn(async (input: { metadata?: { eventIds?: string[] } }) => {
+        delivered.push(...(input.metadata?.eventIds ?? []))
+        return { id: "msg_test" }
+      }),
+    }
+    const manager = new WatchManager(parseOptions({
+      servers: { fixture: { transport: "http", url: "http://127.0.0.1:1/mcp" } },
+      batchMs: 0,
+      watches: [
+        { id: "watch-a", server: "fixture", name: "test.event", arguments: { channel: "a" }, sessionID: "ses_test" },
+        { id: "watch-b", server: "fixture", name: "test.event", arguments: { channel: "b" }, sessionID: "ses_test" },
+      ],
+    }), "/project", { storage: storage(), session })
+    try {
+      await manager.start()
+      await waitFor(() => manager.summary("watch-a")?.status === "active" && manager.summary("watch-b")?.status === "active")
+      await waitFor(() => delivered.length >= 2)
+
+      server.refusing = true
+      server.restart()
+      await new Promise((resolve) => setTimeout(resolve, 1200))
+      server.refusing = false
+      await waitFor(() => manager.summary("watch-a")?.status === "active" && manager.summary("watch-b")?.status === "active", 20_000)
+      await waitFor(() => delivered.length >= 4, 20_000)
+      expect(new Set(delivered).size).toBe(4)
+    } finally {
+      await manager.close()
+    }
+  }, 30_000)
+
+  it("keeps the start-retry timer referenced so an idle process still wakes", async () => {
+    const server = new RestartServer()
+    server.refusing = true
+    harness.transport = () => server.transport()
+    const session: SessionGateway = {
+      list: async () => ({ data: [] }),
+      get: async ({ sessionID }) => ({ id: sessionID, time: { updated: 1 }, location: { directory: "/project" } }),
+      synthetic: vi.fn(async () => ({ id: "msg_test" })),
+    }
+    const manager = new WatchManager(parseOptions({
+      servers: { fixture: { transport: "http", url: "http://127.0.0.1:1/mcp" } },
+      batchMs: 0,
+      watches: [{ id: "watch-a", server: "fixture", name: "test.event", arguments: { channel: "a" }, sessionID: "ses_test" }],
+    }), "/project", { storage: storage(), session })
+    try {
+      const started = manager.start()
+      await waitFor(() => (manager.watches.get("watch-a")?.startRetryTimer !== undefined))
+      const timer = manager.watches.get("watch-a")!.startRetryTimer as unknown as {hasRef?: () => boolean}
+      expect(timer.hasRef?.()).not.toBe(false)
+      server.refusing = false
+      await started
+      await waitFor(() => manager.summary("watch-a")?.status === "active", 15_000)
+    } finally {
+      await manager.close()
+    }
+  })
+
   it("drops a mail.addressed for another pin", async () => {
     configureSeatIdentity({ pin: "PinA" })
     try {

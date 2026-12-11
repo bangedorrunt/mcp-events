@@ -4,6 +4,7 @@ import type {StateStore} from '../../src/state/store.js';
 import type {PendingItemV1} from '../../src/state/types.js';
 import {
   EventsInterpreter,
+  systemTimers,
   type HostArms,
   type TimerControl,
 } from '../../src/fold/interpreter.js';
@@ -250,6 +251,18 @@ function setup(options?: {store?: ScriptStore; opTimeoutMs?: number; maxSeen?: n
 }
 
 const ops = (store: ScriptStore, op: OpName): number => store.calls.filter(call => call.op === op).length;
+
+describe('system timers', () => {
+  it('keeps retry timers referenced so an idle loop still wakes for them', () => {
+    const timers = systemTimers();
+    const retry = timers.schedule('retry', 60_000, () => {}) as {hasRef?: () => boolean};
+    const other = timers.schedule('renew', 60_000, () => {}) as {hasRef?: () => boolean};
+    expect(retry.hasRef?.()).not.toBe(false);
+    expect(other.hasRef?.()).toBe(false);
+    timers.cancel(retry);
+    timers.cancel(other);
+  });
+});
 
 describe('store interpreter', () => {
   it('runs the demand round trip: claim, serve, ack, quiet', async () => {

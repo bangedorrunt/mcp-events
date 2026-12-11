@@ -62,9 +62,12 @@ export interface TimerControl {
 
 export function systemTimers(): TimerControl {
   return {
-    schedule(_tag: string, ms: number, fire: () => void): unknown {
+    schedule(tag: string, ms: number, fire: () => void): unknown {
       const handle = setTimeout(fire, Math.max(0, ms));
-      if (typeof (handle as {unref?: unknown}).unref === 'function') {
+      // Retry timers stay referenced: an idle process (loop asleep in
+      // kevent with no other ref'd work) never wakes for an unref'd timer,
+      // so a dead stream would never reconnect on a quiet seat.
+      if (tag !== 'retry' && typeof (handle as {unref?: unknown}).unref === 'function') {
         (handle as unknown as {unref(): void}).unref();
       }
       return handle;

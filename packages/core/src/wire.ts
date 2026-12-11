@@ -293,7 +293,7 @@ export class EventsWire {
           const onAbort = () => reject(signal.reason);
           if (signal.aborted) { onAbort(); return; }
           signal.addEventListener('abort', onAbort, {once: true});
-          void this.connecting?.finally(() => signal.removeEventListener('abort', onAbort));
+          void this.connecting?.finally(() => signal.removeEventListener('abort', onAbort)).catch(() => {});
         }),
       ]);
       return;
