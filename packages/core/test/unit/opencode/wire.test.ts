@@ -169,6 +169,35 @@ describe('MCP wire adapter', () => {
     expect(failure).toMatchObject({code: ErrorCode.InvalidResponse, cause: expect.any(Error)});
   });
 
+  it('rejects a stream that ends mid-stream with a retryable disconnect', async () => {
+    const transport = new TestTransport();
+    const wire = new EventsWire(transport);
+    cleanups.push(() => wire.close());
+    await wire.connect();
+    transport.handle = (request, options) => {
+      transport.notify(request, 'active', {cursor: null, truncated: false});
+      options?.onRequestStreamEnd?.();
+    };
+    const failure = await wire.stream('events/stream', {name: 'example.changed'}, new AbortController().signal, () => {}).catch(error => error);
+    expect(failure).toBeInstanceOf(EventsClientError);
+    expect(failure).toMatchObject({code: ErrorCode.RequestFailed, retryable: true});
+    expect(retryable(failure)).toBe(true);
+    expect(failure.message).toBe('Event stream disconnected');
+  });
+
+  it('keeps a transport send rejection retryable with its cause', async () => {
+    const transport = new TestTransport();
+    const wire = new EventsWire(transport);
+    cleanups.push(() => wire.close());
+    await wire.connect();
+    const cause = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:18080'), {code: 'ECONNREFUSED'});
+    transport.handle = () => { throw cause; };
+    const failure = await wire.stream('events/stream', {name: 'example.changed'}, new AbortController().signal, () => {}).catch(error => error);
+    expect(failure).toBeInstanceOf(EventsClientError);
+    expect(failure).toMatchObject({code: ErrorCode.RequestFailed, retryable: true, cause});
+    expect(retryable(failure)).toBe(true);
+  });
+
   it('names the cause when a stream handler throws a plain error', async () => {
     const transport = new TestTransport();
     const wire = new EventsWire(transport);

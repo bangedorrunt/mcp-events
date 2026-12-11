@@ -16,6 +16,7 @@ import {
   clientInfo, record, remoteError, EventMethod, EventProtocolError, EventProtocolErrorCode,
 } from './protocol.js';
 import {EventsClientError, EventsClientErrorCode as ErrorCode} from './errors.js';
+import {normalizeRequestError} from './request-error.js';
 
 export {nameHeader};
 
@@ -39,6 +40,13 @@ function parameterHeaders(headers: Headers, method: string, params: Record<strin
   if (headerMethods.has(method) && typeof params?.name === 'string') {
     for (const [name, value] of Object.entries(provider(params.name, params.arguments))) headers.set(name, value);
   }
+}
+
+/** A dropped transport is an outage, not a verdict: the watch reconnects from its cursor. */
+function retryableDisconnect(error: unknown): unknown {
+  if (error instanceof EventsClientError || error instanceof EventProtocolError) return error;
+  const message = error instanceof Error ? error.message : String(error);
+  return new EventsClientError(ErrorCode.RequestFailed, message, {retryable: true, cause: error});
 }
 
 export function createHttpTransport(url: URL, options: StreamableHTTPClientTransportOptions & Partial<ResponseLimits> = {}) {
@@ -110,7 +118,9 @@ class EventsTransport implements Transport {
       if (this.closed) return;
       this.closed = true;
       this.disconnected();
-      for (const stream of this.streams.values()) stream.disconnect(new Error('MCP connection closed'));
+      for (const stream of this.streams.values()) {
+        stream.disconnect(new EventsClientError(ErrorCode.RequestFailed, 'MCP connection closed', {retryable: true}));
+      }
       this.onclose?.();
     };
     await this.raw.start();
@@ -201,7 +211,12 @@ export class EventsWire {
           this.transport = this.wrap(this.factory());
         }
         this.connectionAttempted = true;
-        await this.client.connect(this.transport, signal ? {signal} : undefined);
+        try {
+          await this.client.connect(this.transport, signal ? {signal} : undefined);
+        } catch (error) {
+          signal?.throwIfAborted();
+          throw normalizeRequestError(error);
+        }
         if (this.closed) throw new Error('MCP Events client is closed');
         const extension = this.client.getServerCapabilities()?.extensions?.[EVENTS_EXTENSION];
         if (!extension || typeof extension !== 'object') throw new Error('Server does not advertise MCP Events');
@@ -284,7 +299,7 @@ export class EventsWire {
     const disconnect = (error: unknown) => {
       if (!accepting) return;
       accepting = false;
-      end(error);
+      end(retryableDisconnect(error));
     };
     const cancel = () => {
       requestAbort.abort();
@@ -299,7 +314,7 @@ export class EventsWire {
         if (!accepting) return;
         const size = Buffer.byteLength(JSON.stringify(message));
         if (queued >= 100 || bytes + size > 256 * 1024) {
-          disconnect(new Error('Event stream backlog exceeded its memory limit'));
+          disconnect(new EventsClientError(ErrorCode.LimitExceeded, 'Event stream backlog exceeded its memory limit', {retryable: false}));
           cancel();
           return;
         }
@@ -334,9 +349,13 @@ export class EventsWire {
     void transport.send({jsonrpc: '2.0', id, method, params: {...params, _meta: meta}}, {
       requestSignal: requestAbort.signal,
       onRequestStreamEnd: () => {
-        disconnect(new Error('Event stream disconnected'));
+        disconnect(new EventsClientError(ErrorCode.RequestFailed, 'Event stream disconnected', {retryable: true}));
       },
-    }).catch(disconnect);
+    }).catch(error => {
+      disconnect(error instanceof EventsClientError || error instanceof EventProtocolError
+        ? error
+        : new EventsClientError(ErrorCode.RequestFailed, 'Event stream transport failed', {cause: error, retryable: true}));
+    });
     try { await done.promise; }
     finally { if (!ended) await writes; }
   }

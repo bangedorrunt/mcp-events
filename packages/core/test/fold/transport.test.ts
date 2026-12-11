@@ -265,6 +265,42 @@ describe('transport runner', () => {
     await wire.close();
   });
 
+  it('reconnects through a transport outage and delivers the outage event once', async () => {
+    const first = new TestTransport();
+    const offline = new TestTransport();
+    offline.start = async () => { throw Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:18080'), {code: 'ECONNREFUSED'}); };
+    const recovered = new TestTransport();
+    const transports = [first, offline, recovered];
+    const wire = new EventsWire(() => transports.shift()!);
+    await wire.connect();
+    first.handle = async (request, options) => {
+      first.notify(request, 'active', {cursor: 'c1', truncated: false});
+      await new Promise<void>(resolve => setImmediate(resolve));
+      options?.onRequestStreamEnd?.();
+    };
+    recovered.handle = request => {
+      recovered.notify(request, 'active', {cursor: 'c1', truncated: false});
+      recovered.notify(request, 'event', occurrence('e1', 'c2'));
+    };
+    const {runner, reported} = setup({mode: 'push', cursor: null}, wire);
+    await runner.openStream(null);
+    expect(reported.filter(msg => msg.type === 'failed')).toEqual([expect.objectContaining({retryable: true})]);
+    expect(runner.status).toBe('retrying');
+    await first.close();
+    await runner.openStream(null);
+    expect(reported.filter(msg => msg.type === 'failed')).toHaveLength(2);
+    expect(runner.status).toBe('retrying');
+    const reconnecting = runner.openStream(null);
+    await vi.waitFor(() => expect(reported.some(msg => msg.type === 'stream.event')).toBe(true));
+    expect(reported.filter(msg => msg.type === 'stream.event')).toHaveLength(1);
+    expect(runner.status).toBe('active');
+    const streams = recovered.messages.filter(({message}) => 'method' in message && message.method === 'events/stream');
+    expect(streams.at(-1)?.message).toMatchObject({params: {cursor: 'c1'}});
+    await runner.close();
+    await reconnecting;
+    await wire.close();
+  });
+
   it('fails the watch on a non-retryable JSON-RPC stream error', async () => {
     const transport = new TestTransport();
     const wire = new EventsWire(transport);
