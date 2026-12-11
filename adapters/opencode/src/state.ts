@@ -136,6 +136,7 @@ export class WatchStore {
   private definitionValue: ResolvedWatchDefinition
   private runState: 'starting' | 'active' | 'retrying' | 'failed' | 'stopped-user' | 'stopped-transport'
   private lastErrorValue: string | undefined
+  private lastClientFailureValue: string | undefined
   private tail: Promise<void> = Promise.resolve()
   private lastGapCursor: string | null | undefined = undefined
   private interp: EventsInterpreter | null = null
@@ -290,10 +291,13 @@ export class WatchStore {
   }
 
   async dispatchClient(msg: ClientMsg): Promise<void> {
+    if (msg.type === "failed") this.lastClientFailureValue = msg.error
     const interp = await this.interpOrNull()
     if (!interp) return
     await interp.dispatchClient(this.definitionValue.id, msg)
   }
+
+  get clientFailure(): string | undefined { return this.lastClientFailureValue }
 
   async clientSettled(): Promise<ClientModel | undefined> {
     const interp = await this.interpOrNull()

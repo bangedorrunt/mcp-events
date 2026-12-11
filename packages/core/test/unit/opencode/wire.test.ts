@@ -169,6 +169,22 @@ describe('MCP wire adapter', () => {
     expect(failure).toMatchObject({code: ErrorCode.InvalidResponse, cause: expect.any(Error)});
   });
 
+  it('aborts a hung connect and clears the shared attempt for the next transport', async () => {
+    const hung = new TestTransport();
+    hung.start = () => new Promise<void>(() => {});
+    const working = new TestTransport();
+    const transports = [hung, working];
+    const wire = new EventsWire(() => transports.shift()!);
+    cleanups.push(() => wire.close());
+    const controller = new AbortController();
+    const pending = wire.connect(controller.signal).catch(error => error);
+    controller.abort(new Error('stop this connect'));
+    const failure = await pending;
+    expect(failure).toBeInstanceOf(Error);
+    await wire.connect();
+    expect(transports).toHaveLength(0);
+  });
+
   it('rejects a stream that ends mid-stream with a retryable disconnect', async () => {
     const transport = new TestTransport();
     const wire = new EventsWire(transport);

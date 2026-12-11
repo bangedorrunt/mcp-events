@@ -621,7 +621,8 @@ export class WatchManager {
       this.notify(entry)
     } else if (status.state === "retrying") {
       if (this.closed || !entry.accepting) return
-      await entry.store.setStatus("retrying").catch(() => {})
+      entry.diagnostic = entry.store.clientFailure
+      await entry.store.setStatus("retrying", entry.diagnostic).catch(() => {})
       this.notify(entry)
     } else if (status.state === "failed") {
       if (this.closed || !entry.accepting) return

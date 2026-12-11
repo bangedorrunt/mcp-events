@@ -49,6 +49,27 @@ function retryableDisconnect(error: unknown): unknown {
   return new EventsClientError(ErrorCode.RequestFailed, message, {retryable: true, cause: error});
 }
 
+/** A connect that never settles must not pin every later reconnect attempt. */
+const CONNECT_TIMEOUT_MS = 30_000;
+
+function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, {once: true});
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      error => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 export function createHttpTransport(url: URL, options: StreamableHTTPClientTransportOptions & Partial<ResponseLimits> = {}) {
   const baseFetch = options.fetch ?? fetch;
   const state: HttpState = {...defaultResponseLimits, ceilings: {}};
@@ -149,6 +170,7 @@ export class EventsWire {
   private extension: Record<string, unknown> | undefined = undefined;
   private closed = false;
   private connecting: Promise<Record<string, unknown>> | undefined = undefined;
+  private connectingToken: object | undefined = undefined;
   private responseLimits: ResponseLimits | undefined = undefined;
   private connectionSignal: AbortSignal | undefined = undefined;
   private eventHeaders: HeaderProvider | undefined = undefined;
@@ -211,11 +233,18 @@ export class EventsWire {
           this.transport = this.wrap(this.factory());
         }
         this.connectionAttempted = true;
+        const timeout = new AbortController();
+        const timer = setTimeout(() => {
+          timeout.abort(new EventsClientError(ErrorCode.RequestFailed, 'MCP Events connection timed out', {retryable: true}));
+        }, CONNECT_TIMEOUT_MS);
+        const combined = signal === undefined ? timeout.signal : AbortSignal.any([signal, timeout.signal]);
         try {
-          await this.client.connect(this.transport, signal ? {signal} : undefined);
+          await abortable(this.client.connect(this.transport, {signal: combined}), combined);
         } catch (error) {
           signal?.throwIfAborted();
           throw normalizeRequestError(error);
+        } finally {
+          clearTimeout(timer);
         }
         if (this.closed) throw new Error('MCP Events client is closed');
         const extension = this.client.getServerCapabilities()?.extensions?.[EVENTS_EXTENSION];
@@ -228,7 +257,13 @@ export class EventsWire {
         throw error;
       }
     };
-    this.connecting = connect().finally(() => { this.connecting = undefined; });
+    const token = {};
+    this.connectingToken = token;
+    this.connecting = connect().finally(() => {
+      if (this.connectingToken !== token) return;
+      this.connectingToken = undefined;
+      this.connecting = undefined;
+    });
     return this.connecting;
   }
   private async ensureConnected(signal?: AbortSignal) {
