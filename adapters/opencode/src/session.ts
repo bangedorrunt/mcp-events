@@ -10,7 +10,7 @@ export interface SessionInfo {
   archived?: boolean
   agent?: string
   metadata?: { pin?: string }
-  time: { busy?: number; updated: number; archived?: number }
+  time: { busy?: number; idle?: number; updated: number; archived?: number }
   location: { directory: string }
 }
 
@@ -24,10 +24,25 @@ export interface SyntheticInput {
   resume?: boolean
 }
 
+export interface InboxDeliveryWatch {
+  wait(inboxID: string): Promise<boolean>
+  close(): void
+}
+
+export interface InboxEvent {
+  readonly type: string
+  readonly data?: { readonly sessionID?: string; readonly inboxID?: string }
+}
+
+export interface InboxEventStream {
+  subscribe(input: { types: readonly ["session.inbox.delivered"]; signal?: AbortSignal }): AsyncIterable<InboxEvent>
+}
+
 export interface SessionGateway {
   list(input: { directory: string; limit: number }, options?: { signal?: AbortSignal }): Promise<{ data: readonly SessionInfo[] }>
   get(input: { sessionID: string }, options?: { signal?: AbortSignal }): Promise<SessionInfo>
   synthetic(input: SyntheticInput, options?: { signal?: AbortSignal }): Promise<unknown>
+  waitDelivered?(input: { sessionID: string; signal?: AbortSignal }): InboxDeliveryWatch
 }
 
 export interface WatchStorePort {
@@ -61,6 +76,75 @@ export class NoSessionError extends SessionDeliveryError {
     this.name = "NoSessionError"
   }
 }
+
+export const DELIVERY_CONFIRM_MS = 10_000
+
+/** A session with a turn in flight has `busy` newer than its last `idle`. */
+function isBusy(session: SessionInfo): boolean {
+  const { busy, idle } = session.time
+  return busy !== undefined && (idle === undefined || busy > idle)
+}
+
+/** An admitted inbox item is not a turn. Wait for OpenCode's own delivered
+ * event, bounded; a timeout leaves the batch pending so the doorbell rings. */
+export function inboxDeliveryWatch(
+  events: InboxEventStream,
+  sessionID: string,
+  signal: AbortSignal | undefined,
+  timeoutMs = DELIVERY_CONFIRM_MS,
+): InboxDeliveryWatch {
+  const seen = new Set<string>()
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  if (signal?.aborted) controller.abort()
+  else signal?.addEventListener("abort", abort, { once: true })
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let closed = false
+  let wanted: string | undefined
+  let settle: ((delivered: boolean) => void) | undefined
+  const check = () => {
+    if (settle === undefined) return
+    if (wanted !== undefined && seen.has(wanted)) {
+      settle(true)
+      settle = undefined
+    } else if (closed || controller.signal.aborted) {
+      settle(false)
+      settle = undefined
+    }
+  }
+  void (async () => {
+    try {
+      for await (const event of events.subscribe({ types: ["session.inbox.delivered"], signal: controller.signal })) {
+        if (event.type !== "session.inbox.delivered") continue
+        if (event.data?.sessionID !== sessionID || event.data.inboxID === undefined) continue
+        seen.add(event.data.inboxID)
+        check()
+      }
+    } catch {
+      // A closed stream or an aborted watch resolves the waiter below.
+    }
+    closed = true
+    check()
+  })()
+  return {
+    wait(inboxID) {
+      wanted = inboxID
+      return new Promise<boolean>((resolve) => {
+        settle = resolve
+        check()
+      })
+    },
+    close() {
+      closed = true
+      clearTimeout(timer)
+      signal?.removeEventListener("abort", abort)
+      controller.abort()
+      check()
+    },
+  }
+}
+
+
 
 function isSessionArchived(session: SessionInfo): boolean {
   return session.archived === true || session.time.archived !== undefined
@@ -210,23 +294,44 @@ export async function deliverBatch(
     cursor: lease.cursor,
   }
   const id = messageID(lease.id)
+  // An idle seat has no turn to queue behind: a queued synthetic waits for a
+  // wake that never comes. Steer it so the hand-over starts the turn now.
+  const busy = isBusy(session)
+  const delivery = definition.sessionDelivery === "steer" || !busy ? "steer" : "queue"
+  const watch = busy
+    ? undefined
+    : gateway.waitDelivered?.({ sessionID, ...(signal === undefined ? {} : { signal }) })
+  let admitted: unknown
 
   try {
-    await withAbort(gateway.synthetic({
+    admitted = await withAbort(gateway.synthetic({
       sessionID,
       id,
       text: renderBatch(pending, definition, definition.payload ?? fallbackPayload, id),
       description: batchDescription(pending),
       metadata,
-      delivery: definition.sessionDelivery,
+      delivery,
       resume: true,
     }, signal === undefined ? undefined : { signal }), signal)
+    signal?.throwIfAborted()
+    if (watch !== undefined) {
+      const inboxID = typeof admitted === "object" && admitted !== null && "id" in admitted && typeof admitted.id === "string"
+        ? admitted.id
+        : id
+      const delivered = await watch.wait(inboxID)
+      signal?.throwIfAborted()
+      if (!delivered) {
+        throw new SessionDeliveryError("OpenCode admitted the MCP event batch but no turn started")
+      }
+    }
   } catch (error) {
     signal?.throwIfAborted()
+    if (error instanceof SessionDeliveryError) throw error
     throw new SessionDeliveryError("OpenCode did not admit the MCP event batch", { cause: error })
+  } finally {
+    watch?.close()
   }
 
-  signal?.throwIfAborted()
   await store.acknowledgeBatch(lease.id)
   return sessionID
 }

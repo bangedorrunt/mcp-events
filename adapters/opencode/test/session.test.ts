@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, type Mock } from "vitest"
-import { configureSeatIdentity, deliverBatch, type SessionGateway, type SessionInfo, type WatchStorePort } from "../src/session.js"
+import { configureSeatIdentity, deliverBatch, inboxDeliveryWatch, type InboxEvent, type InboxEventStream, type SessionGateway, type SessionInfo, type WatchStorePort } from "../src/session.js"
 
 const sessions: SessionInfo[] = [
   {
@@ -80,6 +80,35 @@ function store(sessionID?: string): WatchStorePort {
   }
 }
 
+function stream(events: InboxEvent[]): InboxEventStream {
+  return {
+    subscribe: async function* () {
+      for (const event of events) yield event
+    },
+  }
+}
+
+describe("inboxDeliveryWatch", () => {
+  it("resolves true only for this session's delivered inbox item", async () => {
+    const watch = inboxDeliveryWatch(
+      stream([
+        { type: "session.inbox.delivered", data: { sessionID: "ses_other", inboxID: "msg_other" } },
+        { type: "session.inbox.delivered", data: { sessionID: "ses_seat", inboxID: "msg_seat" } },
+      ]),
+      "ses_seat",
+      undefined,
+    )
+    expect(await watch.wait("msg_seat")).toBe(true)
+    watch.close()
+  })
+
+  it("resolves false when the item is never delivered", async () => {
+    const watch = inboxDeliveryWatch(stream([]), "ses_seat", undefined, 5)
+    expect(await watch.wait("msg_missing")).toBe(false)
+    watch.close()
+  })
+})
+
 describe("deliverBatch", () => {
   it("targets the busy root session and admits one queued synthetic message", async () => {
     const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
@@ -107,6 +136,51 @@ describe("deliverBatch", () => {
     expect(synthetic.mock.calls[0]?.[0]?.id).toMatch(/^msg_mcp_[a-f0-9]+$/)
     expect(synthetic.mock.calls[0]?.[0]?.text).not.toContain("body")
     expect(state.acknowledgeBatch).toHaveBeenCalledWith("a".repeat(64))
+  })
+
+  it("does not acknowledge an idle hand-over that never starts a turn", async () => {
+    const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_admitted" }))
+    const close = vi.fn()
+    const gateway: SessionGateway = {
+      list: async () => ({ data: [sessions[1]!] }),
+      get: async ({ sessionID }) => ({ ...sessions[1]!, id: sessionID }),
+      synthetic,
+      waitDelivered: () => ({ wait: async () => false, close }),
+    }
+    const state = store()
+
+    await expect(deliverBatch(gateway, state, "/project", "hint")).rejects.toThrow("no turn started")
+    expect(state.acknowledgeBatch).not.toHaveBeenCalled()
+    expect(close).toHaveBeenCalledOnce()
+  })
+
+  it("acknowledges an idle hand-over only after its inbox item is delivered", async () => {
+    const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_admitted" }))
+    const wait = vi.fn(async (id: string) => id === "msg_admitted")
+    const gateway: SessionGateway = {
+      list: async () => ({ data: [sessions[1]!] }),
+      get: async ({ sessionID }) => ({ ...sessions[1]!, id: sessionID }),
+      synthetic,
+      waitDelivered: () => ({ wait, close: vi.fn() }),
+    }
+    const state = store()
+
+    expect(await deliverBatch(gateway, state, "/project", "hint")).toBe("ses_idle")
+    expect(wait).toHaveBeenCalledWith("msg_admitted")
+    expect(state.acknowledgeBatch).toHaveBeenCalledWith("a".repeat(64))
+  })
+
+  it("steers an idle session so the wake starts a turn", async () => {
+    const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
+    const gateway: SessionGateway = {
+      list: async () => ({ data: [sessions[1]!] }),
+      get: async ({ sessionID }) => ({ ...sessions[1]!, id: sessionID }),
+      synthetic,
+      waitDelivered: () => ({ wait: async () => true, close: vi.fn() }),
+    }
+
+    expect(await deliverBatch(gateway, store(), "/project", "hint")).toBe("ses_idle")
+    expect(synthetic.mock.calls[0]?.[0]?.delivery).toBe("steer")
   })
 
   it("does not attempt durable admission when the signal is already aborted", async () => {

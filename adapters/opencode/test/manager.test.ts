@@ -396,7 +396,7 @@ describe("WatchManager protocol integration", () => {
       await waitFor(() => firstSynthetic.mock.calls.length === 1)
       expect(firstSynthetic.mock.calls[0]?.[0]?.text).toContain(mode === "poll" ? "evt-poll" : "evt-push")
       expect(firstSynthetic.mock.calls[0]?.[0]?.text).not.toContain("PRIVATE BODY")
-      expect(firstSynthetic.mock.calls[0]?.[0]).toMatchObject({ sessionID: "ses_test", delivery: "queue", resume: true })
+      expect(firstSynthetic.mock.calls[0]?.[0]).toMatchObject({ sessionID: "ses_test", delivery: "steer", resume: true })
       expect(first.summary("watch-a")?.cursor).toBe("c2")
     } finally {
       await first.close()

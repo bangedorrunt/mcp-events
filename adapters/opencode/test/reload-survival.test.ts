@@ -92,6 +92,11 @@ function makeCtx(options: unknown, storage: Storage, stateDir: string) {
       }),
       synthetic: async () => ({ id: "msg_test" }),
     },
+    event: {
+      subscribe: async function* () {
+        yield { type: "session.inbox.delivered", data: { sessionID: "ses_root", inboxID: "msg_test" } }
+      },
+    },
     tool: {
       transform: async (callback: (editor: { add(tool: { name: string }): void }) => void) => {
         callback({ add: () => {} })

@@ -6,7 +6,7 @@ import { writeLoadMarker } from "./load-marker.js"
 import { failureDiagnostic } from "./diagnostics.js"
 import { defaultStateDir, WatchManager } from "./manager.js"
 import { McpEvents, registerRpc, type McpEventsClient } from "./rpc.js"
-import { configureSeatIdentity } from "./session.js"
+import { configureSeatIdentity, inboxDeliveryWatch, type SessionGateway } from "./session.js"
 import { setLoadMarker } from "./state.js"
 import { registerTools } from "./tools.js"
 
@@ -52,10 +52,16 @@ const plugin: Plugin.Plugin = {
       registration?: Awaited<ReturnType<typeof registerRpc>>
       tools?: Awaited<ReturnType<typeof registerTools>>
     } = {}
+    const session: SessionGateway = {
+      list: ctx.session.list.bind(ctx.session),
+      get: ctx.session.get.bind(ctx.session),
+      synthetic: ctx.session.synthetic.bind(ctx.session),
+      waitDelivered: (input) => inboxDeliveryWatch(ctx.event, input.sessionID, input.signal),
+    }
     const manager = new WatchManager(
       options,
       ctx.location.directory,
-      { storage: ctx.storage, session: ctx.session },
+      { storage: ctx.storage, session },
       (watch) => runtime.registration?.events.emit("changed", watch),
       configMissing,
     )
