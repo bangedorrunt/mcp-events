@@ -25,7 +25,7 @@ export function failureDiagnostic(error: unknown): string {
       case EventsClientErrorCode.ConnectionFailed:
         return "The MCP Events server could not be reached."
       case EventsClientErrorCode.InvalidResponse:
-        return "The MCP Events server returned an invalid response."
+        return error.message
       case EventsClientErrorCode.ConsumerRejected:
       case EventsClientErrorCode.CheckpointFailed:
         return "The event could not be stored safely. Delivery is paused."

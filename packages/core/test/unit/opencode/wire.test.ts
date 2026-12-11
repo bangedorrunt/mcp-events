@@ -169,6 +169,21 @@ describe('MCP wire adapter', () => {
     expect(failure).toMatchObject({code: ErrorCode.InvalidResponse, cause: expect.any(Error)});
   });
 
+  it('names the cause when a stream handler throws a plain error', async () => {
+    const transport = new TestTransport();
+    const wire = new EventsWire(transport);
+    cleanups.push(() => wire.close());
+    await wire.connect();
+    transport.handle = request => { transport.notify(request, 'test', {}); };
+    const failure = await wire
+      .stream('events/stream', {name: 'example.changed'}, new AbortController().signal, async () => {
+        throw new Error('render boom');
+      })
+      .catch(error => error);
+    expect(failure).toBeInstanceOf(EventsClientError);
+    expect(failure.message).toBe('Invalid event stream message: render boom');
+  });
+
   it('rethrows a retryable source error so the watch can reconnect', async () => {
     const transport = new TestTransport();
     const wire = new EventsWire(transport);
