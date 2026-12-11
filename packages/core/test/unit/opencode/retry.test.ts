@@ -30,6 +30,15 @@ describe('request failure classification', () => {
     expect(onRetry).not.toHaveBeenCalled();
   });
 
+  it('names the request and its transport cause in a retryable failure', () => {
+    const cause = new SdkHttpError(SdkErrorCode.ClientHttpNotImplemented, 'Error POSTing to endpoint: Session not found', {status: 404});
+    const normalized = normalizeRequestError(cause, 'events/list');
+    expect(normalized).toMatchObject({code: ErrorCode.RequestFailed});
+    expect(normalized.message).toContain('events/list');
+    expect(normalized.message).toContain('Session not found');
+    expect(retryable(normalized)).toBe(true);
+  });
+
   it('maps invalid SDK results to a permanent InvalidResponse', async () => {
     const normalized = normalizeRequestError(new SdkError(SdkErrorCode.InvalidResult, 'bad result'));
     expect(normalized).toMatchObject({code: ErrorCode.InvalidResponse});

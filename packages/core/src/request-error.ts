@@ -25,16 +25,22 @@ function isPermanentSdkFailure(error: SdkError): boolean {
     || error.message.includes('supportedProtocolVersions have no modern overlap');
 }
 
-export function normalizeRequestError(error: unknown): EventsClientError | EventProtocolError {
+function errorDetail(error: unknown): string {
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  return message === '' ? '' : `: ${message}`;
+}
+
+export function normalizeRequestError(error: unknown, request?: string): EventsClientError | EventProtocolError {
   if (error instanceof EventsClientError || error instanceof EventProtocolError) return error;
   if (error instanceof ProtocolError) return new EventProtocolError(error, {cause: error});
+  const where = request === undefined ? '' : ` (${request})`;
   if (error instanceof SdkError) {
     if (error.code === SdkErrorCode.InvalidResult || error.code === SdkErrorCode.UnsupportedResultType) {
-      return new EventsClientError(ErrorCode.InvalidResponse, 'Invalid MCP Events response', {cause: error});
+      return new EventsClientError(ErrorCode.InvalidResponse, `Invalid MCP Events response${where}${errorDetail(error)}`, {cause: error});
     }
     if (isPermanentSdkFailure(error)) {
-      return new EventsClientError(ErrorCode.ConnectionFailed, 'MCP Events server compatibility or access check failed', {cause: error});
+      return new EventsClientError(ErrorCode.ConnectionFailed, `MCP Events server compatibility or access check failed${where}${errorDetail(error)}`, {cause: error});
     }
   }
-  return new EventsClientError(ErrorCode.RequestFailed, 'MCP Events request failed', {cause: error});
+  return new EventsClientError(ErrorCode.RequestFailed, `MCP Events request failed${where}${errorDetail(error)}`, {cause: error});
 }

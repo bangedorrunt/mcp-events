@@ -154,7 +154,7 @@ export class EventsClient {
   private async request<S extends StandardSchemaV1>(method: string, params: Record<string, unknown>, schema: S, signal: AbortSignal) {
     this.assertOpen();
     try { return await this.wire.request(method, params, schema, {signal}); }
-    catch (error) { signal.throwIfAborted(); throw normalizeRequestError(error); }
+    catch (error) { signal.throwIfAborted(); throw normalizeRequestError(error, method); }
   }
   private async readCatalog() {
     const entries = new Map<string, CatalogEntry>();

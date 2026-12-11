@@ -244,7 +244,7 @@ export class EventsWire {
           await abortable(this.client.connect(this.transport, {signal: combined}), combined);
         } catch (error) {
           signal?.throwIfAborted();
-          throw normalizeRequestError(error);
+          throw normalizeRequestError(error, 'connect');
         } finally {
           clearTimeout(timer);
         }
