@@ -36,6 +36,26 @@ function load() {
   return { api, handlers };
 }
 
+it('emits an OSC 7501 idle report at session_start (bd-c3ym0)', async () => {
+  const { handlers } = load();
+  const start = handlers.get('session_start');
+  expect(start).toBeDefined();
+  const written: string[] = [];
+  const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: unknown) => {
+    written.push(String(chunk));
+    return true;
+  }) as typeof process.stdout.write);
+  const ctx = {
+    cwd: directory,
+    sessionManager: { getSessionFile: () => undefined },
+  } as unknown as ExtensionContext;
+
+  await start!(undefined, ctx);
+
+  spy.mockRestore();
+  expect(written.join('')).toContain('\x1b]7501;state=idle:app=pi\x1b\\');
+});
+
 it('starts nothing with no PI_MCP_EVENTS_CONFIG and no project config file', async () => {
   const { api, handlers } = load();
   const start = handlers.get('session_start');

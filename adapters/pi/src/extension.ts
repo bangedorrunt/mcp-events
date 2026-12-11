@@ -84,6 +84,10 @@ export default function mcpEvents(pi: ExtensionAPI) {
   };
   const start = async (ctx: ExtensionContext) => {
     await stop();
+    // bd-c3ym0: pi only reports status on turn events, never an initial
+    // idle, so the plane seeds this seat Unknown forever. Report idle at
+    // session start (OSC 7501) like opencode does at boot.
+    process.stdout.write('\x1b]7501;state=idle:app=pi\x1b\\');
     const configPath = resolve(process.env.PI_MCP_EVENTS_CONFIG ?? join(ctx.cwd, '.pi', 'mcp-events.json'));
     if (!existsSync(configPath)) return;
     const session: ActiveSession = {closed: false, clients: new Map(), watches: new Map()};
