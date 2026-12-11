@@ -29,6 +29,12 @@ const pending: PendingObservation[] = [
 ]
 
 describe("renderBatch", () => {
+  it("sends the reader back to the task they were on", () => {
+    const text = renderBatch(pending, definition, "hint", "batch-a")
+
+    expect(text.split("\n").at(-2)).toBe("When you have handled these events, go back to the task you were on.")
+  })
+
   it("sends a fixed untrusted-data hint without the payload by default", () => {
     const text = renderBatch(pending, definition, "hint", "batch-a")
 
