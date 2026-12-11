@@ -295,6 +295,27 @@ describe("deliverBatch", () => {
     }
   })
 
+  it("rebinds a live-but-stale binding to this seat's current session", async () => {
+    configureSeatIdentity({ sessionID: "ses_current", pin: "PinA" })
+    try {
+      const stale: SessionInfo = { id: "ses_stale", metadata: { pin: "PinA" }, time: { updated: 9 }, location: { directory: "/project" } }
+      const current: SessionInfo = { id: "ses_current", metadata: { pin: "PinA" }, time: { updated: 1 }, location: { directory: "/project" } }
+      const synthetic: Mock<SessionGateway["synthetic"]> = vi.fn(async () => ({ id: "msg_test" }))
+      const gateway: SessionGateway = {
+        list: async () => ({ data: [stale, current] }),
+        get: async ({ sessionID }) => sessionID === current.id ? current : stale,
+        synthetic,
+      }
+      const state = store("ses_stale")
+
+      expect(await deliverBatch(gateway, state, "/project", "hint")).toBe("ses_current")
+      expect(state.replaceSessionID).toHaveBeenCalledWith("ses_stale", "ses_current")
+      expect(synthetic.mock.calls[0]?.[0]?.sessionID).toBe("ses_current")
+    } finally {
+      configureSeatIdentity({})
+    }
+  })
+
   it("keeps a tool binding that wins while initial session selection is pending", async () => {
     const entered = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()

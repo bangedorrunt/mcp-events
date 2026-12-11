@@ -224,6 +224,12 @@ async function bindSelected(gateway: SessionGateway, store: WatchStorePort, dire
 
 async function resolveSession(gateway: SessionGateway, store: WatchStorePort, directory: string, signal?: AbortSignal): Promise<SessionInfo> {
   const bound = store.sessionID
+  const seat = seatIdentity()
+  // The seat env names this process's current session. A stored binding from
+  // a previous relaunch (or another pin) must never outrank it.
+  if (bound !== undefined && seat.sessionID !== undefined && bound !== seat.sessionID) {
+    return bindSelected(gateway, store, directory, bound, signal)
+  }
   if (bound === undefined) return bindSelected(gateway, store, directory, undefined, signal)
 
   let session: SessionInfo
@@ -236,6 +242,10 @@ async function resolveSession(gateway: SessionGateway, store: WatchStorePort, di
   }
 
   if (isSessionArchived(session)) return bindSelected(gateway, store, directory, bound, signal)
+  const owner = session.metadata?.pin ?? session.agent
+  if (seat.pin !== undefined && owner !== undefined && owner !== seat.pin) {
+    return bindSelected(gateway, store, directory, bound, signal)
+  }
   return validateSession(session, directory)
 }
 

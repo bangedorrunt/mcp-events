@@ -230,7 +230,9 @@ export class EventsWire {
       try {
         if (this.connectionAttempted) {
           if (!this.factory) throw new Error('Reconnecting requires a transport factory');
+          const previous = this.transport;
           this.transport = this.wrap(this.factory());
+          void previous.close().catch(() => {});
         }
         this.connectionAttempted = true;
         const timeout = new AbortController();
@@ -290,7 +292,15 @@ export class EventsWire {
   async request<S extends StandardSchemaV1>(method: string, params: Record<string, unknown>, schema: S, options?: RequestOptions) {
     await this.ensureConnected(options?.signal);
     options?.signal?.throwIfAborted();
-    return this.withHeaderRecovery(method, options?.signal, () => this.client.request({method, params}, schema, options));
+    const transport = this.transport;
+    try {
+      return await this.withHeaderRecovery(method, options?.signal, () => this.client.request({method, params}, schema, options));
+    } catch (error) {
+      // A transport-level failure means the server may have forgotten this
+      // session; the next attempt must initialize a fresh transport.
+      if (this.transport === transport && !(error instanceof EventProtocolError || error instanceof ProtocolError)) this.connected = false;
+      throw error;
+    }
   }
 
   stream(
@@ -334,6 +344,10 @@ export class EventsWire {
     const disconnect = (error: unknown) => {
       if (!accepting) return;
       accepting = false;
+      // A stream that cannot reach the server means the session is gone (a
+      // restarted server drops its Mcp-Session-Id); the next attempt must
+      // initialize a fresh transport instead of reusing this one forever.
+      if (this.transport === transport) this.connected = false;
       end(retryableDisconnect(error));
     };
     const cancel = () => {

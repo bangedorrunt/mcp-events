@@ -6,27 +6,71 @@ import { WatchManager } from "../src/manager.js"
 import { configureSeatIdentity, type SessionGateway } from "../src/session.js"
 import { WatchStore, type MemoryStorage, type StorageJsonValue } from "../src/state.js"
 
-const harness = vi.hoisted(() => ({ transport: undefined as unknown as Transport }))
+const harness = vi.hoisted(() => ({ transport: undefined as unknown as () => Transport }))
 vi.mock("../src/transport.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/transport.js")>()
-  return { ...actual, createServerTransport: () => harness.transport }
+  return { ...actual, createServerTransport: () => harness.transport() }
 })
 
-class RestartTransport implements Transport {
-  onmessage?: Transport["onmessage"]
-  onclose?: Transport["onclose"]
-  onerror?: Transport["onerror"]
-  streams: Array<{ id: string | number; end: () => void; cursor: string | null }> = []
-  private round = 0
-  private restarted = false
+/** A fake server: every restart drops its sessions, so a transport created
+ * against an older generation can no longer send. */
+class RestartServer {
+  private generation = 0
+  private seq = 0
+  readonly transports: RestartTransport[] = []
 
   constructor(
     private readonly eventName = "test.event",
     private readonly eventData: Record<string, unknown> = { message: "m" },
   ) {}
 
+  transport(): RestartTransport {
+    const transport = new RestartTransport(this, this.generation)
+    this.transports.push(transport)
+    return transport
+  }
+
+  restart(): void {
+    this.generation += 1
+    for (const transport of this.transports.splice(0)) transport.invalidate()
+  }
+
+  stale(transport: RestartTransport, generation: number): boolean {
+    return transport.invalidated || generation !== this.generation
+  }
+
+  name(): string { return this.eventName }
+  event(): { eventId: string; name: string; timestamp: string; data: Record<string, unknown>; cursor: string } {
+    this.seq += 1
+    return {
+      eventId: `e${this.seq}`,
+      name: this.eventName,
+      timestamp: "2026-01-01T00:00:00.000Z",
+      data: { ...this.eventData, message: `m${this.seq}` },
+      cursor: `c${this.seq}`,
+    }
+  }
+}
+
+class RestartTransport implements Transport {
+  onmessage?: Transport["onmessage"]
+  onclose?: Transport["onclose"]
+  onerror?: Transport["onerror"]
+  streams: Array<{ id: string | number; end: () => void }> = []
+  invalidated = false
+
+  constructor(
+    private readonly server: RestartServer,
+    private readonly generation: number,
+  ) {}
+
   async start() {}
   async close() { this.onclose?.() }
+
+  invalidate(): void {
+    this.invalidated = true
+    for (const stream of this.streams.splice(0)) stream.end()
+  }
 
   private respond(id: string | number, result: Record<string, unknown>) {
     this.onmessage?.({ jsonrpc: "2.0", id, result: { resultType: "complete", ...result } } as JSONRPCMessage)
@@ -40,18 +84,10 @@ class RestartTransport implements Transport {
     } as JSONRPCMessage)
   }
 
-  private event(id: number) {
-    return { eventId: `e${id}`, name: this.eventName, timestamp: "2026-01-01T00:00:00.000Z", data: { ...this.eventData, message: `m${id}` }, cursor: `c${id}` }
-  }
-
-  restart() {
-    this.restarted = true
-    for (const stream of this.streams.splice(0)) stream.end()
-  }
-
   async send(message: JSONRPCMessage, options?: TransportSendOptions) {
     if (!("method" in message) || message.method === undefined) return
     if (!("id" in message) || message.id === undefined) return
+    if (this.server.stale(this, this.generation)) throw new Error("Session not found")
     const id = message.id
     switch (message.method) {
       case "server/discover":
@@ -60,7 +96,7 @@ class RestartTransport implements Transport {
       case "events/list":
         this.respond(id, {
           events: [{
-            name: this.eventName,
+            name: this.server.name(),
             description: "Fixture event",
             delivery: ["poll", "push"],
             inputSchema: { type: "object", additionalProperties: true },
@@ -70,11 +106,9 @@ class RestartTransport implements Transport {
         return
       case "events/stream": {
         const cursor = ((message.params ?? {}) as { cursor?: string | null }).cursor ?? null
-        this.streams.push({ id, cursor, end: () => options?.onRequestStreamEnd?.() })
-        const round = this.round++
-        const eventId = this.restarted ? 100 + round : round + 1
+        this.streams.push({ id, end: () => options?.onRequestStreamEnd?.() })
         this.notify(id, "active", { cursor, truncated: false })
-        this.notify(id, "event", this.event(eventId))
+        this.notify(id, "event", this.server.event())
         return
       }
       case "notifications/cancelled":
@@ -107,8 +141,8 @@ async function waitFor(predicate: () => boolean, timeout = 5000): Promise<void> 
 
 describe("WatchManager restart recovery", () => {
   it("reconnects two watches after two server restarts and delivers each event once", async () => {
-    const transport = new RestartTransport()
-    harness.transport = transport
+    const server = new RestartServer()
+    harness.transport = () => server.transport()
     const delivered: string[] = []
     const session: SessionGateway = {
       list: async () => ({ data: [] }),
@@ -131,10 +165,11 @@ describe("WatchManager restart recovery", () => {
       await waitFor(() => manager.summary("watch-a")?.status === "active" && manager.summary("watch-b")?.status === "active")
       await waitFor(() => delivered.length >= 2)
 
-      transport.restart()
-      await waitFor(() => transport.streams.length >= 2)
-      transport.restart()
-      await waitFor(() => transport.streams.length >= 2)
+      server.restart()
+      await waitFor(() => manager.summary("watch-a")?.status === "active" && manager.summary("watch-b")?.status === "active")
+      await waitFor(() => delivered.length >= 4)
+
+      server.restart()
       await waitFor(() => manager.summary("watch-a")?.status === "active" && manager.summary("watch-b")?.status === "active")
       await waitFor(() => delivered.length >= 6)
       expect(new Set(delivered).size).toBe(6)
@@ -146,8 +181,8 @@ describe("WatchManager restart recovery", () => {
   it("drops a mail.addressed for another pin", async () => {
     configureSeatIdentity({ pin: "PinA" })
     try {
-      const transport = new RestartTransport("mail.addressed", { recipient_pin: "PinB" })
-      harness.transport = transport
+      const server = new RestartServer("mail.addressed", { recipient_pin: "PinB" })
+      harness.transport = () => server.transport()
       const synthetic = vi.fn(async () => ({ id: "msg_test" }))
       const session: SessionGateway = {
         list: async () => ({ data: [] }),
