@@ -69,7 +69,7 @@ function isSessionArchived(session: SessionInfo): boolean {
 let seat: {sessionID?: string; pin?: string} = {}
 
 /** The plugin sets this once from the seat env; tests set it explicitly. */
-export function configureSeatIdentity(identity: {sessionID?: string; pin?: string}): void {
+export function configureSeatIdentity(identity: {sessionID?: string | undefined; pin?: string | undefined}): void {
   seat = {
     ...(identity.sessionID === undefined || identity.sessionID.trim() === "" ? {} : {sessionID: identity.sessionID.trim()}),
     ...(identity.pin === undefined || identity.pin.trim() === "" ? {} : {pin: identity.pin.trim()}),
