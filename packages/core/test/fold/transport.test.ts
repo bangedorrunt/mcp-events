@@ -3,7 +3,8 @@ import {EventNotification, EventProtocolError, EventProtocolErrorCode} from '../
 import {EventsClientError, EventsClientErrorCode} from '../../src/errors.js';
 import {TransportRunner, type RunnerDeps, type RunnerSpec} from '../../src/fold/transport.js';
 import type {ClientMsg} from '../../src/fold/client-protocol.js';
-import type {EventsWire} from '../../src/wire.js';
+import {EventsWire} from '../../src/wire.js';
+import {TestTransport} from '../unit/opencode/transport.js';
 
 const occurrence = (eventId: string, cursor: string) => ({
   eventId,
@@ -237,6 +238,46 @@ describe('transport runner', () => {
     await runner.openStream(null);
     await vi.waitFor(() => expect(reported.some(msg => msg.type === 'stream.event')).toBe(true));
     await runner.close();
+  });
+
+  it('retries a retryable JSON-RPC stream error and delivers the later events', async () => {
+    const transport = new TestTransport();
+    const wire = new EventsWire(transport);
+    await wire.connect();
+    let attempts = 0;
+    transport.handle = request => {
+      attempts += 1;
+      transport.notify(request, 'active', {cursor: null, truncated: false});
+      if (attempts === 1) {
+        transport.fail(request, EventProtocolErrorCode.InternalError);
+      } else {
+        transport.notify(request, 'event', occurrence('e1', 'c1'));
+      }
+    };
+    const {runner, reported} = setup({mode: 'push', cursor: null}, wire);
+    await runner.openStream(null);
+    await vi.waitFor(() => expect(reported.some(msg => msg.type === 'failed' && (msg as {retryable: boolean}).retryable === true)).toBe(true));
+    const second = runner.openStream(null);
+    await vi.waitFor(() => expect(reported.some(msg => msg.type === 'stream.event')).toBe(true));
+    expect(attempts).toBe(2);
+    await runner.close();
+    await second;
+    await wire.close();
+  });
+
+  it('fails the watch on a non-retryable JSON-RPC stream error', async () => {
+    const transport = new TestTransport();
+    const wire = new EventsWire(transport);
+    await wire.connect();
+    transport.handle = request => {
+      transport.notify(request, 'active', {cursor: null, truncated: false});
+      transport.fail(request, EventProtocolErrorCode.InvalidParams);
+    };
+    const {runner, reported} = setup({mode: 'push', cursor: null}, wire);
+    await runner.openStream(null);
+    await vi.waitFor(() => expect(reported.some(msg => msg.type === 'failed' && (msg as {retryable: boolean}).retryable === false)).toBe(true));
+    await expect(runner.closed).rejects.toMatchObject({code: EventProtocolErrorCode.InvalidParams});
+    await wire.close();
   });
 
   it('subscribes webhooks, reports the grant, and re-subscribes on reopen', async () => {

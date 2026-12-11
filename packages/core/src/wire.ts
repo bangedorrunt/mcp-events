@@ -316,7 +316,7 @@ export class EventsWire {
               end();
             }
           } catch (error) {
-            if (error instanceof EventsClientError) throw error;
+            if (error instanceof EventsClientError || error instanceof EventProtocolError) throw error;
             throw new EventsClientError(ErrorCode.InvalidResponse, 'Invalid event stream message', {cause: error});
           }
         }).catch(error => { cancel(); end(error); }).finally(() => { queued--; bytes -= size; });

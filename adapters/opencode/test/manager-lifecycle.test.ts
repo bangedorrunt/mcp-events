@@ -28,8 +28,9 @@ function session(synthetic: SessionGateway["synthetic"] = vi.fn(async () => ({ i
   }
 }
 
-function mockRunner(status = "active") {
+function mockRunner(status = "active", autoActive = true) {
   const closed = Promise.withResolvers<void>()
+  const started = Promise.withResolvers<void>()
   let stops = 0
   let report!: (msg: ClientMsg) => void | Promise<void>
   const create = vi.fn((_spec: unknown, dispatch: (msg: ClientMsg) => void | Promise<void>) => {
@@ -39,7 +40,9 @@ function mockRunner(status = "active") {
       position: null,
       closed: closed.promise,
       start: async () => {
-        await dispatch({type: "stream.active", next: null, truncated: false, nowMs: Date.now()})
+        if (autoActive) await dispatch({type: "stream.active", next: null, truncated: false, nowMs: Date.now()})
+        else await dispatch({type: "stream.requested", nowMs: Date.now()})
+        started.resolve()
       },
       openStream: async () => {},
       fetchPage: async () => {},
@@ -53,6 +56,7 @@ function mockRunner(status = "active") {
   })
   return {
     create,
+    started: started.promise,
     report: (msg: ClientMsg) => report(msg),
     get stops() {
       return stops
@@ -122,6 +126,32 @@ describe("WatchManager lifecycle", () => {
       release.resolve()
       EventsClient.prototype.createRunner = originalCreateRunner
       WatchStore.prototype.updateDefinition = originalUpdate
+      await manager.close()
+      await fixture.close()
+    }
+  })
+
+  it("reaches active after a retryable stream failure", async () => {
+    const { startEventsServer } = await import("./fixtures/events-server.mjs")
+    const fixture = await startEventsServer()
+    const originalCreateRunner = EventsClient.prototype.createRunner
+    const runner = mockRunner("active")
+    EventsClient.prototype.createRunner = runner.create as never
+    const manager = new WatchManager(parseOptions({
+      servers: { fixture: { transport: "http", url: fixture.url } },
+      watches: [{ id: "watch-a", server: "fixture", name: "test.event", arguments: {} }],
+    }), "/project", { storage: storage(), session: session() })
+    try {
+      await manager.start()
+      expect(manager.summary("watch-a")?.status).toBe("active")
+      await runner.report({ type: "failed", error: "Invalid event stream message", retryable: true, nowMs: Date.now(), jitter01: 1 })
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      console.log("DEBUG after failed", manager.summary("watch-a")?.status)
+      await waitFor(() => manager.summary("watch-a")?.status === "retrying")
+      await runner.report({ type: "stream.active", next: null, truncated: false, nowMs: Date.now() })
+      await waitFor(() => manager.summary("watch-a")?.status === "active")
+    } finally {
+      EventsClient.prototype.createRunner = originalCreateRunner
       await manager.close()
       await fixture.close()
     }

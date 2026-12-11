@@ -1,6 +1,8 @@
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {EventsClientError, EventsClientErrorCode as ErrorCode} from '../../../src/errors.ts';
-import {completeResult, EVENTS_EXTENSION, SUBSCRIPTION_ID, clientInfo} from '../../../src/protocol.ts';
+import {completeResult, EVENTS_EXTENSION, EventProtocolError, SUBSCRIPTION_ID, clientInfo} from '../../../src/protocol.ts';
+import {retryable} from '../../../src/retry.ts';
+import {streamEvents} from '../../../src/stream.ts';
 import {EventsWire} from '../../../src/wire.ts';
 import {TestTransport} from './transport.ts';
 
@@ -165,5 +167,58 @@ describe('MCP wire adapter', () => {
     const failure = await wire.stream('events/stream', {name: 'example.changed'}, new AbortController().signal, () => {}).catch(error => error);
     expect(failure).toBeInstanceOf(EventsClientError);
     expect(failure).toMatchObject({code: ErrorCode.InvalidResponse, cause: expect.any(Error)});
+  });
+
+  it('rethrows a retryable source error so the watch can reconnect', async () => {
+    const transport = new TestTransport();
+    const wire = new EventsWire(transport);
+    cleanups.push(() => wire.close());
+    await wire.connect();
+    let attempts = 0;
+    transport.handle = request => {
+      attempts += 1;
+      transport.notify(request, 'active', {cursor: null, truncated: false});
+      if (attempts === 1) {
+        transport.notify(request, 'error', {error: {code: -32603, message: 'store_unavailable'}});
+      } else {
+        transport.notify(request, 'event', {
+          eventId: 'e1', name: 'example.changed', timestamp: '2026-01-01T00:00:00.000Z', data: {}, cursor: 'c1',
+        });
+        transport.respond(request, {});
+      }
+    };
+    const delivered: string[] = [];
+    const open = () => streamEvents(wire, {name: 'example.changed'}, new AbortController().signal, 1000, {
+      active: async () => {},
+      event: async event => { delivered.push(event.eventId); },
+      heartbeat: async () => {},
+      sourceError: async error => { throw error; },
+    });
+    const first = await open().catch(error => error);
+    expect(first).toBeInstanceOf(EventProtocolError);
+    expect(first).toMatchObject({code: -32603});
+    expect(retryable(first)).toBe(true);
+    await open().catch(() => {});
+    expect(delivered).toEqual(['e1']);
+  });
+
+  it('keeps a non-retryable source error terminal', async () => {
+    const transport = new TestTransport();
+    const wire = new EventsWire(transport);
+    cleanups.push(() => wire.close());
+    await wire.connect();
+    transport.handle = request => {
+      transport.notify(request, 'active', {cursor: null, truncated: false});
+      transport.notify(request, 'error', {error: {code: -32602, message: 'invalid params'}});
+    };
+    const failure = await streamEvents(wire, {name: 'example.changed'}, new AbortController().signal, 1000, {
+      active: async () => {},
+      event: async () => {},
+      heartbeat: async () => {},
+      sourceError: async error => { throw error; },
+    }).catch(error => error);
+    expect(failure).toBeInstanceOf(EventProtocolError);
+    expect(failure).toMatchObject({code: -32602});
+    expect(retryable(failure)).toBe(false);
   });
 });
