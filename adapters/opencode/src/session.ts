@@ -95,10 +95,6 @@ export function inboxDeliveryWatch(
 ): InboxDeliveryWatch {
   const seen = new Set<string>()
   const controller = new AbortController()
-  const abort = () => controller.abort()
-  if (signal?.aborted) controller.abort()
-  else signal?.addEventListener("abort", abort, { once: true })
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
   let closed = false
   let wanted: string | undefined
   let settle: ((delivered: boolean) => void) | undefined
@@ -112,6 +108,16 @@ export function inboxDeliveryWatch(
       settle = undefined
     }
   }
+  const abort = () => {
+    controller.abort()
+    check()
+  }
+  if (signal?.aborted) abort()
+  else signal?.addEventListener("abort", abort, { once: true })
+  const timer = setTimeout(() => {
+    closed = true
+    abort()
+  }, timeoutMs)
   void (async () => {
     try {
       for await (const event of events.subscribe({ types: ["session.inbox.delivered"], signal: controller.signal })) {
@@ -138,8 +144,7 @@ export function inboxDeliveryWatch(
       closed = true
       clearTimeout(timer)
       signal?.removeEventListener("abort", abort)
-      controller.abort()
-      check()
+      abort()
     },
   }
 }

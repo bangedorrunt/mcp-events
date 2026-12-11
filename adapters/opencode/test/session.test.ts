@@ -107,6 +107,17 @@ describe("inboxDeliveryWatch", () => {
     expect(await watch.wait("msg_missing")).toBe(false)
     watch.close()
   })
+
+  it("resolves false when the stream ignores the timeout", async () => {
+    const stalled: InboxEventStream = {
+      subscribe: () => ({
+        [Symbol.asyncIterator]: () => ({ next: () => new Promise<IteratorResult<InboxEvent>>(() => {}) }),
+      }),
+    }
+    const watch = inboxDeliveryWatch(stalled, "ses_seat", undefined, 5)
+    expect(await watch.wait("msg_missing")).toBe(false)
+    watch.close()
+  })
 })
 
 describe("deliverBatch", () => {
