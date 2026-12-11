@@ -246,6 +246,29 @@ describe('MCP wire adapter', () => {
     expect(delivered).toEqual(['e1']);
   });
 
+  it('treats a backlog overflow as a retryable disconnect', async () => {
+    const transport = new TestTransport();
+    const wire = new EventsWire(transport);
+    cleanups.push(() => wire.close());
+    await wire.connect();
+    const gate = Promise.withResolvers<void>();
+    transport.handle = request => {
+      transport.notify(request, 'active', {cursor: null, truncated: false});
+      for (let i = 1; i <= 120; i += 1) {
+        transport.notify(request, 'event', {
+          eventId: `e${i}`, name: 'example.changed', timestamp: '2026-01-01T00:00:00.000Z', data: {}, cursor: `c${i}`,
+        });
+      }
+    };
+    const failure = await wire
+      .stream('events/stream', {name: 'example.changed'}, new AbortController().signal, async () => { await gate.promise; })
+      .catch(error => error);
+    expect(failure).toBeInstanceOf(EventsClientError);
+    expect(failure).toMatchObject({code: ErrorCode.LimitExceeded, retryable: true});
+    expect(retryable(failure)).toBe(true);
+    gate.resolve();
+  });
+
   it('keeps a non-retryable source error terminal', async () => {
     const transport = new TestTransport();
     const wire = new EventsWire(transport);

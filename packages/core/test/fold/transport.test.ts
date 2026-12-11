@@ -301,6 +301,42 @@ describe('transport runner', () => {
     await wire.close();
   });
 
+  it('retries a backlog overflow from the last checkpoint and delivers each event once', async () => {
+    const first = new TestTransport();
+    const recovered = new TestTransport();
+    const transports = [first, recovered];
+    const wire = new EventsWire(() => transports.shift()!);
+    await wire.connect();
+    first.handle = request => {
+      first.notify(request, 'active', {cursor: 'c0', truncated: false});
+      for (let i = 1; i <= 400; i += 1) first.notify(request, 'event', occurrence(`e${i}`, `c${i}`));
+    };
+    recovered.handle = async request => {
+      const cursor = (request.params as {cursor?: string | null}).cursor ?? null;
+      const from = cursor === null ? 1 : Number(cursor.slice(1)) + 1;
+      recovered.notify(request, 'active', {cursor: cursor ?? 'c0', truncated: false});
+      for (let i = from; i <= 101; i += 1) {
+        recovered.notify(request, 'event', occurrence(`e${i}`, `c${i}`));
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+    };
+    const {runner, reported} = setup({mode: 'push', cursor: 'c0'}, wire);
+    await runner.openStream(null);
+    expect(runner.status).toBe('retrying');
+    expect(runner.position).toBe('c0');
+    await first.close();
+    const second = runner.openStream(null);
+    await vi.waitFor(() => expect(reported.filter(msg => msg.type === 'stream.event')).toHaveLength(101));
+    const ids = reported.flatMap(msg => msg.type === 'stream.event' ? [msg.event.eventId] : []);
+    expect(new Set(ids).size).toBe(101);
+    const streams = recovered.messages.filter(({message}) => 'method' in message && message.method === 'events/stream');
+    expect(streams.at(-1)?.message).toMatchObject({params: {cursor: 'c0'}});
+    expect(runner.status).toBe('active');
+    await runner.close();
+    await second;
+    await wire.close();
+  });
+
   it('fails the watch on a non-retryable JSON-RPC stream error', async () => {
     const transport = new TestTransport();
     const wire = new EventsWire(transport);

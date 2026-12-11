@@ -314,7 +314,7 @@ export class EventsWire {
         if (!accepting) return;
         const size = Buffer.byteLength(JSON.stringify(message));
         if (queued >= 100 || bytes + size > 256 * 1024) {
-          disconnect(new EventsClientError(ErrorCode.LimitExceeded, 'Event stream backlog exceeded its memory limit', {retryable: false}));
+          disconnect(new EventsClientError(ErrorCode.LimitExceeded, 'Event stream backlog exceeded its memory limit', {retryable: true}));
           cancel();
           return;
         }

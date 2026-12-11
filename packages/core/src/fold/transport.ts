@@ -501,7 +501,10 @@ export class TransportRunner {
           continue;
         }
         // A healthy stream that ends cleanly reopens without fold backoff.
-        if (progressed && retryable(normalized)) continue;
+        // A backlog overflow is different: the consumer is behind, so it takes
+        // the fold's backoff before the next, smaller stream starts.
+        const overflow = normalized instanceof EventsClientError && normalized.code === ErrorCode.LimitExceeded;
+        if (progressed && retryable(normalized) && !overflow) continue;
         throw normalized;
       }
     }
