@@ -203,6 +203,7 @@ export class WatchManager {
     const existingAfterCreate = this.connections.get(server)
     if (existingAfterCreate) {
       await client.close()
+      void created.ready.catch(() => {})
       return existingAfterCreate
     }
     this.connections.set(server, created)

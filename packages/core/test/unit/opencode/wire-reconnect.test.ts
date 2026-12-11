@@ -1,5 +1,5 @@
 import {ProtocolError} from '@modelcontextprotocol/client';
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
 import {catalogResult} from '../../../src/protocol.ts';
 import {EventsWire} from '../../../src/wire.ts';
 import {TestTransport} from './transport.ts';
@@ -30,6 +30,28 @@ describe('wire reconnect after a dead session', () => {
       ).toBe(true);
     } finally {
       await wire.close();
+    }
+  });
+
+  it('a failed connect does not pin the next attempt on a hung close', async () => {
+    const first = new TestTransport();
+    const second = new TestTransport();
+    let made = 0;
+    const wire = new EventsWire(() => (made++ === 0 ? first : second));
+    const connect = vi.spyOn(wire.client, 'connect').mockRejectedValueOnce(new Error('Version negotiation probe failed: ECONNREFUSED'));
+    const close = vi.spyOn(wire.client, 'close').mockReturnValue(new Promise<void>(() => {}));
+    try {
+      await expect(wire.connect()).rejects.toThrow('ECONNREFUSED');
+      connect.mockRestore();
+      await wire.connect();
+      expect(
+        second.messages.some(({message}) => 'method' in message && message.method === 'server/discover'),
+        'the retry must initialize a fresh session even when the failed client close hangs',
+      ).toBe(true);
+    } finally {
+      connect.mockRestore();
+      close.mockRestore();
+      void wire.close().catch(() => {});
     }
   });
 

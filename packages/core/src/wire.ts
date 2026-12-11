@@ -264,7 +264,11 @@ export class EventsWire {
         this.connected = true;
         return extension;
       } catch (error) {
-        await this.client.close();
+        // A failed transport can have a close that never settles; awaiting it
+        // here would pin this and every later reconnect on a dead attempt.
+        // A failed transport can have a close that never settles; awaiting it
+        // here would pin this and every later reconnect on a dead attempt.
+        void this.client.close().catch(() => {});
         throw error;
       }
     };
