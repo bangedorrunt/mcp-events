@@ -6,7 +6,7 @@ import {getAgentDir, type ExtensionAPI, type ExtensionContext} from '@earendil-w
 import {EventsClient, type TransportRunner, type WatchOptions} from '@mcp-events/core';
 import {createReceiver, createTransport, readConfig} from '@mcp-events/core';
 import {ConversationDelivery} from './conversation.js';
-import {recordDelivery} from '@mcp-events/core';
+import {recordDelivery, rungDirForStateDir} from '@mcp-events/core';
 import {failureDiagnostic, webhookDiagnostic} from '@mcp-events/core';
 import {EventsClientError, EventsClientErrorCode, ConsumerError} from '@mcp-events/core';
 import {MESSAGE_TYPE, OBSERVATION_EVENT, STATUS_MESSAGE_TYPE} from './pi-contract.js';
@@ -331,12 +331,15 @@ export default function mcpEvents(pi: ExtensionAPI) {
           return;
         }
         if (observation.type === 'event') {
+          const mailId = (observation.event.data as {mailId?: unknown} | undefined)?.mailId;
           recordDelivery({
             ts: observation.event.timestamp,
             watch: entry.id,
             name: observation.event.name,
             event_id: observation.event.eventId,
             cursor: observation.event.cursor ?? null,
+            mail_id: typeof mailId === 'string' ? mailId : null,
+            rungDir: rungDirForStateDir(directory),
           });
           entry.sourceDiagnostic = undefined;
         }

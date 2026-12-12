@@ -12,7 +12,7 @@ import {ConsumerError} from '@mcp-events/core';
 import {readLocalConfig} from './config.js';
 import {resolveSessionStateDir} from './state-dir.js';
 import {canonical, eventTime} from './canonical.js';
-import {recordDelivery} from './delivery-log.js';
+import {recordDelivery, rungDirForStateDir} from './delivery-log.js';
 import type {z} from 'zod';
 import {INBOX_LIMITS} from './delivery.js';
 import {Delivery, type Clock, type DeliveryRoute} from './delivery.js';
@@ -432,13 +432,18 @@ export class WatchManager {
       }
       if (observation.type === 'gap') await this.warn(entry, `MCP Events watch "${configured.id}" reported a replay gap. Events may have been missed; delivery continues.`);
       await this.state.accept({server: configured.server, watch: configured.id, observation});
-      if (observation.type === 'event') recordDelivery({
-        ts: observation.event.timestamp,
-        watch: configured.id,
-        name: observation.event.name,
-        event_id: observation.event.eventId,
-        cursor: observation.event.cursor ?? null,
-      });
+      if (observation.type === 'event') {
+        const mailId = (observation.event.data as {mailId?: unknown} | undefined)?.mailId;
+        recordDelivery({
+          ts: observation.event.timestamp,
+          watch: configured.id,
+          name: observation.event.name,
+          event_id: observation.event.eventId,
+          cursor: observation.event.cursor ?? null,
+          mail_id: typeof mailId === 'string' ? mailId : null,
+          rungDir: this.statePath ? rungDirForStateDir(this.statePath) : undefined,
+        });
+      }
       if (observation.type === 'event') entry.sourceDiagnostic = undefined;
       this.delivery.accepted();
     };

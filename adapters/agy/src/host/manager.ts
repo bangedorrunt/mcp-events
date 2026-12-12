@@ -35,7 +35,7 @@ import {
   WebhookHub,
   type WatchDefinition,
 } from '../state/index.js';
-import {recordDelivery} from '../delivery-log.js';
+import {recordDelivery, rungDirForStateDir} from '../delivery-log.js';
 import {Delivery, INBOX_LIMITS, type Batch} from './delivery.js';
 import {failureDiagnostic, webhookDiagnostic} from './diagnostics.js';
 import {sanitizeText} from './render.js';
@@ -613,12 +613,15 @@ export class ConversationWatchManager {
           if (this.closed || !entry.accepting) return;
           await this.state.accept({server: entry.server, watch: entry.id, observation});
           if (observation.type === 'event') {
+            const mailId = (observation.event.data as {mailId?: unknown} | undefined)?.mailId;
             recordDelivery({
               ts: observation.event.timestamp,
               watch: entry.id,
               name: observation.event.name,
               event_id: observation.event.eventId,
               cursor: observation.event.cursor ?? null,
+              mail_id: typeof mailId === 'string' ? mailId : null,
+              rungDir: rungDirForStateDir(this.stateDir),
             });
           }
           if (observation.type === 'event') entry.sourceDiagnostic = undefined;

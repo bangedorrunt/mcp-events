@@ -21,7 +21,7 @@ import {
 } from "@mcp-events/core"
 import { failureDiagnostic, webhookDiagnostic } from "./diagnostics.js"
 import { deliverBatch, NoSessionError, seatPin, type SessionGateway } from "./session.js"
-import { recordDelivery } from "./delivery-log.js"
+import { recordDelivery, rungDirForStateDir } from "./delivery-log.js"
 import { SecretStore } from "./secrets.js"
 import { StateError, WatchStore, watchStateKey, type JsonValue, type MemoryStorage, type ResolvedWatchDefinition, type StoreLimits } from "./state.js"
 import type { StateStore } from "@mcp-events/core"
@@ -532,12 +532,15 @@ export class WatchManager {
     }
     await entry.store.accept(observation)
     if (observation.type === "event") {
+      const mailId = (observation.event.data as { mailId?: unknown } | undefined)?.mailId
       recordDelivery({
         ts: observation.event.timestamp,
         watch: entry.store.definition.id,
         name: observation.event.name,
         event_id: observation.event.eventId,
         cursor: observation.event.cursor ?? null,
+        mail_id: typeof mailId === "string" ? mailId : null,
+        rungDir: rungDirForStateDir(this.stateDir),
       })
     }
     entry.diagnostic = undefined
