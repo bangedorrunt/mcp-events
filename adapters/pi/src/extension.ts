@@ -119,7 +119,7 @@ export default function mcpEvents(pi: ExtensionAPI) {
       delivery.schedule();
       session.receiver = createReceiver(config, configPath);
       const identity = (watch: WatchOptions & {id: string; server: string}) => canonical([
-        watch.id, watch.server, hash(canonical(config.servers[watch.server] ?? null)), watch.mode, watch.name, watch.arguments,
+        watch.id, watch.server, hash(canonical(config.servers[watch.server] ?? null)), watch.mode ?? null, watch.name, watch.arguments,
         watch.mode === 'webhook' ? config.webhook?.publicUrl : null,
       ]);
 
@@ -155,10 +155,14 @@ export default function mcpEvents(pi: ExtensionAPI) {
         session.clients.set(server, created);
         return created;
       };
-      const subscriptionKey = (value: WatchOptions & {server: string}) => canonical([value.server, value.name, value.arguments, value.mode]);
+      // An omitted mode selects from the catalog at runner creation, so it
+      // matches any explicit mode for the same subscription.
+      const sameSubscription = (a: WatchOptions & {server: string}, b: WatchOptions & {server: string}) =>
+        a.server === b.server && a.name === b.name && canonical(a.arguments) === canonical(b.arguments)
+        && (a.mode === b.mode || a.mode == null || b.mode == null);
       const isRunning = (entry: SessionWatch) => entry.starting || (entry.runner && entry.runner.status !== 'stopped');
       const duplicate = (value: WatchOptions & {server: string}) => [...session.watches].find(([, entry]) =>
-        isRunning(entry) && subscriptionKey({...entry.options, server: entry.server}) === subscriptionKey(value));
+        isRunning(entry) && sameSubscription({...entry.options, server: entry.server}, value));
       const pruneHistory = async () => {
         const retained = new Set(state.watches.map(watch => watch.id));
         let removed = false;
@@ -412,6 +416,10 @@ export default function mcpEvents(pi: ExtensionAPI) {
       };
 
       const register = (configured: WatchOptions & {id: string; server: string}, definition?: WatchDefinition) => {
+        // One entry per watch id: a second registration reuses the first
+        // instead of orphaning it beside a live copy.
+        const existing = session.watches.get(configured.id);
+        if (existing) return existing;
         const key = identity(configured);
         const entry: SessionWatch = {id: configured.id, server: configured.server, name: configured.name, mode: configured.mode, options: configured, definition, warning: definition?.warning, key};
         session.watches.set(configured.id, entry);
@@ -442,7 +450,13 @@ export default function mcpEvents(pi: ExtensionAPI) {
           const conflict = duplicate(configured);
           if (conflict && conflict[1] !== entry) {
             entry.failure = 'could not start';
-            await warn(entry, `MCP Events watch "${configured.id}" conflicts with running watch "${conflict[0]}". Only the existing watch is running.`);
+            // The same configured watch already running is not a conflict
+            // to surface: this start simply reuses it.
+            const sameConfigured = conflict[1].id === configured.id
+              || conflict[1].definition?.configuredId === configured.id;
+            if (!sameConfigured) {
+              await warn(entry, `MCP Events watch "${configured.id}" conflicts with running watch "${conflict[0]}". Only the existing watch is running.`);
+            }
             return;
           }
           try {
@@ -654,6 +668,15 @@ export default function mcpEvents(pi: ExtensionAPI) {
           report(`MCP Events saved watch "${definition.id}" conflicts with a configured watch ID. Only the configured watch will start.`);
           continue;
         }
+        // A saved copy of a configured watch (same configuredId, even under
+        // a replacement's random id) never registers beside the original;
+        // only the recorded override replacement may stand in for it.
+        const configuredId = definition.configuredId;
+        if (configuredId !== undefined && config.watches.some(watch => watch.id === configuredId)
+          && overrides[configuredId] !== definition.id) {
+          report(`MCP Events saved watch "${definition.id}" conflicts with a configured watch ID. Only the configured watch will start.`);
+          continue;
+        }
         register(definition, definition);
       }
       const keys = [...session.watches].map(([id, entry]) => identity({...entry.options, id, server: entry.server}));
@@ -666,7 +689,7 @@ export default function mcpEvents(pi: ExtensionAPI) {
         // The defaults themselves just started above; only saved watches can
         // conflict with them (in-memory definitions make defaults match too).
         if (defaults.some(configured => configured.id === id)) return;
-        if (defaults.some(configured => subscriptionKey(configured as any) === subscriptionKey({...entry.options, server: entry.server}))) {
+        if (defaults.some(configured => sameSubscription(configured as any, {...entry.options, server: entry.server}))) {
           entry.failure = 'could not start';
           await warn(entry, `MCP Events saved watch "${id}" conflicts with a configured subscription. Only the configured watch will start.`);
         } else await entry.start!();
