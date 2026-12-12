@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { choice, expect, host, test, type Choice } from "@anomaly/tear/mbt";
 import { openStateStore, scopedEventPendingId, type StateStore } from "../../src/state/store.js";
+import { acquireStateLock, type LockHandle } from "../../src/state/lock.js";
 
 /** The planted bug: a bridge acks its batch by item id, past the claim fence. */
 export const BUG = "stale-ack-accepted";
@@ -21,6 +22,7 @@ const OWNERS = ["A", "B"] as const;
 type Owner = (typeof OWNERS)[number];
 const EVENTS = [0, 1, 2] as const;
 const CEILING_MS = 1_000;
+const LOCK_STALE_MS = 1_000;
 const WATCH = "w";
 
 type Op =
@@ -29,6 +31,8 @@ type Op =
   | { op: "ack"; owner: Owner }
   | { op: "renew"; owner: Owner }
   | { op: "release"; owner: Owner }
+  | { op: "lockAcquire"; owner: Owner }
+  | { op: "lockRelease"; owner: Owner }
   | { op: "advance"; ms: number }
   | { op: "restart" };
 
@@ -37,6 +41,7 @@ type Obs =
   | { claimed: string[] }
   | { acked: string[] }
   | { ok: boolean }
+  | { locked: boolean }
   | "done";
 
 interface Oracle {
@@ -44,6 +49,8 @@ interface Oracle {
   acked: string[];
   /** Each bridge's batch and when it took or renewed it, by the test clock. */
   claims: Partial<Record<Owner, { items: string[]; at: number }>>;
+  /** Current state-lock holder, if any (one lock file shared by both bridges). */
+  lockHolder: Owner | undefined;
   now: number;
 }
 
@@ -54,6 +61,7 @@ class Bench {
   store!: StateStore;
   now = Date.UTC(2026, 0, 1);
   claimIds: Partial<Record<Owner, string>> = {};
+  locks: Partial<Record<Owner, LockHandle>> = {};
   constructor(readonly dir: string, readonly bug: boolean) {}
 
   async open(): Promise<void> {
@@ -122,6 +130,31 @@ class Bench {
         if (claimId === undefined) return { ok: false };
         return { ok: await this.store.releaseClaim(claimId, a.owner) };
       }
+      case "lockAcquire": {
+        // One lock file, both bridges. Heartbeat off: the holder is stalled
+        // (its record ages on the fake clock) but its pid is this live
+        // process, so a contender must time out, never take over by age.
+        if (this.locks[a.owner]) return { locked: true };
+        try {
+          this.locks[a.owner] = await acquireStateLock(join(this.dir, "state.lock"), {
+            now: () => this.now,
+            heartbeatMs: 0,
+            timeoutMs: 0,
+            staleAfterMs: LOCK_STALE_MS,
+            pollMs: 1,
+          });
+          return { locked: true };
+        } catch {
+          return { locked: false };
+        }
+      }
+      case "lockRelease": {
+        const h = this.locks[a.owner];
+        if (!h) return { ok: false };
+        delete this.locks[a.owner];
+        h.release();
+        return { ok: true };
+      }
       case "advance":
         this.now += a.ms;
         return "done";
@@ -155,7 +188,7 @@ export default test<{ store: Op }, Oracle, { store: typeof storeHost }>({
   maxSteps: 24,
   bug: BUG,
   hosts: { store: storeHost },
-  state: (): Oracle => ({ accepted: [], acked: [], claims: {}, now: 0 }),
+  state: (): Oracle => ({ accepted: [], acked: [], claims: {}, lockHolder: undefined, now: 0 }),
 
   choices() {
     const out: Choice<{ store: Op }>[] = [];
@@ -165,6 +198,8 @@ export default test<{ store: Op }, Oracle, { store: typeof storeHost }>({
       out.push(choice({ store: { op: "ack", owner } }, 2));
       out.push(choice({ store: { op: "renew", owner } }));
       out.push(choice({ store: { op: "release", owner } }));
+      out.push(choice({ store: { op: "lockAcquire", owner } }));
+      out.push(choice({ store: { op: "lockRelease", owner } }));
     }
     out.push(choice({ store: { op: "advance", ms: 600 } }));
     out.push(choice({ store: { op: "advance", ms: 1_500 } }));
@@ -222,6 +257,22 @@ export default test<{ store: Op }, Oracle, { store: typeof storeHost }>({
         return;
       case "release":
         delete s.claims[a.owner];
+        return;
+      case "lockAcquire": {
+        const locked = (reply as { locked: boolean }).locked;
+        if (locked) {
+          expect(
+            s.lockHolder === undefined || s.lockHolder === a.owner,
+            "no-live-takeover",
+          ).toEqual(true);
+          s.lockHolder = a.owner;
+        }
+        return;
+      }
+      case "lockRelease":
+        if ((reply as { ok: boolean }).ok && s.lockHolder === a.owner) {
+          s.lockHolder = undefined;
+        }
         return;
       default:
         return;

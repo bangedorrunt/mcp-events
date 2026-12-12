@@ -16,6 +16,8 @@
     "test": "npm run -w @mcp-events/core test && npm run -w @mcp-events/adapter-agy -w @mcp-events/adapter-claude -w @mcp-events/adapter-opencode -w @mcp-events/adapter-pi test && npm run -w @mcp-events/conformance test",
     "typecheck": "npm run -ws --if-present typecheck",
     "check:exact-pins": "node scripts/check-exact-pins.mjs",
-    "validate": "npm run check:exact-pins && npm run typecheck && npm run test"
+    "validate": "npm run check:exact-pins && npm run typecheck && npm run test",
+    "spock": "spock check spec/",
+    "tear": "tear test packages/core/test/tear/store.tear.ts --runs 300"
   }
 }

@@ -1,0 +1,580 @@
+// Per-watch seen-id persistence across restart, as the core does it
+// (bd-82tyn.7, port of verification/seen-ids/SeenIds.tla).
+//
+// Rust/TS correspondence (packages/core/src/state/):
+//   seen      durable seen.json: FIFO of scoped [watch, event] keys
+//             (scopedEventSeenKey; createSeenSet; C-SEEN-BOUNDED)
+//   pending   durable pending.json pre-ack queue (C-STORE-BEFORE-ACK)
+//   buf       volatile accepted-but-not-yet-stored observation: nonempty
+//             only in the broken checkpoint-before-store order
+//   cursor    durable cursors.json: checkpointed AFTER delivery
+//             (setCursor / dropItemsLocked roll cursors forward by seq)
+//   delivered host-side delivery history (never durable in the store)
+//   claims    pending.json inflight claims (claimPending / acknowledgeClaim,
+//             fenced by claim id and owner; Expire/Crash return ids to pending)
+//   lock      state/lock.ts: holder record, heartbeat age, contender wait;
+//             takeover only of a dead pid (LockStaleByPid)
+//
+// The four knobs of the TLA model are one Bug enum here; each bug value
+// flips exactly one knob, as in the Broken cfgs.
+// Boundary: claim and lock layers on one store. FIFO eviction once MaxSeen
+// ids are retained is out of scope (MaxSeen covers the model universe), as
+// is the one-window redelivery when the host crashes after receiving an
+// event but before acknowledgePending (deliver+ack is atomic here).
+
+type Watch;
+
+type Event;
+
+type Id;
+
+type ClaimId;
+
+type Bug =
+    | NoBug
+    | NoStoreFirst
+    | NoPersistSeen
+    | StaleAck
+    | LockAge
+
+const BUG: Bug;
+const ID_WATCH: Map<Id, Watch>;
+const ID_EVENT: Map<Id, Event>;
+const MAX_SEEN: Int = 4;
+const MAX_EXPIRIES: Int = 1;
+const HORIZON: Int = 2;
+const TIMEOUT: Int = 3;
+
+type ClaimSt =
+    | Free
+    | Live
+    | Dead
+    | Acked
+
+type Holder =
+    | Nobody
+    | HolderA
+    | HolderB
+
+type Contender =
+    | Waiting
+    | Acquired
+    | TimedOut
+
+struct State {
+    accepted: Set<Id>,
+    seen_q: Seq<Id>,
+    pending: Set<Id>,
+    buf: Set<Id>,
+    delivered: Set<Id>,
+    cursor: Map<Watch, Option<Event>>,
+    repeated: Bool,
+    claim_st: Map<ClaimId, ClaimSt>,
+    claim_items: Map<ClaimId, Set<Id>>,
+    expiries: 0..=1,
+    holder: Holder,
+    alive: Bool,
+    age: 0..=2,
+    contender: Contender,
+    waited: 0..=3,
+    live_taken: Bool,
+}
+
+fn fifo_add(q: Seq<Id>, id: Id) -> Seq<Id> {
+    if exists i in 0..q.len() {
+        q[i] == id
+    } {
+        q
+    } else if q.len() < MAX_SEEN {
+        q.push(id)
+    } else {
+        q.tail().push(id)
+    }
+}
+
+impl State {
+    fn store_first(self) -> Bool {
+        BUG != NoStoreFirst
+    }
+
+    fn persist_seen(self) -> Bool {
+        BUG != NoPersistSeen
+    }
+
+    fn fenced_ack(self) -> Bool {
+        BUG != StaleAck
+    }
+
+    fn lock_stale_by_pid(self) -> Bool {
+        BUG != LockAge
+    }
+
+    fn in_seen(self, id: Id) -> Bool {
+        exists i in 0..self.seen_q.len() {
+            self.seen_q[i] == id
+        }
+    }
+
+    fn has_live_claim(self) -> Bool {
+        exists c: ClaimId {
+            self.claim_st[c] == Live
+        }
+    }
+
+    fn held(self) -> Set<Id> {
+        {id for c: ClaimId, id in self.claim_items[c] if self.claim_st[c] == Live}
+    }
+
+    fn stale(self) -> Bool {
+        if self.lock_stale_by_pid() { !self.alive } else { !self.alive || self.age >= HORIZON }
+    }
+
+    // AckClaim's cursor roll: watches named by the acked items move to the
+    // acked event (items hold at most one id per claim in this model).
+    fn cursor_after_ack(self, items: Set<Id>) -> Map<Watch, Option<Event>> {
+        {
+            w -> if exists id in items {
+                ID_WATCH[id] == w
+            } {
+                let evs = {ID_EVENT[id] for id in items if ID_WATCH[id] == w};
+                Some(
+                    choose ev in evs {
+                        all x in evs {
+                            ev == x
+                        }
+                    }
+                )
+            } else {
+                self.cursor[w]
+            } for w: Watch
+        }
+    }
+
+    action init() -> State {
+        State {
+            accepted: {},
+            seen_q: [],
+            pending: {},
+            buf: {},
+            delivered: {},
+            cursor: {w -> None for w: Watch},
+            repeated: false,
+            claim_st: {c -> Free for c: ClaimId},
+            claim_items: {c -> {} for c: ClaimId},
+            expiries: 0,
+            holder: HolderA,
+            alive: true,
+            age: 0,
+            contender: Waiting,
+            waited: 0,
+            live_taken: false,
+        }
+    }
+
+    // Upstream presents an id. Correct order stores durably in the same
+    // step; broken order checkpoints first and leaves storage volatile.
+    action observe(self, id: Id) -> State {
+        require !(id in self.accepted);
+        if self.store_first() {
+            Self {
+                ..self,
+                accepted: self.accepted | {id},
+                seen_q: fifo_add(self.seen_q, id),
+                pending: self.pending | {id},
+            }
+        } else {
+            Self {
+                ..self,
+                accepted: self.accepted | {id},
+                buf: self.buf | {id},
+                cursor: self.cursor.update(ID_WATCH[id], Some(ID_EVENT[id])),
+            }
+        }
+    }
+
+    // Deferred durable store of a checkpoint-first observation.
+    action store_step(self, id: Id) -> State {
+        require !self.store_first();
+        require id in self.buf;
+        Self {
+            ..self,
+            buf: self.buf - {id},
+            seen_q: fifo_add(self.seen_q, id),
+            pending: self.pending | {id},
+        }
+    }
+
+    // Claim one pending id; one claim is live at a time (claimPending).
+    action claim_one(self, c: ClaimId, id: Id) -> State {
+        require self.claim_st[c] == Free;
+        require !self.has_live_claim();
+        require id in self.pending;
+        Self {
+            ..self,
+            pending: self.pending - {id},
+            claim_st: self.claim_st.update(c, Live),
+            claim_items: self.claim_items.update(c, {id}),
+        }
+    }
+
+    // Ack: deliver the claimed ids, then checkpoint the cursor. A second
+    // delivery of one id latches repeated. A fenced ack needs a live claim;
+    // the broken variant also accepts a dead one.
+    action ack_claim(self, c: ClaimId) -> State {
+        require if self.fenced_ack() {
+            self.claim_st[c] == Live
+        } else {
+            self.claim_st[c] == Live || self.claim_st[c] == Dead
+        };
+        let items = self.claim_items[c];
+        Self {
+            ..self,
+            repeated:
+                self.repeated
+                || exists id in items {
+                    id in self.delivered
+                },
+            delivered: self.delivered | items,
+            pending: self.pending - items,
+            cursor: self.cursor_after_ack(items),
+            claim_st: self.claim_st.update(c, if self.claim_st[c] == Live { Free } else { Acked },),
+            claim_items: self.claim_items.update(c, {}),
+        }
+    }
+
+    // A live claim is lost (releaseClaim, ceiling expiry): its ids return
+    // to pending and the holder keeps a dead record.
+    action expire(self, c: ClaimId) -> State {
+        require self.claim_st[c] == Live;
+        require self.expiries < MAX_EXPIRIES;
+        Self {
+            ..self,
+            expiries: self.expiries + 1,
+            pending: self.pending | self.claim_items[c],
+            claim_st: self.claim_st.update(c, Dead),
+        }
+    }
+
+    // Upstream resends an already-delivered id after restart. Durable seen
+    // suppresses it; lost seen re-queues it toward a second delivery.
+    action replay(self, id: Id) -> State {
+        require id in self.delivered;
+        require !(id in self.pending);
+        require !(id in self.held());
+        if self.in_seen(id) {
+            Self { ..self }
+        } else {
+            Self {
+                ..self,
+                pending: self.pending | {id},
+            }
+        }
+    }
+
+    // Restart: volatile buf is lost; durable pending/cursor/accepted
+    // survive; seen survives only when persisted. A live claim dies with
+    // its process and its ids return to pending.
+    action crash(self) -> State {
+        require self.expiries + (if self.has_live_claim() { 1 } else { 0 }) <= MAX_EXPIRIES;
+        Self {
+            ..self,
+            buf: {},
+            seen_q: if self.persist_seen() { self.seen_q } else { [] },
+            pending: self.pending | self.held(),
+            claim_st:
+                {
+                    c -> if self.claim_st[c] == Live {
+                        Dead
+                    } else {
+                        self.claim_st[c]
+                    } for c: ClaimId
+                },
+            expiries: self.expiries + (if self.has_live_claim() { 1 } else { 0 }),
+        }
+    }
+
+    action heartbeat(self) -> State {
+        require self.holder != Nobody && self.alive && self.age > 0;
+        Self {
+            ..self,
+            age: 0,
+        }
+    }
+
+    action tick(self) -> State {
+        require self.age < HORIZON || (self.contender == Waiting && self.waited < TIMEOUT);
+        Self {
+            ..self,
+            age: if self.age + 1 < HORIZON { self.age + 1 } else { HORIZON },
+            waited:
+                if self.contender == Waiting {
+                    if self.waited + 1 < TIMEOUT { self.waited + 1 } else { TIMEOUT }
+                } else {
+                    self.waited
+                },
+        }
+    }
+
+    action holder_dies(self) -> State {
+        require self.holder == HolderA && self.alive;
+        Self {
+            ..self,
+            alive: false,
+        }
+    }
+
+    action holder_releases(self) -> State {
+        require self.holder == HolderA && self.alive;
+        Self {
+            ..self,
+            holder: Nobody,
+        }
+    }
+
+    action takeover(self) -> State {
+        require self.contender == Waiting && self.holder == HolderA && self.stale();
+        Self {
+            ..self,
+            live_taken: self.live_taken || self.alive,
+            holder: HolderB,
+            alive: true,
+            age: 0,
+            contender: Acquired,
+        }
+    }
+
+    action acquire_free(self) -> State {
+        require self.contender == Waiting && self.holder == Nobody;
+        Self {
+            ..self,
+            holder: HolderB,
+            alive: true,
+            age: 0,
+            contender: Acquired,
+        }
+    }
+
+    action lock_timeout(self) -> State {
+        require self.contender == Waiting && self.waited == TIMEOUT;
+        require self.holder != Nobody && !self.stale();
+        Self {
+            ..self,
+            contender: TimedOut,
+        }
+    }
+
+    action observe_any(self) -> State {
+        any id: Id { self.observe(id), self.store_step(id), self.replay(id) }
+    }
+
+    action claim_any(self) -> State {
+        any c: ClaimId,
+        id: Id {
+            self.claim_one(c, id)
+        }
+    }
+
+    action ack_any(self) -> State {
+        any c: ClaimId { self.ack_claim(c), self.expire(c) }
+    }
+
+    action lock_any(self) -> State {
+        any {
+            self.heartbeat(),
+            self.tick(),
+            self.holder_dies(),
+            self.holder_releases(),
+            self.takeover(),
+            self.acquire_free(),
+            self.lock_timeout(),
+        }
+    }
+
+    action next(self) -> State {
+        any { self.observe_any(), self.claim_any(), self.ack_any(), self.lock_any(), self.crash() }
+    }
+
+    // Enabledness actions for fairness: stutter steps enabled exactly
+    // when the parameterized action they stand for is enabled.
+    action claim_enabled_act(self) -> State {
+        require self.claim_enabled();
+        Self { ..self }
+    }
+
+    action ack_enabled_act(self) -> State {
+        require self.ack_enabled();
+        Self { ..self }
+    }
+
+    action store_enabled_act(self) -> State {
+        require self.store_enabled();
+        Self { ..self }
+    }
+
+    fn claim_enabled(self) -> Bool {
+        exists c: ClaimId,
+        id: Id {
+            self.claim_st[c] == Free && !self.has_live_claim() && id in self.pending
+        }
+    }
+
+    fn ack_enabled(self) -> Bool {
+        exists c: ClaimId {
+            if self.fenced_ack() {
+                self.claim_st[c] == Live
+            } else {
+                self.claim_st[c] == Live || self.claim_st[c] == Dead
+            }
+        }
+    }
+
+    fn store_enabled(self) -> Bool {
+        !self.store_first()
+        && exists id: Id {
+            id in self.buf
+        }
+    }
+
+
+
+
+
+    fn type_ok(self) -> Bool {
+        self.seen_q.len() <= MAX_SEEN
+        && self.expiries >= 0
+        && self.expiries <= MAX_EXPIRIES
+        && self.age >= 0
+        && self.age <= HORIZON
+        && self.waited >= 0
+        && self.waited <= TIMEOUT
+        && all c: ClaimId {
+            self.claim_items[c].len() <= 1
+        }
+    }
+
+    // NoRepeat: no event delivered twice across a restart.
+    fn no_repeat(self) -> Bool {
+        !self.repeated
+    }
+
+    // NoLoss (safety half): an accepted event is always delivered or still
+    // retained on the path to delivery (pending, held, or buffered). The
+    // only step that removes an id from retention without delivering it is
+    // Crash clearing volatile buf, which the correct order never fills.
+    fn no_loss_safe(self) -> Bool {
+        all id in self.accepted {
+            id in self.delivered || id in self.pending || id in self.buf || id in self.held()
+        }
+    }
+
+    // A stalled but live holder is never taken over.
+    fn no_live_takeover(self) -> Bool {
+        !self.live_taken
+    }
+
+    // NoLoss (liveness half): every accepted event is eventually delivered.
+    fn no_loss_live() -> Temporal {
+        eventually(
+            |s: State| all id in s.accepted {
+                id in s.delivered
+            }
+        )
+    }
+
+    // Contenders get an answer: the lock or a typed timeout, never a hang.
+    fn lock_contender_resolves() -> Temporal {
+        eventually(|s: State| s.contender != Waiting)
+    }
+}
+
+model fixed {
+    type Watch = {w1, w2};
+    type Event = {e1, e2};
+    type Id = {w1e1, w1e2, w2e1, w2e2};
+    type ClaimId = {c1, c2};
+    const ID_WATCH = {w1e1 -> w1, w1e2 -> w1, w2e1 -> w2, w2e2 -> w2};
+    const ID_EVENT = {w1e1 -> e1, w1e2 -> e2, w2e1 -> e1, w2e2 -> e2};
+    const BUG = NoBug;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::no_repeat,
+        State::no_loss_safe,
+        State::no_live_takeover,
+    ];
+    properties = [
+        State::no_loss_live,
+        State::lock_contender_resolves,
+    ];
+    fairness = [
+        weakly_fair(|s: State| s.claim_enabled_act()),
+        weakly_fair(|s: State| s.ack_enabled_act()),
+        weakly_fair(|s: State| s.store_enabled_act()),
+        weakly_fair(|s: State| s.tick()),
+        weakly_fair(|s: State| s.takeover()),
+        weakly_fair(|s: State| s.acquire_free()),
+        weakly_fair(|s: State| s.lock_timeout()),
+    ];
+    deadlock = false;
+}
+
+// Negative fixture: checkpoint before store loses the event (StoreFirst off).
+model bug_no_loss {
+    ..fixed;
+    const BUG = NoStoreFirst;
+    properties = [];
+    fairness = [];
+    invariants = [
+        State::type_ok,
+        State::no_repeat,
+        State::no_loss_safe,
+        State::no_live_takeover,
+    ];
+    expect = invariant(State::no_loss_safe);
+}
+
+// Negative fixture: seen not persisted, so a replay redelivers (PersistSeen off).
+model bug_no_repeat {
+    ..fixed;
+    const BUG = NoPersistSeen;
+    properties = [];
+    fairness = [];
+    invariants = [
+        State::type_ok,
+        State::no_repeat,
+        State::no_loss_safe,
+        State::no_live_takeover,
+    ];
+    expect = invariant(State::no_repeat);
+}
+
+// Negative fixture: a dead claim may ack, so the id delivers twice (FencedAck off).
+model bug_stale_ack {
+    ..fixed;
+    const BUG = StaleAck;
+    properties = [];
+    fairness = [];
+    invariants = [
+        State::type_ok,
+        State::no_repeat,
+        State::no_loss_safe,
+        State::no_live_takeover,
+    ];
+    expect = invariant(State::no_repeat);
+}
+
+// Negative fixture: takeover by record age even from a live holder.
+model bug_lock_age {
+    ..fixed;
+    const BUG = LockAge;
+    properties = [];
+    fairness = [];
+    invariants = [
+        State::type_ok,
+        State::no_repeat,
+        State::no_loss_safe,
+        State::no_live_takeover,
+    ];
+    expect = invariant(State::no_live_takeover);
+}
