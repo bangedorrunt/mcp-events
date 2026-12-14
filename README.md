@@ -1,6 +1,6 @@
 # mcp-events
 
-One shared core and four host adapters (`claude`, `pi`, `opencode`, `agy`) for MCP Events (SEP-3415). Local only: no remote, never pushed.
+One shared core and four host adapters (`claude`, `pi`, `opencode`, `agy`) for MCP Events (SEP-3415).
 
 ## Layout
 
