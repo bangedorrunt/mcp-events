@@ -122,7 +122,7 @@ export {
   type WebhookIdentity,
 } from "./webhook-identities.js";
 export { subscribeWebhook } from "./webhook-subscription.js";
-export { recordDelivery, rungDirForStateDir, type DeliveryLogRow } from "./delivery-log.js";
+export { recordDelivery, type DeliveryLogRow } from "./delivery-log.js";
 export { writeLoadMarker, writeLoadMarkerV1, readLoadMarker, pluginLoadMarker, coreVersion, type LoadMarker } from "./load-marker.js";
 export { failureDiagnostic, webhookDiagnostic } from "./diagnostics.js";
 

@@ -11,7 +11,7 @@ import {
 import {ConsumerError} from '@mcp-events/core';
 import {resolveSessionStateDir} from './state-dir.js';
 import {canonical, eventTime} from './canonical.js';
-import {recordDelivery, rungDirForStateDir} from './delivery-log.js';
+import {recordDelivery} from './delivery-log.js';
 import type {z} from 'zod';
 import {INBOX_LIMITS} from './delivery.js';
 import {Delivery, type Clock, type DeliveryRoute} from './delivery.js';
@@ -442,7 +442,6 @@ export class WatchManager {
           event_id: observation.event.eventId,
           cursor: observation.event.cursor ?? null,
           mail_id: typeof mailId === 'string' ? mailId : null,
-          rungDir: this.statePath ? rungDirForStateDir(this.statePath) : undefined,
         });
       }
       if (observation.type === 'event') entry.sourceDiagnostic = undefined;
