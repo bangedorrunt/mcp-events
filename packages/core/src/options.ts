@@ -41,4 +41,9 @@ export const clientSettingsSchema = z.object({
   // overnight) while keeping resume a catch-up, not a dump; pass maxAgeMs on
   // the watch for a wider or narrower window.
   resumeMaxAgeMs: z.number().int().nonnegative().default(24 * 60 * 60_000),
+  /** Whether this adapter can put an event in front of its session unasked.
+   * One that can only be read on request (Claude without the channel
+   * route) opens push streams with `push: false`, so a server that wakes
+   * seats itself (toron) types its note instead of waiting on this one. */
+  push: z.boolean().default(true),
 });

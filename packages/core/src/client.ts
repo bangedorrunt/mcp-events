@@ -68,6 +68,7 @@ export type ClientOptions = {
   maxResponseBytes?: number;
   maxTrackedEventIds?: number;
   resumeMaxAgeMs?: number;
+  push?: boolean;
   randomSource?: () => number;
 };
 const clientSchema = clientSettingsSchema.extend({webhookReceiver: z.custom<WebhookReceiverPort>(value => typeof value === 'object' && value !== null && typeof (value as any).start === 'function' && typeof (value as any).register === 'function' && typeof (value as any).close === 'function').optional()});
@@ -218,6 +219,7 @@ export class EventsClient {
       pollFloorMs: this.settings.pollFloorMs,
       maxPollBytes: this.settings.maxPollBytes,
       resumeMaxAgeMs: this.settings.resumeMaxAgeMs,
+      push: this.settings.push,
     }, {
       wire: this.wire,
       receiver: this.settings.webhookReceiver,

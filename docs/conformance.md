@@ -55,7 +55,9 @@ Every adapter runs `packages/conformance/src/suite.ts` (`defineConformance`) aga
 | opencode | `sessionDelivery: steer` | none in-host; queue supported |
 | pi | `deliverAs: steer` where host supports; else followUp | capability-dependent; document detected capability |
 | agy | hook `injectSteps` / force continue semantics | host-specific |
-| claude | channel/lease delivery | **no native steer**; doorbell urgent ring stays fallback |
+| claude | channel delivery | **no native steer**; on the lease route the plugin opens streams with `push: false`, so toron types its note instead |
+
+A push stream carries `push: false` when the adapter cannot put an event in front of its session (client setting `push`). toron then counts the seat as having no adapter and orders its typed note at once. The token file is read on every request, so a rotated seat token is used without a restart.
 
 No wake limits by default for fleet seats. Any limit must be configurable and never "stop until the user types".
 

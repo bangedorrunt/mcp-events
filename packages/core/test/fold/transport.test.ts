@@ -36,7 +36,8 @@ function fakeWire(scripts: {
       }
       return scripts.subscribe;
     },
-    stream: async (_method: string, _params: Record<string, unknown>, signal: AbortSignal, onMessage: (method: string, value: unknown) => Promise<void>) => {
+    stream: async (method: string, params: Record<string, unknown>, signal: AbortSignal, onMessage: (method: string, value: unknown) => Promise<void>) => {
+      requests.push({method, params});
       const frames = streams.shift() ?? [{hang: true}];
       for (const frame of frames) {
         signal.throwIfAborted();
@@ -112,6 +113,7 @@ function setup(
     pollFloorMs: 5,
     maxPollBytes: 1024 * 1024,
     resumeMaxAgeMs: 0,
+    push: true,
     name: 'example.changed',
     args: {channel: 'a'},
     ...spec,
@@ -140,6 +142,18 @@ function setup(
 const notFound = () => new EventProtocolError({code: EventProtocolErrorCode.NotFound, message: 'gone'});
 
 describe('transport runner', () => {
+  it('tells the server when its session cannot take a push', async () => {
+    for (const push of [true, false]) {
+      const {wire, requests} = fakeWire({streams: [[{method: EventNotification.Active, value: {cursor: null, truncated: false}}, {hang: true}]]});
+      const {runner, reported} = setup({mode: 'push', cursor: null, push}, wire);
+      void runner.openStream(null);
+      await vi.waitFor(() => expect(reported.some(msg => msg.type === 'stream.active')).toBe(true));
+      const opened = requests.find(request => request.method === 'events/stream');
+      expect(opened?.params.push).toBe(push ? undefined : false);
+      await runner.close();
+    }
+  });
+
   it('polls pages, reports events before the closing active, and chains while pages remain', async () => {
     const {wire} = fakeWire({
       poll: [

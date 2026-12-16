@@ -5,11 +5,10 @@ import {createHash} from 'node:crypto';
 import {existsSync, readFileSync} from 'node:fs';
 import {dirname, join, resolve} from 'node:path';
 import {
-  createTransport, EventsClient, EventsClientError, EventsClientErrorCode, EventsWire, SessionState,
+  createTransport, EventsClient, EventsClientError, EventsClientErrorCode, EventsWire, readConfig, SessionState,
   WebhookReceiver, selectDeliveryMode, type EventsConfig, type Observation, type WatchOptions,
 } from './core/index.js';
 import {ConsumerError} from '@mcp-events/core';
-import {readLocalConfig} from './config.js';
 import {resolveSessionStateDir} from './state-dir.js';
 import {canonical, eventTime} from './canonical.js';
 import {recordDelivery, rungDirForStateDir} from './delivery-log.js';
@@ -96,7 +95,7 @@ export class WatchManager {
   private initPromise?: Promise<void>;
 
   constructor(private readonly options: ManagerOptions) {
-    this.config = readLocalConfig(options.configPath);
+    this.config = readConfig(options.configPath);
     if (options.sessionId) {
       this.statePath = resolveSessionStateDir(this.config.stateDir, options.configPath, options.stateRoot);
     }
@@ -172,6 +171,8 @@ export class WatchManager {
     const {randomSource, ...clientRest} = this.config.client;
     const client = new EventsClient(new EventsWire(() => createTransport(settings, baseDirectory)), {
       ...clientRest,
+      // Only the channel route puts an event in front of the session.
+      push: this.options.route.kind === 'channel',
       ...(receiver === undefined ? {} : {webhookReceiver: receiver}),
       ...(randomSource === undefined ? {} : {randomSource}),
     });

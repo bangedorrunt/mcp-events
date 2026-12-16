@@ -49,6 +49,7 @@ export type RunnerSpec = {
   pollFloorMs: number;
   maxPollBytes: number;
   resumeMaxAgeMs: number;
+  push: boolean;
   webhook?: {
     identity: WebhookIdentity;
     rotateSecretOnRefresh?: boolean | undefined;
@@ -62,7 +63,7 @@ export type RunnerSpec = {
 };
 
 /** What adapters pass: tuning comes from the client's settings. */
-export type RunnerPreset = Omit<RunnerSpec, 'heartbeatMs' | 'pollFloorMs' | 'maxPollBytes' | 'resumeMaxAgeMs'>;
+export type RunnerPreset = Omit<RunnerSpec, 'heartbeatMs' | 'pollFloorMs' | 'maxPollBytes' | 'resumeMaxAgeMs' | 'push'>;
 
 export type RunnerDeps = {
   /** Assembled by the client; adapters pass it through without touching it. */
@@ -467,6 +468,7 @@ export class TransportRunner {
           cursor: this.cursor ?? cursor,
           heartbeatMs: this.spec.heartbeatMs,
           ...(this.spec.maxAgeMs === undefined ? {} : {maxAgeMs: this.spec.maxAgeMs}),
+          ...(this.spec.push ? {} : {push: false}),
         }, signal, this.spec.heartbeatMs, {
           active: async (next, truncated) => {
             this.cursor = next ?? this.cursor;

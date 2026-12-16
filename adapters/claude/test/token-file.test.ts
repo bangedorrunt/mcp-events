@@ -2,9 +2,8 @@ import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {createServer, type Server} from 'node:http';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {createTransport, EventsClient, EventsWire, EVENTS_EXTENSION} from '../src/core/index.js';
+import {createTransport, EventsClient, EventsWire, EVENTS_EXTENSION, readConfig} from '../src/core/index.js';
 import {afterEach, describe, expect, it} from 'vitest';
-import {readLocalConfig} from '../src/config.js';
 
 const cleanup: (() => Promise<void> | void)[] = [];
 afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step(); });
@@ -27,7 +26,7 @@ function result(method: string) {
 }
 
 describe('tokenFile', () => {
-  it('reads the token from the file and sends it as the bearer header', async () => {
+  it('sends the token file as the bearer header and picks up a rotated token', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mcp-events-token-'));
     cleanup.push(() => rmSync(dir, {recursive: true, force: true}));
     writeFileSync(join(dir, 'token'), 'secret-token\n', {mode: 0o600});
@@ -54,8 +53,7 @@ describe('tokenFile', () => {
       servers: {events: {transport: 'http', url: `http://127.0.0.1:${port}/mcp`, tokenFile: 'token'}},
     }));
 
-    const config = readLocalConfig(configPath);
-    expect(config.servers.events).toMatchObject({headers: {Authorization: 'Bearer secret-token'}});
+    const config = readConfig(configPath);
     const server = config.servers.events;
     if (!server) throw new Error('missing fixture server');
     const {randomSource, ...clientRest} = config.client;
@@ -67,5 +65,9 @@ describe('tokenFile', () => {
     await client.connect();
     expect(seen[0]).toBe('Bearer secret-token');
     expect(client.list().map(event => event.name)).toEqual(['example.changed']);
+    // flywheel rotates the seat token in place; the next call carries it.
+    writeFileSync(join(dir, 'token'), 'rotated-token\n', {mode: 0o600});
+    await client.refresh();
+    expect(seen.at(-1)).toBe('Bearer rotated-token');
   });
 });
