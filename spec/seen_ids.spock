@@ -435,10 +435,6 @@ impl State {
         }
     }
 
-
-
-
-
     fn type_ok(self) -> Bool {
         self.seen_q.len() <= MAX_SEEN
         && self.expiries >= 0
@@ -475,15 +471,17 @@ impl State {
     // NoLoss (liveness half): every accepted event is eventually delivered.
     fn no_loss_live() -> Temporal {
         eventually(
-            |s: State| all id in s.accepted {
-                id in s.delivered
+            fn(s: State) {
+                all id in s.accepted {
+                    id in s.delivered
+                }
             }
         )
     }
 
     // Contenders get an answer: the lock or a typed timeout, never a hang.
     fn lock_contender_resolves() -> Temporal {
-        eventually(|s: State| s.contender != Waiting)
+        eventually(fn(s: State) { s.contender != Waiting })
     }
 }
 
@@ -508,13 +506,13 @@ model fixed {
         State::lock_contender_resolves,
     ];
     fairness = [
-        weakly_fair(|s: State| s.claim_enabled_act()),
-        weakly_fair(|s: State| s.ack_enabled_act()),
-        weakly_fair(|s: State| s.store_enabled_act()),
-        weakly_fair(|s: State| s.tick()),
-        weakly_fair(|s: State| s.takeover()),
-        weakly_fair(|s: State| s.acquire_free()),
-        weakly_fair(|s: State| s.lock_timeout()),
+        weakly_fair(fn(s: State) { s.claim_enabled_act() }),
+        weakly_fair(fn(s: State) { s.ack_enabled_act() }),
+        weakly_fair(fn(s: State) { s.store_enabled_act() }),
+        weakly_fair(fn(s: State) { s.tick() }),
+        weakly_fair(fn(s: State) { s.takeover() }),
+        weakly_fair(fn(s: State) { s.acquire_free() }),
+        weakly_fair(fn(s: State) { s.lock_timeout() }),
     ];
     deadlock = false;
 }
