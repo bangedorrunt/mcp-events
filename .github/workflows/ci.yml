@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: pins, typecheck, tests, tear
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with: { node-version: 24, cache: npm }
+      - run: npm ci --no-audit --no-fund
+      # The adapters typecheck against core's dist types, so build first.
+      - run: npm run build
+      - name: Exact pins, typecheck, tests
+        run: npm run validate
+      - name: Tear model test against the real store
+        run: npm run tear
+      - name: Tear planted bug must be caught
+        run: |
+          if npx tear test packages/core/test/tear/store.tear.ts --runs 300 --plant-bug > plant-bug.log 2>&1; then
+            cat plant-bug.log
+            echo "tear --plant-bug passed: the model test no longer catches the planted bug" >&2
+            exit 1
+          fi
+          cat plant-bug.log
+          grep -q '^FAIL test events-store' plant-bug.log
+
+  spock:
+    name: spock check spec/
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore spock-cli 0.18.0
+        id: spock-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.spock
+          key: spock-cli-0.18.0-${{ runner.os }}-${{ runner.arch }}
+      - if: steps.spock-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with: { toolchain: stable }
+      - name: Install spock-cli 0.18.0 (cache miss only)
+        if: steps.spock-cache.outputs.cache-hit != 'true'
+        run: cargo +stable install --locked spock-cli --version 0.18.0 --root ~/.spock
+      - name: Save spock-cli 0.18.0
+        if: steps.spock-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.spock
+          key: ${{ steps.spock-cache.outputs.cache-primary-key }}
+      - name: Put spock on PATH, install z3 (its prover)
+        run: |
+          echo "$HOME/.spock/bin" >> "$GITHUB_PATH"
+          "$HOME/.spock/bin/spock" --version
+          { sudo grep -rlZ packages.microsoft.com /etc/apt/sources.list.d || true; } | xargs -0r sudo rm -f
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends z3
+      - name: Every model (fixed models hold, bug fixtures fail)
+        run: spock check spec/ --quiet
