@@ -246,7 +246,7 @@ describe('SessionState on core StateStore', () => {
     expect(state.configuredOverrides).toEqual({'cfg-0': 'w-0'});
   });
 
-  it('degrades gracefully to memory on read corruption and write failure', async () => {
+  it('degrades gracefully to memory on read corruption', async () => {
     const dir = tempDir();
     const corrupted = join(dir, 'corrupted');
     const {mkdirSync} = await import('node:fs');
@@ -261,7 +261,11 @@ describe('SessionState on core StateStore', () => {
     expect(onReadWarning).toHaveBeenCalledOnce();
     await readDegraded.accept(makeEventItem('mem-1'));
     expect(readDegraded.size).toBe(1);
+  });
 
+  // Root ignores directory permissions, so chmod cannot make the seat
+  // unwritable there; GitHub runners run as a normal user and keep this case.
+  it.skipIf(process.getuid?.() === 0)('degrades gracefully to memory on write failure', async () => {
     const unwritable = join(tempDir(), 'noroot');
     const onWriteWarning = vi.fn();
     const writeDegraded = new SessionState(unwritable, {onWarning: onWriteWarning});
