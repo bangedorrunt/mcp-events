@@ -1023,8 +1023,9 @@ export class ConversationWatchManager {
           if (!interp || this.closed) return;
           await interp.dispatchWatch(entry.id, {type: 'start.requested', nowMs: Date.now()});
           this.armExpiryFold(entry);
-          // A concurrent retry may still be opening: the interpreter
-          // resolves when the fold leaves starting (or on timeout/close).
+          // The dispatch only queues while another fold runs; watchSettled
+          // reads the model once it has folded, then waits for it to leave
+          // starting (or timeout/close).
           await interp.watchSettled(entry.id, {timeoutMs: 2000});
         } catch (error) {
           // Defects only: openWatch reports its own failures.

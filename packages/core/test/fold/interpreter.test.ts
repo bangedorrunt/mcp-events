@@ -512,6 +512,50 @@ describe('watchSettled', () => {
     expect(timers.pending.size).toBe(0);
   });
 
+  it('reads the model only after a start queued behind a busy dispatch has folded', async () => {
+    const {arms, interp} = setup();
+    await interp.start();
+    // Hold the queue inside another watch's client.start arm, as a restored
+    // watch's open does while a new start_watch arrives.
+    let release!: () => void;
+    const held = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    arms.clientStart = async watchId => {
+      if (watchId === 'busy') await held;
+    };
+    const busy = interp.dispatchWatch('busy', {type: 'start.requested', nowMs: 50});
+    await interp.dispatchWatch('w1', {type: 'start.requested', nowMs: 100});
+    expect(interp.watchModel('w1')).toBeUndefined();
+    let resolved = false;
+    const settled = interp.watchSettled('w1', {timeoutMs: 2000}).then(model => {
+      resolved = true;
+      return model;
+    });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(resolved).toBe(false);
+    release();
+    await busy;
+    expect(interp.watchModel('w1')?.state).toBe('starting');
+    expect(resolved).toBe(false);
+    await interp.dispatchWatch('w1', {type: 'client.connected', nowMs: 200});
+    await expect(settled).resolves.toMatchObject({state: 'running'});
+    expect(interp.errors).toEqual([]);
+    interp.close();
+  });
+
+  it('times out on a queue held past the caller bound', async () => {
+    const {arms, timers, interp} = setup();
+    await interp.start();
+    arms.clientStart = () => new Promise<void>(() => {});
+    void interp.dispatchWatch('busy', {type: 'start.requested', nowMs: 50});
+    await interp.dispatchWatch('w1', {type: 'start.requested', nowMs: 100});
+    const settled = interp.watchSettled('w1', {timeoutMs: 2000});
+    timers.fireTag('watch.settled');
+    await expect(settled).resolves.toBeUndefined();
+    interp.close();
+  });
+
   it('resolves pending waiters on close instead of hanging entry.start', async () => {
     const {interp} = setup();
     await interp.start();
@@ -655,6 +699,29 @@ describe('clientSettled', () => {
     const settled = interp.clientSettled('w1');
     await interp.dispatchClient('w1', {type: 'failed', error: 'nope', retryable: false, nowMs: 200, jitter01: 0});
     await expect(settled).resolves.toMatchObject({status: {state: 'failed'}});
+    expect(interp.errors).toEqual([]);
+    interp.close();
+  });
+
+  it('reads the model only after a request queued behind a busy dispatch has folded', async () => {
+    const {arms, interp} = setup();
+    await interp.start();
+    let release!: () => void;
+    const held = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    arms.clientStart = async () => {
+      await held;
+    };
+    const busy = interp.dispatchWatch('busy', {type: 'start.requested', nowMs: 50});
+    await interp.dispatchClient('w1', {type: 'stream.requested', nowMs: 100});
+    expect(interp.clientModel('w1')).toBeUndefined();
+    const settled = interp.clientSettled('w1');
+    release();
+    await busy;
+    expect(interp.clientModel('w1')?.status).toMatchObject({state: 'starting'});
+    await interp.dispatchClient('w1', {type: 'stream.active', next: 'c1', truncated: false, nowMs: 200});
+    await expect(settled).resolves.toMatchObject({status: {state: 'active'}});
     expect(interp.errors).toEqual([]);
     interp.close();
   });

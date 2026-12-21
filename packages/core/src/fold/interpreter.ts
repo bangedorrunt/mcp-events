@@ -128,9 +128,6 @@ export const DEFAULT_OP_TIMEOUT_MS = 30_000;
 
 type Slot = {kind: 'delivery'} | {kind: 'notice'} | {kind: 'watch'; id: string} | {kind: 'client'; id: string};
 
-/** Resolve a pending clientSettled waiter. */
-type ClientSettler = (model: ClientModel | undefined) => void;
-
 function slotKey(slot: Slot): string {
   return slot.kind === 'watch' || slot.kind === 'client' ? `${slot.kind}:${slot.id}` : slot.kind;
 }
@@ -171,8 +168,11 @@ export class EventsInterpreter {
   private notices: NoticeModel;
   private readonly maxSeen: number | undefined;
   private readonly watches = new Map<string, WatchRuntimeState>();
-  private readonly watchWaiters = new Map<string, Set<{resolve: (model: WatchRuntimeState | undefined) => void; timer: unknown}>>();
-  private readonly clientWaiters = new Map<string, Set<ClientSettler>>();
+  /** Armed watchSettled/clientSettled finishers, by id; each resolves with the model current when it runs. */
+  private readonly watchWaiters = new Map<string, Set<() => void>>();
+  private readonly clientWaiters = new Map<string, Set<() => void>>();
+  /** Every unresolved settle finisher, armed or still behind the queue; close runs them all. */
+  private readonly settles = new Set<() => void>();
   private readonly clients = new Map<string, ClientModel>();
   private readonly transports = new Map<string, TransportEndpoint>();
   private readonly timerHandles = new Map<string, unknown>();
@@ -226,11 +226,7 @@ export class EventsInterpreter {
   detachTransport(id: string): void {
     this.transports.delete(id);
     this.clients.delete(id);
-    const waiters = this.clientWaiters.get(id);
-    if (waiters) {
-      this.clientWaiters.delete(id);
-      for (const resolve of waiters) resolve(undefined);
-    }
+    for (const finish of [...this.clientWaiters.get(id) ?? []]) finish();
     const prefix = `client:${id}:`;
     for (const [key, handle] of this.timerHandles) {
       if (!key.startsWith(prefix)) continue;
@@ -250,77 +246,97 @@ export class EventsInterpreter {
   /**
    * Resolves when the watch fold for id leaves `starting` (running, failed,
    * stopped or expired) — the shared replacement for per-adapter poll loops.
-   * Resolves immediately when the model is missing or already settled.
-   * The caller timeout fires on interpreter timers (fake-clock friendly) and
-   * resolves with whatever the model is then, matching the old bounded wait.
-   * Close resolves every pending waiter so entry.start can never hang.
+   * The model is read only after every dispatch queued before this call has
+   * folded: a dispatch made while the queue pumps returns before it runs, so
+   * reading at once would miss a just-requested start. Resolves then when
+   * the model is missing or already settled. The caller timeout fires on
+   * interpreter timers (fake-clock friendly) and resolves with whatever the
+   * model is then; it also bounds the wait for the queue. Close resolves
+   * every pending waiter so entry.start can never hang.
    */
   async watchSettled(id: string, options?: {timeoutMs?: number}): Promise<WatchRuntimeState | undefined> {
-    const current = this.watches.get(id);
-    if (this.closed || !current || current.state !== 'starting') return current;
+    if (this.closed) return this.watches.get(id);
     return new Promise<WatchRuntimeState | undefined>(resolve => {
-      let waiters = this.watchWaiters.get(id);
-      if (!waiters) {
-        waiters = new Set();
-        this.watchWaiters.set(id, waiters);
-      }
-      const waiter = {resolve: (model: WatchRuntimeState | undefined): void => {
+      let timer: unknown;
+      const finish = (): void => {
+        if (!this.settles.delete(finish)) return;
+        this.unarm(this.watchWaiters, id, finish);
         try {
-          this.timers.cancel(waiter.timer);
+          this.timers.cancel(timer);
         } catch {}
-        resolve(model);
-      }, timer: undefined as unknown};
-      waiters.add(waiter);
-      waiter.timer = this.timers.schedule('watch.settled', Math.max(0, options?.timeoutMs ?? 2000), () => {
-        waiters.delete(waiter);
-        if (waiters.size === 0) this.watchWaiters.delete(id);
         resolve(this.watches.get(id));
+      };
+      this.settles.add(finish);
+      timer = this.timers.schedule('watch.settled', Math.max(0, options?.timeoutMs ?? 2000), finish);
+      this.afterQueued(() => {
+        const model = this.watches.get(id);
+        if (this.closed || !model || model.state !== 'starting') finish();
+        else this.arm(this.watchWaiters, id, finish);
       });
     });
   }
 
   /** Wake every waiter whose model just left `starting`. */
   private settleWatchWaiters(id: string): void {
-    const waiters = this.watchWaiters.get(id);
-    if (!waiters || waiters.size === 0) return;
     const model = this.watches.get(id);
     if (model && model.state === 'starting') return;
-    this.watchWaiters.delete(id);
-    for (const waiter of waiters) waiter.resolve(model);
+    for (const finish of [...this.watchWaiters.get(id) ?? []]) finish();
   }
 
   /**
    * Resolves when the client fold for id leaves its opening phases
    * (`starting` and backoff `retrying`) for active, failed or stopped.
-   * Only await this OUTSIDE a fold arm: arms run inside the dispatch queue,
-   * so awaiting fold progress there deadlocks the very dispatches it waits
-   * for. Opencode's direct starter uses it; agy/pi/claude continue via arms.
-   * Close and detach resolve every pending waiter.
+   * Like watchSettled, the model is read after every dispatch queued before
+   * this call has folded. Only await this OUTSIDE a fold arm: arms run inside
+   * the dispatch queue, so awaiting fold progress there deadlocks the very
+   * dispatches it waits for. Opencode's direct starter uses it; agy/pi/claude
+   * continue via arms. Close and detach resolve every pending waiter.
    */
   async clientSettled(id: string): Promise<ClientModel | undefined> {
-    const current = this.clients.get(id);
-    if (this.closed || !current || (current.status.state !== 'starting' && current.status.state !== 'retrying')) return current;
+    if (this.closed) return this.clients.get(id);
     return new Promise<ClientModel | undefined>(resolve => {
-      let waiters = this.clientWaiters.get(id);
-      if (!waiters) {
-        waiters = new Set();
-        this.clientWaiters.set(id, waiters);
-      }
-      waiters.add(resolve);
+      const finish = (): void => {
+        if (!this.settles.delete(finish)) return;
+        this.unarm(this.clientWaiters, id, finish);
+        resolve(this.clients.get(id));
+      };
+      this.settles.add(finish);
+      this.afterQueued(() => {
+        const model = this.clients.get(id);
+        if (this.closed || !model || (model.status.state !== 'starting' && model.status.state !== 'retrying')) finish();
+        else this.arm(this.clientWaiters, id, finish);
+      });
     });
   }
 
   /** Wake every waiter whose client model just settled. */
   private settleClientWaiters(id: string): void {
-    const waiters = this.clientWaiters.get(id);
-    if (!waiters || waiters.size === 0) return;
     const model = this.clients.get(id);
     if (model && (model.status.state === 'starting' || model.status.state === 'retrying')) return;
-    this.clientWaiters.delete(id);
-    for (const resolve of waiters) resolve(model);
+    for (const finish of [...this.clientWaiters.get(id) ?? []]) finish();
   }
 
+  /** Run check once everything already queued has folded; at once when idle. */
+  private afterQueued(check: () => void): void {
+    if (this.pumping) this.queue.push(async () => check());
+    else check();
+  }
 
+  private arm(waiters: Map<string, Set<() => void>>, id: string, finish: () => void): void {
+    let set = waiters.get(id);
+    if (!set) {
+      set = new Set();
+      waiters.set(id, set);
+    }
+    set.add(finish);
+  }
+
+  private unarm(waiters: Map<string, Set<() => void>>, id: string, finish: () => void): void {
+    const set = waiters.get(id);
+    if (!set) return;
+    set.delete(finish);
+    if (set.size === 0) waiters.delete(id);
+  }
 
   /** Initialize the store. Rejects on construction failure with nothing armed. */
   async start(): Promise<void> {
@@ -341,15 +357,7 @@ export class EventsInterpreter {
       }
     }
     this.timerHandles.clear();
-    for (const [id, waiters] of this.watchWaiters) {
-      const model = this.watches.get(id);
-      for (const waiter of waiters) waiter.resolve(model);
-    }
-    this.watchWaiters.clear();
-    for (const [id, waiters] of this.clientWaiters) {
-      for (const resolve of waiters) resolve(this.clients.get(id));
-    }
-    this.clientWaiters.clear();
+    for (const finish of [...this.settles]) finish();
     for (const handle of this.opTimers) {
       try {
         this.timers.cancel(handle);
