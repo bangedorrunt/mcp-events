@@ -14,18 +14,18 @@ Every adapter runs `packages/conformance/src/suite.ts` (`defineConformance`) aga
 
 | Rule | Requirement | Code | Test |
 |---|---|---|---|
-| C-STORE-BEFORE-ACK | MUST persist event observation + seen + pending mutation durably before cursor checkpoint/ack | `packages/core/src/state/store.ts` (`storeBeforeAck`) | `packages/core/test/state/store.test.ts` (storeBeforeAck, crash between store and ack); suite `C-STORE-BEFORE-ACK`; TLA+ `NoLossSafeInv` |
-| C-NO-REPEAT | MUST NOT redeliver an event id already in durable seen/cursor-acked state after restart. Delivery is exactly once except one window, a crash after the host received the event and before acknowledgePending, which redelivers it once. | `state/seen.ts`, `state/store.ts` | `store.test.ts` (two processes, restart); suite `C-NO-REPEAT`; TLA+ `NoRepeatInv` |
-| C-NO-LOSS | MUST retain durably-stored pre-ack event across crash/restart until delivered/acked | `state/store.ts` (pending) | `store.test.ts` (crash between store and ack); suite `C-NO-LOSS`; TLA+ `NoLossSafeInv`, `NoLossLive` |
+| C-STORE-BEFORE-ACK | MUST persist event observation + seen + pending mutation durably before cursor checkpoint/ack | `packages/core/src/state/store.ts` (`storeBeforeAck`) | `packages/core/test/state/store.test.ts` (storeBeforeAck, crash between store and ack); suite `C-STORE-BEFORE-ACK`; Spock `no_loss_safe` |
+| C-NO-REPEAT | MUST NOT redeliver an event id already in durable seen/cursor-acked state after restart. Delivery is exactly once except one window, a crash after the host received the event and before acknowledgePending, which redelivers it once. | `state/seen.ts`, `state/store.ts` | `store.test.ts` (two processes, restart); suite `C-NO-REPEAT`; Spock `no_repeat` |
+| C-NO-LOSS | MUST retain durably-stored pre-ack event across crash/restart until delivered/acked | `state/store.ts` (pending) | `store.test.ts` (crash between store and ack); suite `C-NO-LOSS`; Spock `no_loss_safe`, `no_loss_live` |
 | C-SEEN-BOUNDED | MUST bound seen ids (default 8192) with FIFO eviction | `state/seen.ts` | `store.test.ts` (seen set); `test/fold/client-protocol.test.ts` (seen bound); suite |
-| C-LOCK | MUST guard mutating state ops with lock; timeout 5s; takeover only of a dead pid, an empty record, or a pid-less record past 30s; a live holder heartbeats and never goes stale by age | `state/lock.ts` | `store.test.ts` (state lock group); suite; TLA+ `NoLiveTakeoverInv`, `LockContenderResolves` |
+| C-LOCK | MUST guard mutating state ops with lock; timeout 5s; takeover only of a dead pid, an empty record, or a pid-less record past 30s; a live holder heartbeats and never goes stale by age | `state/lock.ts` | `store.test.ts` (state lock group); suite; Spock `no_live_takeover`, `lock_contender_resolves` |
 | C-ATOMIC-WRITE | MUST write JSON via temp+fsync+rename; fsync dir where supported | `state/fs.ts` | suite `C-ATOMIC-WRITE` |
 | C-VERSION | MUST hard-error on unknown `v` | `state/schema.ts`, `state/fs.ts` | suite `C-VERSION`; `store.test.ts` (v1 file schemas) |
 | C-MIGRATION-IDEMPOTENT | MUST be idempotent when `layout.json.v==1`; never rewind cursor | `compat/migrate.ts` | suite, all four adapters; `test/state/migration.test.ts` |
 | C-MIGRATION-SEEN-INCOMPLETE | MUST record `migration.json.seenIncomplete=true` when a legacy cursor exists without seen ids | `compat/migrate.ts` | suite, all four adapters (fixture seen ids stripped per adapter); `migration.test.ts` |
 | C-STATE-DIR-CANONICAL | MUST treat stateDir as canonical; opencode KV optional cache only | `state/store.ts` (`openStateStore`) | suite `C-STATE-DIR-CANONICAL`; opencode adapter tests |
 | C-DELIVERY-LOG | MUST preserve `MCP_EVENTS_DELIVERY_LOG` env behavior | `delivery-log.ts` | suite `C-DELIVERY-LOG`; `adapters/{claude,opencode}/test/delivery-log.test.ts` |
-| C-CLAIM-FENCE | An ack or renew MUST name a live claim; a lost claim MUST NOT ack; release is owner-fenced | `state/store.ts` (`claimPending`, `acknowledgeClaim`, `renewClaim`, `releaseClaim`) | `store.test.ts` (claim fencing and release); `test/fold/delivery.test.ts`; TLA+ `FencedAck` against `SeenIds_StaleAck_Broken.cfg` |
+| C-CLAIM-FENCE | An ack or renew MUST name a live claim; a lost claim MUST NOT ack; release is owner-fenced | `state/store.ts` (`claimPending`, `acknowledgeClaim`, `renewClaim`, `releaseClaim`) | `store.test.ts` (claim fencing and release); `test/fold/delivery.test.ts`; Spock `bug_stale_ack` fixture; tear planted bug `stale-ack-accepted` |
 | C-FOLD-REPLAY | The delivery, lifecycle and client folds MUST be pure: the same message log gives the same commands | `src/fold/{delivery,watch-lifecycle,client-protocol,notice}.ts` | `test/fold/*.test.ts` (replay cases); `test/fold/interpreter.test.ts` |
 
 ### SEP-3415 client rules
@@ -61,29 +61,29 @@ A push stream carries `push: false` when the adapter cannot put an event in fron
 
 No wake limits by default for fleet seats. Any limit must be configurable and never "stop until the user types".
 
-## Model checking (TLA+)
+## Model checking (Spock)
 
-`verification/seen-ids/SeenIds.tla` models three things in one module:
+`spec/seen_ids.spock` models three things in one module:
 
-- per-watch seen-id persistence across restart: store seen + pending before checkpoint/ack (C-STORE-BEFORE-ACK), bounded FIFO seen per watch (C-SEEN-BOUNDED, scoped keys), cursor checkpoint after delivery. Properties: `NoRepeatInv`, `NoLossSafeInv`, `NoLossLive`.
-- claim identities: `ClaimOne`, `AckClaim`, `Expire` and a claim-killing `Crash`, with a fence on ack (C-CLAIM-FENCE). One claim is live at a time; at most `MaxExpiries` claims die.
-- the state lock: a holder that heartbeats, a contender that waits with a typed timeout (C-LOCK). Properties: `NoLiveTakeoverInv` (a stalled but live holder is never taken over) and `LockContenderResolves` (the contender gets the lock or a timeout).
+- per-watch seen-id persistence across restart: store seen + pending before checkpoint/ack (C-STORE-BEFORE-ACK), bounded FIFO seen per watch (C-SEEN-BOUNDED, scoped keys), cursor checkpoint after delivery. Properties: `no_repeat`, `no_loss_safe`, `no_loss_live`.
+- claim identities: `claim_one`, `ack_claim`, `expire` and a claim-killing `crash`, with a fence on ack (C-CLAIM-FENCE). At most `MAX_EXPIRIES` claims die.
+- the state lock: a holder that heartbeats, a contender that waits with a typed timeout (C-LOCK). Properties: `no_live_takeover` (a stalled but live holder is never taken over) and `lock_contender_resolves` (the contender gets the lock or a timeout).
 
-Run from `verification/seen-ids/` (needs Java 17+; `tla2tools.jar` resolves via mise):
+Run with spock-cli 0.18.0 (z3 on `PATH`); CI runs the same:
 
 ```sh
-java -cp $(mise which tla2tools.jar 2>/dev/null || echo ~/.local/share/mise/shims/tla2tools.jar) tlc2.TLC -workers auto -config SeenIds.cfg SeenIds
+spock check spec/
 ```
 
-TLC writes a `states/` directory beside the module; it is ignored by git. Expected results:
-
-| Config | Variant | Result |
+| Model | Variant | Result |
 |---|---|---|
-| `SeenIds.cfg` | store-before-ack, seen persisted, fenced ack, lock takeover by dead pid | passes (948,720 distinct states): all invariants plus `NoLossLive` and `LockContenderResolves` hold |
-| `SeenIds_NoRepeat_Broken.cfg` | seen set not persisted | fails `NoRepeatInv`: post-restart replay re-queues and redelivers |
-| `SeenIds_NoLoss_Broken.cfg` | checkpoint before store | fails `NoLossSafeInv`: crash loses the volatile observation after the cursor advanced |
-| `SeenIds_StaleAck_Broken.cfg` | stale-ack-accepted: a dead claim may ack | fails `NoRepeatInv`: the old holder acks an id the new holder then delivers again |
-| `SeenIds_LockAge_Broken.cfg` | lock takeover by record age | fails `NoLiveTakeoverInv`: a live holder loses the lock at the horizon |
+| `fixed` | store-before-ack, seen persisted, fenced ack, lock takeover by dead pid | passes (948,720 distinct states): all invariants plus `no_loss_live` and `lock_contender_resolves` hold |
+| `bug_no_repeat` | seen set not persisted | expected to fail `no_repeat`: post-restart replay re-queues and redelivers |
+| `bug_no_loss` | checkpoint before store | expected to fail `no_loss_safe`: crash loses the volatile observation after the cursor advanced |
+| `bug_stale_ack` | stale-ack-accepted: a dead claim may ack | expected to fail `no_repeat`: the old holder acks an id the new holder then delivers again |
+| `bug_lock_age` | lock takeover by record age | expected to fail `no_live_takeover`: a live holder loses the lock at the horizon |
+
+`npm run tear` checks the real store against the same rules (two bridges, claims, restarts); `--plant-bug` must fail.
 
 ## Legacy compat window
 

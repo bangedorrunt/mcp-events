@@ -7,8 +7,7 @@ One shared core and four host adapters (`claude`, `pi`, `opencode`, `agy`) for M
 - `packages/core` - protocol, state store, pure folds and the one store interpreter
 - `packages/conformance` - one rule suite every adapter runs, plus the official-suite client driver
 - `adapters/*` - host glue: offer rendering and host events only
-- `verification/seen-ids` - TLA+ model of seen ids, claims and the state lock
-- `adapters/claude/verification/delivery` - TLA+ model of Claude Code batch delivery
+- `spec/seen_ids.spock` - Spock model of seen ids, claims and the state lock
 - `docs/state-layout.md` - frozen v1 on-disk state schema
 - `docs/conformance.md` - SEP-3415 client rules mapped to code and tests
 
@@ -22,6 +21,8 @@ Three pure folds in `packages/core/src/fold/` own delivery (claims, offers, rene
 npm run validate          # exact pins, typecheck, all tests
 npm run check:exact-pins
 npm run build
+npm run tear              # model test of the real state store
+npm run spock             # spock check spec/
 ```
 
 Model checks and official suites: see `docs/conformance.md`.

@@ -6,7 +6,8 @@
  *   npx tear test packages/core/test/tear/store.tear.ts --runs 300
  *   npx tear test packages/core/test/tear/store.tear.ts --plant-bug --runs 300
  *
- * Replaces verification/seen-ids/SeenIds.tla (NoRepeat, NoLoss, StaleAck).
+ * The same NoRepeat, NoLoss and StaleAck rules as spec/seen_ids.spock, run
+ * against the real store.
  */
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";

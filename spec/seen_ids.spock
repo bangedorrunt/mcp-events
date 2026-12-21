@@ -1,5 +1,5 @@
 // Per-watch seen-id persistence across restart, as the core does it
-// (bd-82tyn.7, port of verification/seen-ids/SeenIds.tla).
+// (bd-82tyn.7).
 //
 // Rust/TS correspondence (packages/core/src/state/):
 //   seen      durable seen.json: FIFO of scoped [watch, event] keys
@@ -15,8 +15,8 @@
 //   lock      state/lock.ts: holder record, heartbeat age, contender wait;
 //             takeover only of a dead pid (LockStaleByPid)
 //
-// The four knobs of the TLA model are one Bug enum here; each bug value
-// flips exactly one knob, as in the Broken cfgs.
+// The four correctness knobs are one Bug enum; each bug value flips exactly
+// one knob and has its own negative fixture model below.
 // Boundary: claim and lock layers on one store. FIFO eviction once MaxSeen
 // ids are retained is out of scope (MaxSeen covers the model universe), as
 // is the one-window redelivery when the host crashes after receiving an
