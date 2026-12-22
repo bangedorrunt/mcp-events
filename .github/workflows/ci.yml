@@ -17,6 +17,8 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with: { node-version: 24, cache: npm }
       - run: npm ci --no-audit --no-fund
+      # tear runs the TypeScript model test with bun.
+      - run: npm install -g bun@1.4.5
       # The adapters typecheck against core's dist types, so build first.
       - run: npm run build
       - name: Exact pins, typecheck, tests
